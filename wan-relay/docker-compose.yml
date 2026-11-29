@@ -9,10 +9,16 @@ services:
     environment:
       NODE_ENV: production
       OMS_RELAY_PORT: 8788
+      OMS_RELAY_STORAGE_DIR: /data
+    volumes:
+      - oms-wan-relay-data:/data
     restart: unless-stopped
     mem_limit: 96m
     networks:
       - health-api-net
+
+volumes:
+  oms-wan-relay-data:
 
 networks:
   health-api-net:

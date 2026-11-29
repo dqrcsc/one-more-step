@@ -1,20 +1,128 @@
 import type http from "node:http";
 
-export interface WanRelayServerOptions {
+export interface WanRelayMailboxEnvelope {
+  v: 2;
+  clientMsgId: string;
+  senderRole: "host" | "phone";
+  category: "agent_event" | "agent_cmd" | "approval_req" | "approval_resp" | "creative_job";
+  priority: "normal" | "urgent";
+  createdAtMs: number;
+  nonceHex: string;
+  ciphertextB64: string;
+}
+
+export interface StoredMailboxItem {
+  seq: number;
+  storedAtMs: number;
+  envelope: WanRelayMailboxEnvelope;
+}
+
+export interface RoomMailboxStoreOptions {
+  storageDir?: string;
+  maxRoomItems?: number;
+  ttlMs?: number;
+}
+
+export declare class RoomMailboxStore {
+  storageDir: string;
+  maxRoomItems: number;
+  ttlMs: number;
+  constructor(options?: RoomMailboxStoreOptions);
+  roomFilePath(roomId: string): string;
+  loadAllFromDisk(): void;
+  persistRoom(roomId: string): void;
+  ensureRoomState(roomId: string): unknown;
+  getLatestSeq(roomId: string): number;
+  getRoomMeta(roomId: string): {
+    latestSeq: number;
+    hostLastSeenAtMs: number;
+    phoneLastSeenAtMs: number;
+  };
+  touchPresence(roomId: string, role: "host" | "phone", nowMs?: number, persist?: boolean): void;
+  validateEnvelope(env: unknown, expectedRole: "host" | "phone"): boolean;
+  append(
+    roomId: string,
+    senderRole: "host" | "phone",
+    envelope: WanRelayMailboxEnvelope,
+    nowMs?: number,
+  ): StoredMailboxItem;
+  queryForRecipient(
+    roomId: string,
+    recipientRole: "host" | "phone",
+    afterSeq?: number,
+    nowMs?: number,
+  ): {
+    latestSeq: number;
+    hostLastSeenAtMs: number;
+    phoneLastSeenAtMs: number;
+    items: Array<{ seq: number; envelope: WanRelayMailboxEnvelope }>;
+  };
+  ackConsume(roomId: string, recipientRole: "host" | "phone", upToSeq: number): void;
+}
+
+export interface WanRelayCoreOptions {
   authToken: string;
+  storageDir?: string;
+  maxRoomItems?: number;
+  ttlMs?: number;
+}
+
+export declare class OmsWanRelayCore {
+  authToken: string;
+  mailbox: RoomMailboxStore;
+  rooms: Map<string, unknown>;
+  constructor(optionsOrToken: string | WanRelayCoreOptions);
+  getHealthSnapshot(): {
+    ok: boolean;
+    service: string;
+    version: string;
+    protocolVersions: number[];
+    activeRooms: number;
+    pairedRooms: number;
+    uptimeSec: number;
+  };
+  validateUpgradeParams(
+    pathname: string,
+    authHeader: string | null | undefined,
+    roomId: string,
+    role: string,
+    afterSeqRaw?: string | null,
+  ):
+    | { ok: true; protocolVersion: 1 | 2; afterSeq: number }
+    | { ok: false; status: number; message: string };
+  handlePollHttp(
+    url: URL,
+    authHeader: string | null | undefined,
+  ): {
+    status: number;
+    body: Record<string, unknown>;
+  };
+}
+
+export interface WanRelayServerOptions extends WanRelayCoreOptions {
   host?: string;
   port?: number;
 }
 
+export function verifyBearerToken(
+  authHeader: string | null | undefined,
+  expectedToken: string,
+): boolean;
+
+export function encodeWsFrame(opcode: number, payloadBuf: Uint8Array | Buffer): Buffer;
+
 export function startBunWanRelayServer(options: WanRelayServerOptions): {
   server: unknown;
-  core: unknown;
+  core: OmsWanRelayCore;
   port: number;
-  stop: () => void;
+  stop: (closeActiveConnections?: boolean) => void;
 };
 
 export function createOmsWanRelayServer(options: WanRelayServerOptions): {
   server: http.Server;
   rooms: Map<string, unknown>;
-  core: unknown;
+  core: OmsWanRelayCore;
+  stop: () => Promise<void>;
 };
+
+export const createWanRelayHttpServer: typeof createOmsWanRelayServer;
