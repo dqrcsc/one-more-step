@@ -3192,6 +3192,30 @@ class OmsTransportClient(
             try {
                 if (!sessionStillValid()) return@launch
                 val result: JSONObject = when (method) {
+                    "browser.verify" -> {
+                        val mac = requireNotNull(linkAtReceipt).config
+                        val reply = BrowserVerificationBridge.call(context, params, mac.macId, mac.macName)
+                        if (!sessionStillValid()) return@launch
+                        reply
+                    }
+                    "browser.explore" -> {
+                        val mac = requireNotNull(linkAtReceipt).config
+                        val reply = BrowserVerificationBridge.callExplore(context, params, mac.macId, mac.macName)
+                        if (!sessionStillValid()) return@launch
+                        reply
+                    }
+                    "browser.handoff" -> {
+                        val mac = requireNotNull(linkAtReceipt).config
+                        val reply = BrowserVerificationBridge.callUtility(context, "handoff", params, mac.macId, mac.macName)
+                        if (!sessionStillValid()) return@launch
+                        reply
+                    }
+                    "browser.download_to_mac" -> {
+                        val mac = requireNotNull(linkAtReceipt).config
+                        val reply = BrowserVerificationBridge.callUtility(context, "download_to_mac", params, mac.macId, mac.macName)
+                        if (!sessionStillValid()) return@launch
+                        reply
+                    }
                     "sys.getStatus" -> collectDeviceSnapshot()
                     "storage.listRecentMedia" -> ScopedStorageExecutor.listRecentMedia(context, repo, params)
                     "storage.listDir" -> ScopedStorageExecutor.listDir(context, repo, params)

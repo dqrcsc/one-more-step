@@ -163,4 +163,49 @@ class OmsHostBridgeServiceTest {
             assertEquals("MyMac", reply.optString("peerName"))
         }
     }
+
+    @Test
+    fun resolvesBrowserExploreAndUtilityOpCodesAndPreservesUtilityOperation() {
+        val expectedCodes = mapOf(
+            "capabilities" to 114,
+            "request" to 115,
+            "get" to 116,
+            "observe" to 106,
+            "act" to 107,
+            "read" to 117,
+            "cancel" to 118,
+            "handoff" to 119,
+            "download_to_mac" to 119
+        )
+
+        for ((op, expectedCode) in expectedCodes) {
+            assertEquals(
+                "Unexpected op-code for $op",
+                expectedCode,
+                BrowserVerificationBridge.resolveExploreOpCode(op)
+            )
+        }
+        assertEquals(null, BrowserVerificationBridge.resolveExploreOpCode("unknown_op"))
+        assertEquals(null, BrowserVerificationBridge.resolveExploreOpCode(""))
+
+        val handoffPayload = BrowserVerificationBridge.buildUtilityPayload(
+            operation = "handoff",
+            params = JSONObject().put("url", "https://example.com/page").put("title", "Example"),
+            macId = "mac-1",
+            macName = "StudioMac"
+        )
+        assertEquals("handoff", handoffPayload.optString("operation"))
+        assertEquals("https://example.com/page", handoffPayload.optString("url"))
+        assertEquals("StudioMac", handoffPayload.optString("peerName"))
+
+        val downloadPayload = BrowserVerificationBridge.buildUtilityPayload(
+            operation = "download_to_mac",
+            params = JSONObject().put("url", "https://example.com/file.pdf").put("filename", "file.pdf"),
+            macId = "mac-1",
+            macName = "StudioMac"
+        )
+        assertEquals("download_to_mac", downloadPayload.optString("operation"))
+        assertEquals("https://example.com/file.pdf", downloadPayload.optString("url"))
+        assertEquals("file.pdf", downloadPayload.optString("filename"))
+    }
 }

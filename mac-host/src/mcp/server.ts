@@ -17,7 +17,7 @@ const OMS_MCP_VERSION = loadPackageVersion();
 
 /**
  * Module 07: Standard MCP Server (`one-more-step-mcp`) over stdio
- * Exposes 13 Tools & 4 Resources to Codex, Antigravity, OpenCode, and Claude Code.
+ * Exposes 14 Tools & 4 Resources to Codex, Antigravity, OpenCode, and Claude Code.
  */
 
 export interface OmsMcpToolAnnotations {
@@ -43,6 +43,114 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05
 const DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 
 export const OMS_MCP_TOOLS: OmsMcpToolDefinition[] = [
+  {
+    name: "phone_browser_verify",
+    description: "请求用户在手机浏览器选择 2–4 页并批准共享。request 需 requestId、question，可选 target。用同一 MCP 会话 get 轮询 taskId。search 按 pageId、snapshotId 检索获准的表格或正文，source 还需 quoteId。showSource 请求用户在手机定位引用。cancel 取消任务。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operation: { type: "string", enum: ["capabilities", "request", "get", "search", "source", "showSource", "cancel"] },
+        requestId: { type: "string" }, question: { type: "string", maxLength: 1000 },
+        target: { type: "string", enum: ["ON_DEVICE", "CLOUD_PROVIDER"] },
+        taskId: { type: "string" }, pageId: { type: "string" }, snapshotId: { type: "string" },
+        quoteId: { type: "string" }, query: { type: "string" },
+        mode: { type: "string", enum: ["TABLE", "KEYWORD", "LINKS"] },
+        cursor: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 50 },
+      }, required: ["operation"],
+    },
+    annotations: { title: "手机多标签只读查证", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "phone_browser_explore",
+    description: "在手机青简浏览器（OmsBrowser）中执行单任务域名白名单授权的 L2/L3 自主探索。支持 capabilities 探测、request 申请域名/步数/TTL 授权、get 查询授权状态、observe 采集含 Shadow DOM/同源 iframe/SoM 的 L-Interact 快照、act 执行受控 DOM 动作（敏感提交/登录墙/验证码自动暂停交还用户确认）、read 检索/读取页面正文、cancel 撤回并结束任务。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operation: {
+          type: "string",
+          enum: ["capabilities", "request", "get", "observe", "act", "read", "cancel"],
+        },
+        requestId: { type: "string" },
+        taskId: { type: "string" },
+        goal: { type: "string", maxLength: 1000 },
+        question: { type: "string", maxLength: 1000 },
+        allowedHosts: { type: "array", items: { type: "string" } },
+        targetUrl: { type: "string" },
+        pageId: { type: "string" },
+        snapshotId: { type: "string" },
+        snapshotRevision: { type: "integer", minimum: 0 },
+        capabilityLevel: {
+          type: "string",
+          enum: ["L1_SCOPED_READ", "L2_SCOPED_INTERACT", "L3_PREFILL_ONLY"],
+        },
+        maxSteps: { type: "integer", minimum: 1, maximum: 15 },
+        ttlMs: { type: "integer", minimum: 10000, maximum: 900000 },
+        action: {
+          type: "object",
+          properties: {
+            type: { type: "string", enum: ["CLICK", "FILL", "SELECT", "SCROLL"] },
+            elementId: { type: "string" },
+            value: { type: "string" },
+            direction: { type: "string", enum: ["UP", "DOWN", "LEFT", "RIGHT"] },
+            deltaY: { type: "integer" },
+            label: { type: "string" },
+          },
+        },
+        query: { type: "string" },
+        mode: { type: "string", enum: ["TABLE", "KEYWORD", "LINKS"] },
+        includeScreenshot: { type: "boolean" },
+        cursor: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 50 },
+      },
+      required: ["operation"],
+    },
+    annotations: {
+      title: "手机浏览器域内自主探索",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: "phone_browser_handoff",
+    description: "将 http/https 链接从 Mac 推送至手机青简浏览器（com.oms.browser）中打开，支持附带标题与后台打开选项。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "要在手机青简浏览器打开的 http/https URL" },
+        title: { type: "string", description: "可选页面标题备注" },
+        openInBackground: { type: "boolean", description: "是否优先后台新建标签打开" },
+      },
+      required: ["url"],
+    },
+    annotations: {
+      title: "推送链接到手机浏览器",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: "phone_browser_download_to_mac",
+    description: "请求手机青简浏览器复用其登录态与按站代理下载指定 http/https 资源，并通过 mac.inbox.push_file 安全落盘到 Mac Inbox 的 browser_downloads 目录。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "要下载并回传至 Mac 的 http/https 文件链接" },
+        filename: { type: "string", description: "可选目标文件名（不含路径分隔符）" },
+      },
+      required: ["url"],
+    },
+    annotations: {
+      title: "手机浏览器代理下载至 Mac",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  },
   {
     name: "phone_inbox_latest",
     description:
@@ -659,8 +767,12 @@ export const OMS_MCP_RESOURCES = [
 
 export class OmsMcpServer {
   private readonly ipc: OmsIpcClient;
+  private readonly verificationSession = crypto.randomUUID();
 
-  constructor(customHomeDir?: string) {
+  private readonly tools: OmsMcpToolDefinition[];
+
+  constructor(customHomeDir?: string, private readonly verificationOnly = false) {
+    this.tools = verificationOnly ? OMS_MCP_TOOLS.filter(tool => tool.name === "phone_browser_verify") : OMS_MCP_TOOLS;
     this.ipc = new OmsIpcClient(customHomeDir);
   }
 
@@ -692,7 +804,7 @@ export class OmsMcpServer {
               protocolVersion: negotiatedVersion,
               capabilities: {
                 tools: {},
-                resources: {},
+                ...(this.verificationOnly ? {} : { resources: {} }),
               },
               serverInfo: {
                 name: "one-more-step-mcp",
@@ -709,14 +821,19 @@ export class OmsMcpServer {
           return {
             jsonrpc: "2.0",
             id: req.id,
-            result: { tools: OMS_MCP_TOOLS },
+            result: { tools: this.tools },
           };
 
         case "tools/call": {
           const toolName = req.params?.name;
-          if (!OMS_MCP_TOOLS.some((tool) => tool.name === toolName)) throw new Error("Unknown MCP tool");
+          if (!this.tools.some((tool) => tool.name === toolName)) throw new Error("Unknown MCP tool");
           const toolArgs = req.params?.arguments ?? {};
-          const res = await this.ipc.call(toolName, toolArgs);
+          const res = await this.ipc.call(
+            toolName,
+            toolName === "phone_browser_verify" || toolName === "phone_browser_explore"
+              ? { ...toolArgs, session: this.verificationSession }
+              : toolArgs
+          );
           return {
             jsonrpc: "2.0",
             id: req.id,
@@ -735,10 +852,13 @@ export class OmsMcpServer {
           return {
             jsonrpc: "2.0",
             id: req.id,
-            result: { resources: OMS_MCP_RESOURCES },
+            result: { resources: this.verificationOnly ? [] : OMS_MCP_RESOURCES },
           };
 
         case "resources/read": {
+          if (this.verificationOnly) return {
+            jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "Unknown resource URI" },
+          };
           const uri = req.params?.uri;
           let data: unknown;
           if (uri === "oms://inbox/latest") {

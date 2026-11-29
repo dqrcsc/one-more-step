@@ -51,6 +51,10 @@ import {
   type BrowserVaultRpcDepositPayload,
   type VaultSearchRelatedParams,
 } from "../inbox/browser-vault-depositor.js";
+import {
+  saveBrowserDownloadToMacInbox,
+  type BrowserDownloadPushPayload,
+} from "../inbox/browser-download-receiver.js";
 import { DingTalkConfig, DingTalkPlugin } from "../plugins/dingtalk.js";
 import { HudStatusPayload, MacHudServer } from "../hud/mac-hud-server.js";
 import { ManagedWeChatEvent, WeChatBridgeSupervisor } from "../wechat/wechat-supervisor.js";
@@ -59,6 +63,7 @@ import { MobileMemoryMirror } from "../memory/mobile-memory-mirror.js";
 import { SecretaryCore } from "../memory/secretary-core.js";
 import {
   MacChromeHandoffController,
+  validateHttpUrl,
   type ChromeOpenUrlParams,
 } from "./mac-chrome-handoff.js";
 import { importEpubToVault, listImportedBooks } from "../knowledge/epub-importer.js";
@@ -1550,6 +1555,18 @@ export class OmsDaemon {
             const p = (req.params || {}) as VaultSearchRelatedParams;
             const hits = searchRelatedVaultNotes(p);
             reply({ result: { ok: true, items: hits } });
+          } else if (req.method === "mac.inbox.push_file") {
+            const p = (req.params || {}) as BrowserDownloadPushPayload;
+            const downloadsDir = path.join(this.homeDir, "inbox", "browser_downloads");
+            const res = saveBrowserDownloadToMacInbox(p, downloadsDir);
+            if (res.ok && res.savedPath) {
+              this.showMacDesktopNotification(
+                "青简浏览器 · 已收到下载文件",
+                path.basename(res.savedPath),
+                res.sourceUrl
+              );
+            }
+            reply({ result: res });
           } else if (req.method === "agent.sessions.list") {
             const p = (req.params || {}) as { limit?: number };
             reply({ result: { sessions: this.agentHub.listSessions(p.limit ?? 96) } });
@@ -3316,6 +3333,134 @@ export class OmsDaemon {
           });
         }
         return this.getHostPreferences();
+      }
+
+      case "phone_browser_verify": {
+        if (!/^[0-9a-f-]{36}$/.test(params.session ?? "") ||
+            !["capabilities", "request", "get", "cancel", "search", "source", "showSource"].includes(params.operation)) {
+          return { ok: false, code: "INVALID_ARGUMENT", retryable: false };
+        }
+        const args: Record<string, unknown> = {};
+        for (const key of ["session", "operation", "requestId", "question", "target", "taskId", "pageId",
+                           "snapshotId", "quoteId", "mode", "query", "cursor", "limit"]) {
+          if (params[key] !== undefined) args[key] = params[key];
+        }
+        if (JSON.stringify(args).length > 4096) return { ok: false, code: "INVALID_ARGUMENT", retryable: false };
+        try {
+          return await this.session.callPhone("browser.verify", args);
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("Unknown RPC method: browser.verify")) {
+            return { ok: false, code: "UNSUPPORTED_VERSION", retryable: false };
+          }
+          return { ok: false, code: "OFFLINE_RETRYABLE", retryable: true };
+        }
+      }
+
+      case "phone_browser_explore": {
+        if (
+          !/^[0-9a-f-]{36}$/.test(params.session ?? "") ||
+          !["capabilities", "request", "get", "observe", "act", "read", "cancel"].includes(params.operation)
+        ) {
+          return { ok: false, code: "INVALID_ARGUMENT", retryable: false };
+        }
+        const args: Record<string, unknown> = {};
+        for (const key of [
+          "session",
+          "operation",
+          "requestId",
+          "taskId",
+          "goal",
+          "question",
+          "allowedHosts",
+          "targetUrl",
+          "pageId",
+          "snapshotId",
+          "snapshotRevision",
+          "capabilityLevel",
+          "maxSteps",
+          "ttlMs",
+          "action",
+          "query",
+          "mode",
+          "includeScreenshot",
+          "cursor",
+          "limit",
+        ]) {
+          if (params[key] !== undefined) args[key] = params[key];
+        }
+        if (JSON.stringify(args).length > 16384) {
+          return { ok: false, code: "INVALID_ARGUMENT", retryable: false };
+        }
+        try {
+          return await this.session.callPhone("browser.explore", args);
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("Unknown RPC method: browser.explore")) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_VERSION",
+              retryable: false,
+              message: "Android OMS client does not support browser.explore yet; please update the phone app.",
+            };
+          }
+          return { ok: false, code: "OFFLINE_RETRYABLE", retryable: true };
+        }
+      }
+
+      case "phone_browser_handoff": {
+        const validUrl = validateHttpUrl(params.url);
+        if (!validUrl) {
+          return { ok: false, code: "INVALID_URL_SCHEME", retryable: false };
+        }
+        const args: Record<string, unknown> = { url: validUrl };
+        if (typeof params.title === "string" && params.title.trim()) {
+          args.title = params.title.trim().slice(0, 256);
+        }
+        if (typeof params.openInBackground === "boolean") {
+          args.openInBackground = params.openInBackground;
+        }
+        try {
+          return await this.session.callPhone("browser.handoff", args);
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("Unknown RPC method: browser.handoff")) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_VERSION",
+              retryable: false,
+              message: "Android OMS client does not support browser.handoff yet; please update the phone app.",
+            };
+          }
+          return { ok: false, code: "OFFLINE_RETRYABLE", retryable: true };
+        }
+      }
+
+      case "phone_browser_download_to_mac": {
+        const validUrl = validateHttpUrl(params.url);
+        if (!validUrl) {
+          return { ok: false, code: "INVALID_URL_SCHEME", retryable: false };
+        }
+        const args: Record<string, unknown> = { url: validUrl };
+        const rawFilename =
+          typeof params.filename === "string"
+            ? params.filename
+            : typeof params.fileName === "string"
+              ? params.fileName
+              : "";
+        if (rawFilename.trim()) {
+          args.filename = rawFilename.trim().slice(0, 255);
+        }
+        try {
+          return await this.session.callPhone("browser.download_to_mac", args);
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("Unknown RPC method: browser.download_to_mac")) {
+            return {
+              ok: false,
+              code: "UNSUPPORTED_VERSION",
+              retryable: false,
+              message: "Android OMS client does not support browser.download_to_mac yet; please update the phone app.",
+            };
+          }
+          return { ok: false, code: "OFFLINE_RETRYABLE", retryable: true };
+        }
       }
 
       // Tool 2: phone_media_recent
