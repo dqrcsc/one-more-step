@@ -1869,9 +1869,11 @@ private fun ChatMessageTurn(
                     }
                 }
 
-                // Inline Chief-of-Staff Rich Cards (Remote Mac Codex/Antigravity Live Card, Checkable Todo, Watchdog)
+                // Inline Chief-of-Staff Rich Cards (Remote Mac Codex/Antigravity Live Card, Checkable Todo, Watchdog, Video/Song Studio)
                 msg.richCards.forEach { rc ->
                     InlineAssistantRichCardView(
+                        threadId = msg.threadId,
+                        messageId = msg.messageId,
                         card = rc,
                         coordinator = coordinator,
                         onOpenInMissionHub = onOpenAgentSessionInHub

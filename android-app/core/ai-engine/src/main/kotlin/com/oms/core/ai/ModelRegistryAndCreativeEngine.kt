@@ -473,6 +473,90 @@ class CreativeMediaEngine(
         }
     }
 
+    /**
+     * Uploads a reference or starting-frame image to Gemini Files API (`/upload/v1beta/files`)
+     * so multiple shots in `OmsVideoStudio` can share the exact same character/style reference URI.
+     */
+    suspend fun uploadReferenceImageForStudio(
+        imageBytes: ByteArray,
+        mimeType: String = "image/png"
+    ): String? = withContext(Dispatchers.IO) {
+        val gem = runtimeConfigProvider().gemini?.takeIf { it.apiKey.isNotBlank() } ?: return@withContext null
+        val hostRoot = gem.baseUrl.trimEnd('/').replace(Regex("/v1beta$|/v1$"), "")
+        val uploadUrl = "$hostRoot/upload/v1beta/files"
+        val client = httpClientProvider()
+        runCatching {
+            val req = Request.Builder()
+                .url(uploadUrl)
+                .header("x-goog-api-key", gem.apiKey)
+                .header("X-Goog-Upload-Protocol", "raw")
+                .header("X-Goog-Upload-Command", "start, upload, finalize")
+                .header("X-Goog-Upload-Header-Content-Length", imageBytes.size.toString())
+                .header("X-Goog-Upload-Header-Content-Type", mimeType)
+                .header("Content-Type", mimeType)
+                .post(imageBytes.toRequestBody(mimeType.toMediaType()))
+                .build()
+            var fileObj: Map<String, Any?> = client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) return@runCatching null
+                val parsed = MiniJson.parseObject(raw)
+                @Suppress("UNCHECKED_CAST")
+                (parsed["file"] as? Map<String, Any?>) ?: parsed
+            } ?: return@runCatching null
+
+            val uri = fileObj["uri"]?.toString().orEmpty()
+            val name = fileObj["name"]?.toString().orEmpty()
+            var state = fileObj["state"]?.toString().orEmpty().uppercase()
+            var poll = 0
+            while (state == "PROCESSING" && name.isNotBlank() && poll < 10) {
+                delay(1500L)
+                poll++
+                val checkReq = Request.Builder()
+                    .url("$hostRoot/v1beta/${name.trimStart('/')}")
+                    .header("x-goog-api-key", gem.apiKey)
+                    .get()
+                    .build()
+                client.newCall(checkReq).execute().use { r ->
+                    if (r.isSuccessful) {
+                        fileObj = MiniJson.parseObject(r.body?.string().orEmpty())
+                        state = fileObj["state"]?.toString().orEmpty().uppercase()
+                    }
+                }
+            }
+            uri.takeIf { it.isNotBlank() && state != "FAILED" }
+        }.getOrNull()
+    }
+
+    /**
+     * Generates a single storyboard video shot (`3s..15s`, `9:16` or `16:9`) with optional
+     * first-frame continuity or character/style reference image URI (`gemini-omni-1.2-flash`).
+     */
+    suspend fun generateVideoShot(
+        prompt: String,
+        aspectRatio: String = "9:16",
+        durationSec: Int = 6,
+        resolution: String = "720p",
+        firstFrameUri: String? = null,
+        referenceImageUri: String? = null
+    ): GeneratedMediaResult = withContext(Dispatchers.IO) {
+        val sel = roleSelectionProvider(ModelRoleCategory.VIDEO_GENERATION)
+            .ifBlank { ModelRoleCategory.VIDEO_GENERATION.defaultSelection }
+        val modelId = sel.substringAfter(':', sel)
+        val gem = runtimeConfigProvider().gemini?.takeIf { it.apiKey.isNotBlank() }
+            ?: error("视频生成需要配置 Google Gemini API Key")
+        generateGeminiInteractionMedia(
+            provider = gem,
+            modelId = modelId,
+            prompt = prompt,
+            expectedKind = "video",
+            videoAspectRatio = if (aspectRatio == "16:9") "16:9" else "9:16",
+            videoDurationSec = durationSec.coerceIn(3, 15),
+            videoResolution = resolution.ifBlank { "720p" },
+            firstFrameUri = firstFrameUri,
+            referenceImageUri = referenceImageUri
+        )
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun generateOpenAiImage(
         provider: ProviderEndpointConfig,
@@ -525,7 +609,12 @@ class CreativeMediaEngine(
         provider: ProviderEndpointConfig,
         modelId: String,
         prompt: String,
-        expectedKind: String
+        expectedKind: String,
+        videoAspectRatio: String = "16:9",
+        videoDurationSec: Int = 6,
+        videoResolution: String = "720p",
+        firstFrameUri: String? = null,
+        referenceImageUri: String? = null
     ): GeneratedMediaResult {
         val client = httpClientProvider()
         val hostRoot = provider.baseUrl.trimEnd('/').replace(Regex("/v1beta$|/v1$"), "")
@@ -537,11 +626,26 @@ class CreativeMediaEngine(
         val createBody = linkedMapOf<String, Any?>("model" to cleanModelId)
         when (expectedKind) {
             "video" -> {
-                createBody["input"] = listOf(linkedMapOf("type" to "text", "text" to prompt))
+                val inputParts = ArrayList<Map<String, Any?>>()
+                var enrichedPrompt = prompt.trim()
+                if (!firstFrameUri.isNullOrBlank()) {
+                    inputParts.add(linkedMapOf("type" to "image", "uri" to firstFrameUri, "mime_type" to "image/png"))
+                    if (!enrichedPrompt.lowercase().contains("starting frame")) {
+                        enrichedPrompt = "$enrichedPrompt. Use this image as the starting frame."
+                    }
+                } else if (!referenceImageUri.isNullOrBlank()) {
+                    inputParts.add(linkedMapOf("type" to "image", "uri" to referenceImageUri, "mime_type" to "image/png"))
+                    if (!enrichedPrompt.lowercase().contains("reference image")) {
+                        enrichedPrompt = "$enrichedPrompt. Maintain consistent character appearance and visual style from the reference image."
+                    }
+                }
+                inputParts.add(linkedMapOf("type" to "text", "text" to enrichedPrompt))
+                createBody["input"] = inputParts
                 createBody["response_format"] = linkedMapOf(
                     "type" to "video",
-                    "aspect_ratio" to "16:9",
-                    "duration" to "5s"
+                    "aspect_ratio" to videoAspectRatio,
+                    "duration" to "${videoDurationSec.coerceIn(3, 15)}s",
+                    "resolution" to videoResolution
                 )
             }
             "music" -> {

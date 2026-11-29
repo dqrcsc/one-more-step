@@ -94,6 +94,8 @@ fun ExecutiveToolBadgesStrip(
 
 @Composable
 fun InlineAssistantRichCardView(
+    threadId: String,
+    messageId: String,
     card: AssistantRichCardModel,
     coordinator: CockpitRuntimeCoordinator,
     onOpenInMissionHub: (RemoteAgentSessionUi) -> Unit
@@ -109,6 +111,18 @@ fun InlineAssistantRichCardView(
             coordinator = coordinator
         )
         "watch_registered" -> InlineWatchStatusPill(card = card)
+        "studio_video" -> VideoStoryboardStudioCard(
+            threadId = threadId,
+            messageId = messageId,
+            card = card,
+            coordinator = coordinator
+        )
+        "studio_song" -> SongProducerStudioCard(
+            threadId = threadId,
+            messageId = messageId,
+            card = card,
+            coordinator = coordinator
+        )
     }
 }
 

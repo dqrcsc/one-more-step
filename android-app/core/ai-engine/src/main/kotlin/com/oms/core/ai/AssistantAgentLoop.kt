@@ -59,7 +59,7 @@ class AssistantAgentLoop(
     private val httpClientProvider: () -> OkHttpClient,
     private val llmEngine: DualLlmEngine,
     private val maxSteps: Int = 6,
-    private val singleToolTimeoutMs: Long = 20_000L
+    private val singleToolTimeoutMs: Long = 45_000L
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -121,6 +121,8 @@ class AssistantAgentLoop(
         "phone_launch_app" -> "正在唤起手机应用…"
         "phone_call_contact" -> "正在核对联系人呼叫信息…"
         "phone_navigate_map" -> "正在发起地图导航…"
+        "studio_plan_video" -> "🎬 AI 导演正在拆解多镜头分镜与角色定妆…"
+        "studio_plan_song" -> "🎵 AI 制作人正在编排分段歌词与曲风配器…"
         else -> "正在执行助理工具 $toolName…"
     }
 

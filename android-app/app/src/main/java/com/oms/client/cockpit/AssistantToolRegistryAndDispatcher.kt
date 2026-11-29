@@ -176,6 +176,31 @@ object AssistantToolCatalog {
                 ),
                 required = listOf("sessionId")
             )
+        ),
+
+        // Domain 5: AI Multi-Shot Video Storyboard Studio & Song Producer Studio
+        AssistantToolSpec(
+            name = "studio_plan_video",
+            description = "当用户想生成视频、拍短片、做 Vlog 或拍 MV 时调用：由 AI 导演自动拆解 3~6 镜完整分镜脚本、锁定角色一致性定妆与字幕转场，并在对话中挂载【AI 导演分镜企划卡】（支持逐镜微调/单镜重拍或一键全自动成片）。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "prompt" to stringProp("视频创意主题、剧情、风格或时长要求"),
+                    "aspectRatio" to stringProp("画幅比例：9:16（默认竖屏）| 16:9（横屏）"),
+                    "autoStart" to boolProp("仅当用户明确要求“直接全自动拍完不用确认”时传 true，默认 false 先展示分镜企划卡")
+                ),
+                required = listOf("prompt")
+            )
+        ),
+        AssistantToolSpec(
+            name = "studio_plan_song",
+            description = "当用户想写歌、作曲、编曲或生成背景音乐时调用：由 AI 制作人编排分段歌词([Verse]/[Chorus])、BPM、流派配器与黑胶封面企划，并在对话中挂载【AI 制作人词曲企划卡】（支持双演绎版 Take A/B 选优与一键拍 MV）。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "prompt" to stringProp("歌曲主题、故事、情绪、曲风或人声偏好"),
+                    "autoStart" to boolProp("仅当用户明确要求“直接开录不用确认歌词”时传 true，默认 false 先展示词曲企划卡")
+                ),
+                required = listOf("prompt")
+            )
         )
     )
 

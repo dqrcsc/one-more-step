@@ -12,6 +12,7 @@ import android.os.VibratorManager
 import android.util.Base64
 import com.oms.client.capability.NotificationExecutor
 import com.oms.client.capability.SpeechAudioPolicy
+import com.oms.client.creative.CreativeStudioRunner
 import com.oms.client.data.StreamRepository
 import com.oms.client.edge.EdgeSecureStore
 import com.oms.client.transport.OmsFrameProtocol
@@ -23,6 +24,7 @@ import com.oms.core.ai.AssistantToolInvocation
 import com.oms.core.ai.BotanicalGlassAnalyzer
 import com.oms.core.ai.CockpitAiServices
 import com.oms.core.ai.CreativeMediaEngine
+import com.oms.core.ai.CreativeStudioPlanner
 import com.oms.core.ai.DualLlmEngine
 import com.oms.core.ai.FieldGuideSpecimenCard
 import com.oms.core.ai.GroundingSource
@@ -38,6 +40,8 @@ import com.oms.core.ai.ProposedAlarmAction
 import com.oms.core.ai.ProposedCalendarAction
 import com.oms.core.ai.ProposedPhoneToolAction
 import com.oms.core.ai.RouteIntent
+import com.oms.core.ai.SongProjectSpec
+import com.oms.core.ai.VideoProjectSpec
 import com.oms.core.proxy.AiConnectivityReport
 import com.oms.core.proxy.OmsProxyManager
 import com.oms.core.proxy.ProxyNodeStatusView
@@ -393,6 +397,9 @@ class CockpitRuntimeCoordinator(
         roleSelectionProvider = { cat -> _roleSelectionsFlow.value[cat] ?: cat.defaultSelection }
     )
 
+    val studioPlanner = CreativeStudioPlanner(llmEngine)
+    val studioRunner = CreativeStudioRunner(appContext, scope, chatRepo, creativeEngine, transportClient)
+
     private var activeTurnJob: Job? = null
     private val completedTurnsSinceDistill = AtomicInteger(0)
 
@@ -619,8 +626,9 @@ class CockpitRuntimeCoordinator(
         val devPrompt = buildString {
             append(baseDevPrompt)
             append("\n\n【v4.0 首席随身助理（Chief-of-Staff）多步工具调用准则】：")
-            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖日程/待办/知识库检索、手机应用与导航、以及**远程调度家里 Mac 上的 Codex / Antigravity / WorkBuddy / OpenCode（`mac_agent_dispatch`、`mac_agent_inspect_diff`）**。")
+            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖日程/待办/知识库检索、手机应用与导航、**远程调度家里 Mac 上的 Codex / Antigravity / WorkBuddy / OpenCode（`mac_agent_dispatch`、`mac_agent_inspect_diff`）**、以及 **AI 多镜头影视工坊与音乐制作工坊（`studio_plan_video`、`studio_plan_song`）**。")
             append("\n- 当用户让你让家里电脑改代码、跑测试、查项目时，优先调用 `mac_agent_dispatch` 立项并自动开启完工盯办；不要只口头回答。")
+            append("\n- 当用户想拍视频、剪短片、做 Vlog/MV 时，调用 `studio_plan_video` 生成多镜头分镜企划卡；当用户想写歌、编曲、做背景音乐时，调用 `studio_plan_song` 生成词曲制作企划卡。")
             if (activeThreadForPrompt?.incognito != true) {
                 val sitHeader = buildLiveSituationalHeader(nowFmt)
                 if (sitHeader.isNotBlank()) {
@@ -707,6 +715,19 @@ class CockpitRuntimeCoordinator(
                 ),
                 autoTitleFromFirstUserTurn = false
             )
+            // Kick off immediate full auto-production if user explicitly asked for `autoStart = true`
+            stagedRichCards.forEach { rc ->
+                if (rc.status == "autostart") {
+                    when (rc.kind) {
+                        "studio_video" -> VideoProjectSpec.fromJson(rc.extra)?.let { spec ->
+                            studioRunner.startFullVideoProduction(threadId, assistantMsgId, rc.cardId, spec)
+                        }
+                        "studio_song" -> SongProjectSpec.fromJson(rc.extra)?.let { spec ->
+                            studioRunner.startSongStudioRecording(threadId, assistantMsgId, rc.cardId, spec)
+                        }
+                    }
+                }
+            }
             vibrateConfirm()
             _streamingFlow.value = StreamingTurnState()
 
@@ -1380,6 +1401,74 @@ class CockpitRuntimeCoordinator(
                     name = inv.name,
                     outputJson = MiniJson.stringify(linkedMapOf("ok" to sid.isNotBlank(), "watchingSessionId" to sid)),
                     stepBadge = "已开启后台盯办"
+                )
+            }
+
+            "studio_plan_video" -> {
+                val prompt = str("prompt")
+                val ratio = if (str("aspectRatio") == "16:9") "16:9" else "9:16"
+                val autoStart = boolVal("autoStart", false)
+                val spec = studioPlanner.planVideoStoryboard(prompt, ratio)
+                val cardId = "vidcard_${OmsFrameProtocol.generateUuidV7().takeLast(8)}"
+                stagedRichCards.add(
+                    AssistantRichCardModel(
+                        cardId = cardId,
+                        kind = "studio_video",
+                        title = spec.title,
+                        subtitle = "${spec.shots.size} 镜 · 共 ${spec.totalPlannedDurationSec}s",
+                        status = if (autoStart) "autostart" else "blueprint",
+                        extra = spec.toJson()
+                    )
+                )
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(
+                        linkedMapOf(
+                            "ok" to true,
+                            "projectId" to spec.projectId,
+                            "title" to spec.title,
+                            "shotCount" to spec.shots.size,
+                            "totalDurationSec" to spec.totalPlannedDurationSec,
+                            "autoStarted" to autoStart,
+                            "cardMounted" to true
+                        )
+                    ),
+                    stepBadge = "已编排分镜《${spec.title}》(${spec.shots.size}镜)"
+                )
+            }
+
+            "studio_plan_song" -> {
+                val prompt = str("prompt")
+                val autoStart = boolVal("autoStart", false)
+                val spec = studioPlanner.planSongProject(prompt)
+                val cardId = "songcard_${OmsFrameProtocol.generateUuidV7().takeLast(8)}"
+                stagedRichCards.add(
+                    AssistantRichCardModel(
+                        cardId = cardId,
+                        kind = "studio_song",
+                        title = spec.title,
+                        subtitle = "${spec.bpm} BPM · ${spec.vocalProfile}",
+                        status = if (autoStart) "autostart" else "blueprint",
+                        extra = spec.toJson()
+                    )
+                )
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(
+                        linkedMapOf(
+                            "ok" to true,
+                            "projectId" to spec.projectId,
+                            "title" to spec.title,
+                            "bpm" to spec.bpm,
+                            "vocalProfile" to spec.vocalProfile,
+                            "sectionCount" to spec.sections.size,
+                            "autoStarted" to autoStart,
+                            "cardMounted" to true
+                        )
+                    ),
+                    stepBadge = "已编排词曲《${spec.title}》(${spec.bpm} BPM)"
                 )
             }
 
@@ -2441,6 +2530,44 @@ class CockpitRuntimeCoordinator(
         return res
     }
 
+    fun launchMvStoryboardFromSong(
+        threadId: String,
+        song: SongProjectSpec,
+        audioPath: String
+    ) {
+        val targetThread = threadId.ifBlank {
+            chatRepo.activeThreadIdFlow.value.ifBlank {
+                chatRepo.createNewThread(incognito = false).threadId
+            }
+        }
+        val mvSpec = studioPlanner.convertSongToMvSpec(song, audioPath)
+        val cardId = "mvcard_${OmsFrameProtocol.generateUuidV7().takeLast(8)}"
+        chatRepo.upsertMessage(
+            ChatMessageModel(
+                messageId = "msg_${OmsFrameProtocol.generateUuidV7().takeLast(12)}",
+                threadId = targetThread,
+                role = "assistant",
+                content = "🎬 已为单曲 **《${song.title}》** 自动生成 **${mvSpec.shots.size} 镜官方 MV 企划卡**，并绑定原声曲目与专辑视觉锚点。可微调任意镜头，或点击下方 **⚡ 一键全自动成片**。",
+                richCards = listOf(
+                    AssistantRichCardModel(
+                        cardId = cardId,
+                        kind = "studio_video",
+                        title = mvSpec.title,
+                        subtitle = "已绑定单曲原声与封面视觉锚点",
+                        status = "blueprint",
+                        extra = mvSpec.toJson()
+                    )
+                ),
+                toolBadges = listOf("已生成歌曲专属 MV 分镜"),
+                status = "DONE",
+                createdAtMs = System.currentTimeMillis()
+            ),
+            autoTitleFromFirstUserTurn = false
+        )
+        vibrateConfirm()
+        flushPendingSyncToMac()
+    }
+
     fun sendCreativeTurn(category: ModelRoleCategory, prompt: String) {
         val trimmed = prompt.trim()
         if (trimmed.isEmpty()) return
@@ -2450,8 +2577,8 @@ class CockpitRuntimeCoordinator(
         val now = System.currentTimeMillis()
         val badge = when (category) {
             ModelRoleCategory.IMAGE_GENERATION -> "🎨 图片创作"
-            ModelRoleCategory.VIDEO_GENERATION -> "🎬 视频创作"
-            ModelRoleCategory.MUSIC_GENERATION -> "🎵 歌曲创作"
+            ModelRoleCategory.VIDEO_GENERATION -> "🎬 视频工坊"
+            ModelRoleCategory.MUSIC_GENERATION -> "🎵 音乐工坊"
             else -> "✨ 创作"
         }
         chatRepo.upsertMessage(
@@ -2471,44 +2598,106 @@ class CockpitRuntimeCoordinator(
                 threadId = threadId,
                 messageId = assistantMsgId,
                 startedAtMs = now,
-                statusHint = "$badge 生成中（视频/音乐可能需要 15~45 秒）…"
+                statusHint = when (category) {
+                    ModelRoleCategory.VIDEO_GENERATION -> "🎬 AI 导演正在拆解多镜分镜与设定角色一致性…"
+                    ModelRoleCategory.MUSIC_GENERATION -> "🎵 AI 制作人正在编排分段歌词与曲风配器…"
+                    else -> "$badge 生成中…"
+                }
             )
             try {
-                val res = creativeEngine.generateCreativeMedia(category, trimmed)
-                val ext = when {
-                    res.mimeType.contains("jpeg") -> "jpg"
-                    res.mimeType.contains("png") -> "png"
-                    res.mimeType.contains("mp4") || res.mediaKind == "video" -> "mp4"
-                    res.mimeType.contains("wav") -> "wav"
-                    res.mediaKind == "music" -> "mp3"
-                    else -> "bin"
-                }
-                val outDir = File(appContext.filesDir, "creative_media").apply { mkdirs() }
-                val outFile = File(outDir, "gen_${System.currentTimeMillis()}.$ext")
-                outFile.writeBytes(res.bytes)
-
-                val summaryMd = buildString {
-                    appendLine("✅ **$badge 已生成**（模型：`${res.modelUsed}`）")
-                    if (res.caption.isNotBlank()) {
-                        appendLine()
-                        appendLine(res.caption)
+                when (category) {
+                    ModelRoleCategory.VIDEO_GENERATION -> {
+                        val spec = studioPlanner.planVideoStoryboard(trimmed)
+                        val cardId = "vidcard_${OmsFrameProtocol.generateUuidV7().takeLast(8)}"
+                        chatRepo.upsertMessage(
+                            ChatMessageModel(
+                                messageId = assistantMsgId,
+                                threadId = threadId,
+                                role = "assistant",
+                                content = "🎬 已为你生成 **《${spec.title}》** 的 **${spec.shots.size} 镜导演企划卡**（总长约 ${spec.totalPlannedDurationSec} 秒，已锁定角色一致性与画风）。\n可展开逐镜微调画幅/转场/字幕，或直接点击 **⚡ 一键全自动成片**。",
+                                richCards = listOf(
+                                    AssistantRichCardModel(
+                                        cardId = cardId,
+                                        kind = "studio_video",
+                                        title = spec.title,
+                                        subtitle = "${spec.shots.size} 镜 · 共 ${spec.totalPlannedDurationSec}s",
+                                        status = "blueprint",
+                                        extra = spec.toJson()
+                                    )
+                                ),
+                                toolBadges = listOf("已编排分镜 (${spec.shots.size}镜)"),
+                                status = "DONE",
+                                createdAtMs = System.currentTimeMillis()
+                            ),
+                            autoTitleFromFirstUserTurn = false
+                        )
                     }
-                    appendLine()
-                    appendLine("📁 本地文件：`${outFile.name}` (${res.bytes.size / 1024} KB)")
+
+                    ModelRoleCategory.MUSIC_GENERATION -> {
+                        val spec = studioPlanner.planSongProject(trimmed)
+                        val cardId = "songcard_${OmsFrameProtocol.generateUuidV7().takeLast(8)}"
+                        chatRepo.upsertMessage(
+                            ChatMessageModel(
+                                messageId = assistantMsgId,
+                                threadId = threadId,
+                                role = "assistant",
+                                content = "🎵 已为你完成原创单曲 **《${spec.title}》** 的词曲制作企划（${spec.bpm} BPM · ${spec.vocalProfile}）。\n可随时改词或切换曲风标签，点击 **⚡ 一键进棚录制** 将同步生成双演绎版本（Take A / B）与黑胶专辑封面，录完支持一键拍 MV。",
+                                richCards = listOf(
+                                    AssistantRichCardModel(
+                                        cardId = cardId,
+                                        kind = "studio_song",
+                                        title = spec.title,
+                                        subtitle = "${spec.bpm} BPM · ${spec.vocalProfile}",
+                                        status = "blueprint",
+                                        extra = spec.toJson()
+                                    )
+                                ),
+                                toolBadges = listOf("已编排词曲 (${spec.bpm} BPM)"),
+                                status = "DONE",
+                                createdAtMs = System.currentTimeMillis()
+                            ),
+                            autoTitleFromFirstUserTurn = false
+                        )
+                    }
+
+                    else -> {
+                        val res = creativeEngine.generateCreativeMedia(category, trimmed)
+                        val ext = when {
+                            res.mimeType.contains("jpeg") -> "jpg"
+                            res.mimeType.contains("png") -> "png"
+                            res.mimeType.contains("mp4") || res.mediaKind == "video" -> "mp4"
+                            res.mimeType.contains("wav") -> "wav"
+                            res.mediaKind == "music" -> "mp3"
+                            else -> "bin"
+                        }
+                        val outDir = File(appContext.filesDir, "creative_media").apply { mkdirs() }
+                        val outFile = File(outDir, "gen_${System.currentTimeMillis()}.$ext")
+                        outFile.writeBytes(res.bytes)
+
+                        val summaryMd = buildString {
+                            appendLine("✅ **$badge 已生成**（模型：`${res.modelUsed}`）")
+                            if (res.caption.isNotBlank()) {
+                                appendLine()
+                                appendLine(res.caption)
+                            }
+                            appendLine()
+                            appendLine("📁 本地文件：`${outFile.name}` (${res.bytes.size / 1024} KB)")
+                        }
+                        chatRepo.upsertMessage(
+                            ChatMessageModel(
+                                messageId = assistantMsgId,
+                                threadId = threadId,
+                                role = "assistant",
+                                content = summaryMd,
+                                modelUsed = res.modelUsed,
+                                imageLocalPath = outFile.absolutePath,
+                                status = "DONE",
+                                createdAtMs = System.currentTimeMillis()
+                            ),
+                            autoTitleFromFirstUserTurn = false
+                        )
+                    }
                 }
-                chatRepo.upsertMessage(
-                    ChatMessageModel(
-                        messageId = assistantMsgId,
-                        threadId = threadId,
-                        role = "assistant",
-                        content = summaryMd,
-                        modelUsed = res.modelUsed,
-                        imageLocalPath = outFile.absolutePath,
-                        status = "DONE",
-                        createdAtMs = System.currentTimeMillis()
-                    ),
-                    autoTitleFromFirstUserTurn = false
-                )
                 vibrateConfirm()
                 flushPendingSyncToMac()
             } catch (e: Throwable) {

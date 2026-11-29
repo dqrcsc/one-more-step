@@ -69,6 +69,7 @@ import {
 import { importEpubToVault, listImportedBooks } from "../knowledge/epub-importer.js";
 import { AgentSessionHub, type AgentSessionHubOptions } from "../agent/agent-session-hub.js";
 import { inspectWorkspaceGitDiff } from "../agent/agent-git-diff.js";
+import { assembleMultiShotVideo, type VideoShotInput } from "../creative/video-assembler.js";
 import { MacOsController, type MacControlRuntimeContext } from "./mac-os-controller.js";
 import {
   evaluateSmartAwayDecision,
@@ -1793,6 +1794,35 @@ export class OmsDaemon {
             }
             const diff = inspectWorkspaceGitDiff(targetWorkspace, p.maxTotalChars ?? 48_000);
             reply({ result: { ok: true, workspacePath: targetWorkspace, diff } });
+          } else if (req.method === "creative.video.assemble") {
+            const p = (req.params || {}) as {
+              aspectRatio?: string;
+              resolution?: string;
+              transitionStyle?: string;
+              burnSubtitles?: boolean;
+              bgmBase64?: string;
+              shots?: VideoShotInput[];
+            };
+            const outDir = path.join(this.homeDir, "inbox", "creative_studio");
+            void assembleMultiShotVideo({
+              outputDir: outDir,
+              aspectRatio: p.aspectRatio || "9:16",
+              resolution: p.resolution || "720p",
+              transitionStyle: p.transitionStyle || "crossfade",
+              burnSubtitles: p.burnSubtitles !== false,
+              bgmBase64: p.bgmBase64,
+              returnBase64: true,
+              shots: Array.isArray(p.shots) ? p.shots : [],
+            })
+              .then((assembled) => reply({ result: assembled as unknown as Record<string, unknown> }))
+              .catch((err: any) =>
+                reply({
+                  error: {
+                    code: -32000,
+                    message: err?.message || "Video assembly failed on Mac",
+                  },
+                }),
+              );
           } else {
             reply({ result: { ack: true } });
           }
