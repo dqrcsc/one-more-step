@@ -22,6 +22,7 @@ import { OMS_MCP_TOOLS, OmsMcpServer } from "../src/mcp/server.js";
 import { connectSecurePhone } from "./secure-phone-helper.js";
 
 const EXPECTED_TOOL_NAMES = [
+  "phone_browser_verify",
   "phone_inbox_latest",
   "phone_media_recent",
   "phone_file_pull",
@@ -37,8 +38,8 @@ const EXPECTED_TOOL_NAMES = [
   "phone_gui_action",
 ] as const;
 
-describe("MCP ToolAnnotations & Full 13-Tool Coverage", () => {
-  test("tools/list declares explicit MCP annotations and protocol negotiation for all 13 tools", async () => {
+describe("MCP ToolAnnotations", () => {
+  test("tools/list declares explicit MCP annotations and protocol negotiation for all 14 tools", async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "oms-mcp-spec-"));
     const mcp = new OmsMcpServer(tmpHome);
 
@@ -66,7 +67,7 @@ describe("MCP ToolAnnotations & Full 13-Tool Coverage", () => {
     });
     expect(initModern.result.protocolVersion).toBe("2025-06-18");
 
-    // Verify all 13 tools and all 4 boolean hints
+    // Verify all 14 tools and all 4 boolean hints
     const listResp = await mcp.handleRpcRequest({
       jsonrpc: "2.0",
       id: 4,
