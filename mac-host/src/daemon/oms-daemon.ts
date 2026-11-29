@@ -45,6 +45,12 @@ import {
 import { PhoneSessionManager, TrustedPhoneDevice } from "../transport/session-manager.js";
 import { InboxManager, StoredInboxItem } from "../inbox/inbox-manager.js";
 import { handleDashboardHttpRequest } from "../inbox/inbox-web-dashboard.js";
+import {
+  depositBrowserVaultPayload,
+  searchRelatedVaultNotes,
+  type BrowserVaultRpcDepositPayload,
+  type VaultSearchRelatedParams,
+} from "../inbox/browser-vault-depositor.js";
 import { DingTalkConfig, DingTalkPlugin } from "../plugins/dingtalk.js";
 import { HudStatusPayload, MacHudServer } from "../hud/mac-hud-server.js";
 import { ManagedWeChatEvent, WeChatBridgeSupervisor } from "../wechat/wechat-supervisor.js";
@@ -1529,6 +1535,21 @@ export class OmsDaemon {
           } else if (req.method === "mac.chrome.open_pending") {
             const p = (req.params || {}) as { requestId?: string };
             reply({ result: this.chromeHandoff.openPending(p.requestId) });
+          } else if (req.method === "mac.vault.deposit") {
+            const p = (req.params || {}) as BrowserVaultRpcDepositPayload;
+            const res = depositBrowserVaultPayload(p);
+            reply({
+              result: {
+                ok: res.deposited,
+                deposited: res.deposited,
+                depositedRelativePaths: res.depositedRelativePaths,
+                skippedReason: res.skippedReason,
+              },
+            });
+          } else if (req.method === "mac.vault.search_related") {
+            const p = (req.params || {}) as VaultSearchRelatedParams;
+            const hits = searchRelatedVaultNotes(p);
+            reply({ result: { ok: true, items: hits } });
           } else if (req.method === "agent.sessions.list") {
             const p = (req.params || {}) as { limit?: number };
             reply({ result: { sessions: this.agentHub.listSessions(p.limit ?? 96) } });
