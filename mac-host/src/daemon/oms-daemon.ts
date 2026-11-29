@@ -51,6 +51,10 @@ import { ManagedWeChatEvent, WeChatBridgeSupervisor } from "../wechat/wechat-sup
 import { buildEdgeSyncPayloadFromHost } from "../wechat/edge-proxy-bootstrap.js";
 import { MobileMemoryMirror } from "../memory/mobile-memory-mirror.js";
 import { SecretaryCore } from "../memory/secretary-core.js";
+import {
+  MacChromeHandoffController,
+  type ChromeOpenUrlParams,
+} from "./mac-chrome-handoff.js";
 import { importEpubToVault, listImportedBooks } from "../knowledge/epub-importer.js";
 import { AgentSessionHub, type AgentSessionHubOptions } from "../agent/agent-session-hub.js";
 import { MacOsController, type MacControlRuntimeContext } from "./mac-os-controller.js";
@@ -137,6 +141,7 @@ export class OmsDaemon {
   public readonly secretary: SecretaryCore;
   public readonly agentHub: AgentSessionHub;
   public readonly macControl: MacOsController;
+  public readonly chromeHandoff: MacChromeHandoffController;
 
   private readonly configPath: string;
   private readonly wechatPendingPhoneQueuePath: string;
@@ -250,6 +255,10 @@ export class OmsDaemon {
     });
     this.secretary = new SecretaryCore(this.homeDir);
     this.macControl = new MacOsController(repoRoot, this.homeDir);
+    this.chromeHandoff = new MacChromeHandoffController({
+      stateDir: this.homeDir,
+      notify: (title, body) => this.showMacDesktopNotification(title, body),
+    });
     this.agentHub = new AgentSessionHub({
       omsHomeDir: this.homeDir,
       defaultWorkspacePath: repoRoot,
@@ -1509,6 +1518,17 @@ export class OmsDaemon {
                   },
                 })
               );
+          } else if (req.method === "mac.chrome.open_url") {
+            const p = (req.params || {}) as ChromeOpenUrlParams;
+            reply({ result: this.chromeHandoff.openUrl(p) });
+          } else if (req.method === "mac.chrome.enqueue_offline") {
+            const p = (req.params || {}) as ChromeOpenUrlParams;
+            reply({ result: this.chromeHandoff.enqueueOffline(p) });
+          } else if (req.method === "mac.chrome.pending") {
+            reply({ result: { ok: true, items: this.chromeHandoff.listPending() } });
+          } else if (req.method === "mac.chrome.open_pending") {
+            const p = (req.params || {}) as { requestId?: string };
+            reply({ result: this.chromeHandoff.openPending(p.requestId) });
           } else if (req.method === "agent.sessions.list") {
             const p = (req.params || {}) as { limit?: number };
             reply({ result: { sessions: this.agentHub.listSessions(p.limit ?? 96) } });
@@ -3070,6 +3090,15 @@ export class OmsDaemon {
 
       case "mac.hid.type_text": {
         return await this.macControl.typeText(params as unknown as MacHidTypeTextParams);
+      }
+
+      case "mac.chrome.pending": {
+        return { ok: true, items: this.chromeHandoff.listPending() };
+      }
+
+      case "mac.chrome.open_pending": {
+        const reqId = typeof params.requestId === "string" ? params.requestId : undefined;
+        return this.chromeHandoff.openPending(reqId);
       }
 
       case "memory.search_vault": {
