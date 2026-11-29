@@ -37,7 +37,7 @@
   - `export function sealMailboxEnvelope(params: { pairSecretHex: string; wanRoomId: string; senderRole: MailboxSenderRole; clientMsgId: string; category: MailboxCategory; priority?: MailboxPriority; createdAtMs?: number; payload: Record<string, unknown>; nonceHex?: string }): MailboxEnvelopeV2`
   - `export function openMailboxEnvelope(params: { pairSecretHex: string; wanRoomId: string; expectedSenderRole: MailboxSenderRole; envelope: MailboxEnvelopeV2; nowMs?: number; maxAgeMs?: number }): Record<string, unknown>`
 
-- [ ] **Step 1: Write the failing test in `shared-protocol/tests/mailbox-crypto.test.ts`**
+- [x] **Step 1: Write the failing test in `shared-protocol/tests/mailbox-crypto.test.ts`**
 
 ```typescript
 import { expect, test } from "bun:test";
@@ -121,12 +121,12 @@ test("MailboxEnvelopeV2 seals and opens directional payloads and rejects tampere
 });
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `bun test shared-protocol/tests/mailbox-crypto.test.ts`
 Expected: FAIL with module `../src/mailbox-crypto.js` not found.
 
-- [ ] **Step 3: Implement `shared-protocol/src/mailbox-crypto.ts` and export from `shared-protocol/src/index.ts`**
+- [x] **Step 3: Implement `shared-protocol/src/mailbox-crypto.ts` and export from `shared-protocol/src/index.ts`**
 
 Create `shared-protocol/src/mailbox-crypto.ts`:
 ```typescript
@@ -317,12 +317,12 @@ Append to `shared-protocol/src/index.ts`:
 export * from "./mailbox-crypto.js";
 ```
 
-- [ ] **Step 4: Run test and typecheck to verify it passes**
+- [x] **Step 4: Run test and typecheck to verify it passes**
 
 Run: `bun test shared-protocol/tests/mailbox-crypto.test.ts && bun run typecheck`
 Expected: PASS (0 failures, clean typecheck).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add shared-protocol/src/mailbox-crypto.ts shared-protocol/src/index.ts shared-protocol/tests/mailbox-crypto.test.ts
@@ -347,7 +347,7 @@ git commit -m "feat(protocol): add zero-trust directional MailboxEnvelopeV2 AEAD
   - Control messages: `mailbox_post` ➔ `mailbox_ack_post` (`{ omsRelay: 2, event: "mailbox_ack_post", clientMsgId, seq }`), `mailbox_deliver` (`{ omsRelay: 2, event: "mailbox_deliver", seq, envelope }`), `mailbox_ack_consume` (`{ omsRelay: 2, type: "mailbox_ack_consume", upToSeq }`)
   - HTTP `GET /oms-wan/v2/poll?room=<id>&role=<host|phone>&afterSeq=<n>` with `Authorization: Bearer <token>` returning `{ ok: true, hostOnline, phoneOnline, hostLastSeenAtMs, phoneLastSeenAtMs, latestSeq, pendingCount, urgentCount, items: [{ seq, envelope }] }`
 
-- [ ] **Step 1: Write the failing test in `mac-host/tests/wan-relay-mailbox-v2.test.ts`**
+- [x] **Step 1: Write the failing test in `mac-host/tests/wan-relay-mailbox-v2.test.ts`**
 
 ```typescript
 import { expect, test } from "bun:test";
@@ -450,12 +450,12 @@ test("wan-relay v2 buffers encrypted envelopes while phone is offline, supports 
 });
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `bun test mac-host/tests/wan-relay-mailbox-v2.test.ts`
 Expected: FAIL (`/oms-wan/v2` returns 404).
 
-- [ ] **Step 3: Implement `RoomMailboxStore` and v2 routes in `wan-relay/server.mjs`, `wan-relay/server.d.mts`, and `wan-relay/docker-compose.yml`**
+- [x] **Step 3: Implement `RoomMailboxStore` and v2 routes in `wan-relay/server.mjs`, `wan-relay/server.d.mts`, and `wan-relay/docker-compose.yml`**
 
 In `wan-relay/server.mjs`, add `RoomMailboxStore` (using atomic per-room JSON snapshot files under `storageDir` with `0700` dir / `0600` file permissions so it runs identically on Node 22 and Bun with zero dependencies), accept `/oms-wan/v2` in `validateUpgradeParams`, handle `afterSeq` replay in `attachPeer`, handle `mailbox_post` / `mailbox_ack_consume` in `handleText`, and expose `GET /oms-wan/v2/poll` in both Node HTTP server and `startBunWanRelayServer`:
 
@@ -602,12 +602,12 @@ Wire `RoomMailboxStore` into `OmsWanRelayCore`:
   - `msg.type === "mailbox_ack_consume"`: call `this.mailbox.ackConsume(peer.roomId, peer.role, msg.upToSeq)`.
 - Add `core.handlePollHttp(url, authHeader)` serving `GET /oms-wan/v2/poll` in both Node `createWanRelayHttpServer` and `startBunWanRelayServer`, mounting `/data` volume (`OMS_RELAY_STORAGE_DIR=/data`) in `wan-relay/docker-compose.yml` and updating `wan-relay/server.d.mts`.
 
-- [ ] **Step 4: Run tests to verify both v1 and v2 relay suites pass**
+- [x] **Step 4: Run tests to verify both v1 and v2 relay suites pass**
 
 Run: `bun test mac-host/tests/wan-relay.test.ts mac-host/tests/wan-relay-mailbox-v2.test.ts`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add wan-relay/server.mjs wan-relay/server.d.mts wan-relay/docker-compose.yml mac-host/tests/wan-relay-mailbox-v2.test.ts
@@ -632,7 +632,7 @@ git commit -m "feat(wan-relay): add v2 persistent encrypted ring mailbox, afterS
   - `export function evaluateSmartAwayDecision(input: { policy: StayAwakePolicy; presenceState: "AT_DESK" | "AWAY" | "UNKNOWN"; power: PowerSourceSample; currentlyHoldingAssertion: boolean }): { shouldHoldCaffeinate: boolean; reason: string; emitLowBatteryWarning: boolean }`
   - `export async function runWanDoctor(params: { wssUrl: string; authToken: string; caCertPem?: string }): Promise<{ ok: boolean; checks: Array<{ step: string; ok: boolean; detail: string }>; remediationHint?: string }>`
 
-- [ ] **Step 1: Write the failing test in `mac-host/tests/smart-away-and-wan-doctor.test.ts`**
+- [x] **Step 1: Write the failing test in `mac-host/tests/smart-away-and-wan-doctor.test.ts`**
 
 ```typescript
 import { expect, test } from "bun:test";
@@ -725,12 +725,12 @@ test("runWanDoctor pinpoints HTTP 200 without WebSocket Upgrade (1002 root cause
 });
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `bun test mac-host/tests/smart-away-and-wan-doctor.test.ts`
 Expected: FAIL with missing modules `smart-away-guard.js` and `wan-doctor.js`.
 
-- [ ] **Step 3: Implement `smart-away-guard.ts`, `wan-doctor.ts`, and wire into `oms-daemon.ts` & `cli/index.ts`**
+- [x] **Step 3: Implement `smart-away-guard.ts`, `wan-doctor.ts`, and wire into `oms-daemon.ts` & `cli/index.ts`**
 
 Create `mac-host/src/daemon/smart-away-guard.ts`:
 ```typescript
@@ -903,12 +903,12 @@ export async function runWanDoctor(params: {
 
 Wire `stayAwakePolicy` (`auto_away` | `always` | `off`) into `oms-daemon.ts` presence listener and expose `oms wan doctor` + `oms stay-awake auto` in `mac-host/src/cli/index.ts`.
 
-- [ ] **Step 4: Run test and typecheck to verify it passes**
+- [x] **Step 4: Run test and typecheck to verify it passes**
 
 Run: `bun test mac-host/tests/smart-away-and-wan-doctor.test.ts && bun run typecheck`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add mac-host/src/daemon/smart-away-guard.ts mac-host/src/cli/wan-doctor.ts mac-host/src/daemon/oms-daemon.ts mac-host/src/cli/index.ts mac-host/tests/smart-away-and-wan-doctor.test.ts
@@ -933,7 +933,7 @@ git commit -m "feat(mac-host): add SmartAwayGuard auto-caffeinate policy and oms
   - Host JSON-RPC method `agent.session.diff` accepting `{ workspacePath?: string, backend?: string, sessionId?: string }` and returning `WorkspaceDiffSummary`
   - `PhoneSessionManager.postMailboxEnvelope(...)` queuing urgent `agent_event` / `approval_req` envelopes to `wan-relay v2` whenever `activeTier !== "LAN_WS"`
 
-- [ ] **Step 1: Write the failing test in `mac-host/tests/agent-git-diff.test.ts`**
+- [x] **Step 1: Write the failing test in `mac-host/tests/agent-git-diff.test.ts`**
 
 ```typescript
 import { expect, test } from "bun:test";
@@ -980,12 +980,12 @@ test("inspectWorkspaceGitDiff extracts modified and untracked files with bounded
 });
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run: `bun test mac-host/tests/agent-git-diff.test.ts`
 Expected: FAIL (`agent-git-diff.js` not found).
 
-- [ ] **Step 3: Implement `mac-host/src/agent/agent-git-diff.ts` and wire `agent.session.diff` + mailbox push**
+- [x] **Step 3: Implement `mac-host/src/agent/agent-git-diff.ts` and wire `agent.session.diff` + mailbox push**
 
 Create `mac-host/src/agent/agent-git-diff.ts`:
 ```typescript
@@ -1130,12 +1130,12 @@ export function inspectWorkspaceGitDiff(
 
 Register `req.method === "agent.session.diff"` in `mac-host/src/daemon/oms-daemon.ts` (resolving `workspacePath` directly or from `this.agentHub.getSessionDetail(backend, sessionId)`), and in `PhoneSessionManager` switch WAN path default upgrade compatibility to `/oms-wan/v2` (falling back cleanly to `/oms-wan/v1`) and post urgent `agent_event` envelopes via `sealMailboxEnvelope` when the phone is not actively paired on `LAN_WS`.
 
-- [ ] **Step 4: Run test suite and typecheck**
+- [x] **Step 4: Run test suite and typecheck**
 
 Run: `bun test mac-host/tests/agent-git-diff.test.ts && bun run typecheck`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add mac-host/src/agent/agent-git-diff.ts mac-host/src/daemon/oms-daemon.ts mac-host/src/transport/session-manager.ts mac-host/tests/agent-git-diff.test.ts
@@ -1159,7 +1159,7 @@ git commit -m "feat(agent): add structured agent.session.diff RPC and WAN v2 mai
   - `OmsTransportClient` persisting `lastAckedMailboxSeq` per Mac ID, appending `&afterSeq=<seq>` on WAN WebSocket connect, handling `mailbox_deliver` + `mailbox_ack_consume`, and exposing `pollWanMailboxOnce()`
   - `CockpitRuntimeCoordinator.loadAgentWorkspaceDiff(backend, sessionId, workspacePath)` calling `agent.session.diff` and rendering collapsible syntax-tinted diff hunks in `AgentSessionDetailScreen`
 
-- [ ] **Step 1: Write the failing JUnit test in `android-app/app/src/test/java/com/oms/client/transport/MailboxEnvelopeCryptoTest.kt`**
+- [x] **Step 1: Write the failing JUnit test in `android-app/app/src/test/java/com/oms/client/transport/MailboxEnvelopeCryptoTest.kt`**
 
 ```kotlin
 package com.oms.client.transport
@@ -1211,12 +1211,12 @@ class MailboxEnvelopeCryptoTest {
 }
 ```
 
-- [ ] **Step 2: Run Android unit test to verify it fails**
+- [x] **Step 2: Run Android unit test to verify it fails**
 
 Run: `cd android-app && ./gradlew :app:testDebugUnitTest --tests "com.oms.client.transport.MailboxEnvelopeCryptoTest"`
 Expected: FAIL (Unresolved reference `MailboxEnvelopeCrypto`).
 
-- [ ] **Step 3: Implement `MailboxEnvelopeCrypto.kt`, wire WAN v2 `afterSeq` in `OmsTransportClient.kt`, and add `[查看变更 Diff]` sheet in `ChisuAndMissionWorkspaces.kt`**
+- [x] **Step 3: Implement `MailboxEnvelopeCrypto.kt`, wire WAN v2 `afterSeq` in `OmsTransportClient.kt`, and add `[查看变更 Diff]` sheet in `ChisuAndMissionWorkspaces.kt`**
 
 Create `android-app/app/src/main/java/com/oms/client/transport/MailboxEnvelopeCrypto.kt`:
 ```kotlin
@@ -1376,12 +1376,12 @@ object MailboxEnvelopeCrypto {
 
 Wire `afterSeq` tracking + `mailbox_deliver` / `mailbox_ack_consume` handling in `OmsTransportClient.kt`, add `loadAgentWorkspaceDiff(...)` in `CockpitRuntimeCoordinator.kt`, and add a `[查看变更 Diff]` expandable sheet inside `AgentSessionDetailScreen` (`ChisuAndMissionWorkspaces.kt`).
 
-- [ ] **Step 4: Run full cross-platform test suites**
+- [x] **Step 4: Run full cross-platform test suites**
 
 Run: `bun run typecheck && bun run test && bun run test:android`
 Expected: ALL PASS (0 failures across TypeScript, `wan-relay`, and Android JVM unit suites).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add android-app/app/src/main/java/com/oms/client/transport/MailboxEnvelopeCrypto.kt android-app/app/src/main/java/com/oms/client/transport/OmsTransportClient.kt android-app/app/src/main/java/com/oms/client/cockpit/CockpitRuntimeCoordinator.kt android-app/app/src/main/java/com/oms/client/ui/cockpit/ChisuAndMissionWorkspaces.kt android-app/app/src/test/java/com/oms/client/transport/MailboxEnvelopeCryptoTest.kt

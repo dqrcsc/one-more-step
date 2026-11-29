@@ -88,6 +88,7 @@ import com.oms.client.OmsApplication
 import com.oms.client.capability.NotificationExecutor
 import com.oms.client.capability.SpeechAudioPolicy
 import com.oms.client.capability.VoiceRecorderHelper
+import com.oms.client.cockpit.AgentWorkspaceDiffUi
 import com.oms.client.cockpit.ChisuArticleDetailUi
 import com.oms.client.cockpit.ChisuArticleItemUi
 import com.oms.client.cockpit.ChisuDocumentParser
@@ -1247,6 +1248,7 @@ fun MissionHubWorkspaceView(
             onBack = { coordinator.closeSelectedAgentSession() },
             onRefresh = { coordinator.selectAndLoadAgentSession(selectedSession!!) },
             onCancel = { coordinator.cancelRemoteAgentSession(selectedSession!!.backend, selectedSession!!.sessionId) },
+            onFetchDiff = { coordinator.fetchAgentWorkspaceDiff(selectedSession!!) },
             onContinuePrompt = { followUp ->
                 val curSession = selectedSession!!
                 val draftKey = "${curSession.backend}:${curSession.sessionId}"
@@ -2354,9 +2356,14 @@ private fun AgentSessionDetailScreen(
     onBack: () -> Unit,
     onRefresh: () -> Unit,
     onCancel: () -> Unit,
+    onFetchDiff: suspend () -> AgentWorkspaceDiffUi?,
     onContinuePrompt: (String) -> Unit
 ) {
     val palette = OmsTheme.colors
+    val scope = rememberCoroutineScope()
+    var showDiffDialog by remember(session.sessionId) { mutableStateOf(false) }
+    var isLoadingDiff by remember(session.sessionId) { mutableStateOf(false) }
+    var currentDiff by remember(session.sessionId) { mutableStateOf<AgentWorkspaceDiffUi?>(null) }
     val draftKey = remember(session.backend, session.sessionId) { "${session.backend}:${session.sessionId}" }
     var followUpText by remember(draftKey) {
         mutableStateOf(OmsApplication.instance?.edgeStore?.loadAgentDraft(draftKey).orEmpty())
@@ -2410,6 +2417,21 @@ private fun AgentSessionDetailScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (macConnected && session.workspacePath.isNotBlank()) {
+                    OmsSecondaryButton(
+                        label = "Diff",
+                        icon = OmsIcons.Terminal,
+                        height = 32.dp,
+                        onClick = {
+                            showDiffDialog = true
+                            isLoadingDiff = true
+                            scope.launch {
+                                currentDiff = runCatching { onFetchDiff() }.getOrNull()
+                                isLoadingDiff = false
+                            }
+                        }
+                    )
+                }
                 if (session.status == "running") {
                     OmsSecondaryButton(
                         label = "中止",
@@ -2427,6 +2449,15 @@ private fun AgentSessionDetailScreen(
                     onClick = onRefresh
                 )
             }
+        }
+
+        if (showDiffDialog) {
+            AgentWorkspaceDiffDialog(
+                workspacePath = session.workspacePath,
+                isLoading = isLoadingDiff,
+                diff = currentDiff,
+                onDismiss = { showDiffDialog = false }
+            )
         }
 
         Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(palette.hairline))
@@ -3393,5 +3424,160 @@ private fun DropToMacSheetContent(onSubmitted: () -> Unit) {
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
+    }
+}
+
+@Composable
+private fun AgentWorkspaceDiffDialog(
+    workspacePath: String,
+    isLoading: Boolean,
+    diff: AgentWorkspaceDiffUi?,
+    onDismiss: () -> Unit
+) {
+    val palette = OmsTheme.colors
+    val expandedPaths = remember { mutableStateListOf<String>() }
+
+    Dialog(onDismissRequest = onDismiss) {
+        OmsSurfaceCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 240.dp, max = 600.dp)
+                .padding(vertical = 8.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "工作区代码变更 (Git Diff)",
+                            color = palette.textPrimary,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = workspacePath.substringAfterLast('/').ifBlank { workspacePath },
+                            color = palette.textTertiary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OmsSecondaryButton(label = "关闭", height = 30.dp, onClick = onDismiss)
+                }
+
+                when {
+                    isLoading -> {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                color = palette.accent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    diff == null || !diff.isGitRepo -> {
+                        Text(
+                            text = "无法获取该目录的 Git 变更（可能不是 Git 仓库或 Mac 连接已断开）。",
+                            color = palette.textSecondary,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(vertical = 18.dp)
+                        )
+                    }
+                    diff.files.isEmpty() -> {
+                        Text(
+                            text = "分支 ${diff.branch} 当前工作区干净，暂无未提交文件变更。",
+                            color = palette.textSecondary,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(vertical = 18.dp)
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = "分支 ${diff.branch} · ${diff.totalFiles} 个文件 (+${diff.totalAdditions} / -${diff.totalDeletions})",
+                            color = palette.accent,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(items = diff.files, key = { it.path }) { file ->
+                                val isExpanded = expandedPaths.contains(file.path) || diff.files.size <= 3
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.subtleSurface)
+                                        .clickable {
+                                            if (expandedPaths.contains(file.path)) expandedPaths.remove(file.path)
+                                            else expandedPaths.add(file.path)
+                                        }
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "[${file.status}] ${file.path}",
+                                            color = palette.textPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "+${file.additions} -${file.deletions}",
+                                            color = palette.textSecondary,
+                                            fontSize = 11.5.sp
+                                        )
+                                    }
+                                    if (isExpanded && file.patchExcerpt.isNotBlank()) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(palette.canvas)
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(1.5.dp)
+                                        ) {
+                                            file.patchExcerpt.lineSequence().take(80).forEach { line ->
+                                                val lineColor = when {
+                                                    line.startsWith("+") && !line.startsWith("+++") -> Color(0xFF10B981)
+                                                    line.startsWith("-") && !line.startsWith("---") -> palette.danger
+                                                    line.startsWith("@@") -> palette.accent
+                                                    else -> palette.textSecondary
+                                                }
+                                                Text(
+                                                    text = line,
+                                                    color = lineColor,
+                                                    fontSize = 11.sp,
+                                                    lineHeight = 15.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -1244,10 +1244,14 @@ class OmsTransportClient(
                 isConnectingWan.set(false)
                 return
             }
-            val finalHttpUrl = parsedHttpUrl.newBuilder()
+            val lastAckedSeq = readWanMailboxAckSeq(roomId)
+            val finalHttpUrlBuilder = parsedHttpUrl.newBuilder()
                 .setQueryParameter("room", roomId)
                 .setQueryParameter("role", "phone")
-                .build()
+            if (parsedHttpUrl.encodedPath.endsWith("/v2")) {
+                finalHttpUrlBuilder.setQueryParameter("afterSeq", lastAckedSeq.toString())
+            }
+            val finalHttpUrl = finalHttpUrlBuilder.build()
             val finalWsUrl = finalHttpUrl.toString()
                 .replaceFirst(Regex("^https://"), "wss://")
                 .replaceFirst(Regex("^http://"), "ws://")
@@ -1287,7 +1291,8 @@ class OmsTransportClient(
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     try {
                         val ctrl = JSONObject(text)
-                        if (ctrl.optInt("omsRelay", 0) != 1) {
+                        val relayVer = ctrl.optInt("omsRelay", 0)
+                        if (relayVer != 1 && relayVer != 2) {
                             closeSecureSource(FrameSource("WAN_WEBRTC", webSocket, null), "Text frames are not supported")
                             return
                         }
@@ -1316,6 +1321,23 @@ class OmsTransportClient(
                             }
                             "peer_left" -> {
                                 detachWanPeerSession(webSocket, "Mac host left WAN room")
+                            }
+                            "mailbox_deliver" -> {
+                                val seq = ctrl.optInt("seq", 0)
+                                val envObj = ctrl.optJSONObject("envelope")
+                                val currentCfg = repo.getPairedMac()
+                                if (envObj != null && currentCfg != null && isV2Pairing(currentCfg)) {
+                                    handleIncomingWanMailboxEnvelope(roomId, currentCfg.pairSecretHex, seq, envObj)
+                                    if (seq > 0) {
+                                        webSocket.send(
+                                            JSONObject()
+                                                .put("omsRelay", 2)
+                                                .put("type", "mailbox_ack_consume")
+                                                .put("upToSeq", readWanMailboxAckSeq(roomId))
+                                                .toString()
+                                        )
+                                    }
+                                }
                             }
                         }
                     } catch (_: Throwable) {
@@ -1355,6 +1377,98 @@ class OmsTransportClient(
         } catch (_: Throwable) {
             isConnectingWan.set(false)
         }
+    }
+
+    private val wanConsumedMsgIds = LinkedHashSet<String>()
+
+    private fun readWanMailboxAckSeq(roomId: String): Int {
+        val prefs = context.getSharedPreferences("oms_wan_mailbox_v2", Context.MODE_PRIVATE)
+        return prefs.getInt("ack_seq_$roomId", 0).coerceAtLeast(0)
+    }
+
+    private fun saveWanMailboxAckSeq(roomId: String, seq: Int) {
+        if (seq <= 0) return
+        val prefs = context.getSharedPreferences("oms_wan_mailbox_v2", Context.MODE_PRIVATE)
+        val cur = prefs.getInt("ack_seq_$roomId", 0)
+        if (seq > cur) {
+            prefs.edit().putInt("ack_seq_$roomId", seq).apply()
+        }
+    }
+
+    private fun handleIncomingWanMailboxEnvelope(
+        roomId: String,
+        pairSecretHex: String,
+        seq: Int,
+        envelope: JSONObject
+    ) {
+        runCatching {
+            val msgId = envelope.optString("clientMsgId")
+            val shouldProcess = synchronized(wanConsumedMsgIds) {
+                if (msgId.isNotBlank() && wanConsumedMsgIds.contains(msgId)) {
+                    false
+                } else {
+                    if (msgId.isNotBlank()) {
+                        wanConsumedMsgIds.add(msgId)
+                        while (wanConsumedMsgIds.size > 512) {
+                            val first = wanConsumedMsgIds.firstOrNull() ?: break
+                            wanConsumedMsgIds.remove(first)
+                        }
+                    }
+                    true
+                }
+            }
+            if (shouldProcess) {
+                val payload = MailboxEnvelopeCrypto.open(
+                    pairSecretHex = pairSecretHex,
+                    wanRoomId = roomId,
+                    expectedSenderRole = "host",
+                    envelope = envelope
+                )
+                when (envelope.optString("category")) {
+                    "agent_event" -> {
+                        com.oms.client.OmsApplication.instance?.cockpitCoordinator?.onRemoteAgentSessionEvent(payload)
+                    }
+                }
+            }
+            if (seq > 0) {
+                saveWanMailboxAckSeq(roomId, seq)
+            }
+        }
+    }
+
+    fun postWanMailboxCommand(
+        category: String,
+        priority: String = "urgent",
+        payload: JSONObject,
+        clientMsgId: String = OmsFrameProtocol.generateUuidV7()
+    ): Boolean {
+        val ws = wanWebSocket ?: return false
+        val paired = repo.getPairedMac() ?: return false
+        if (!isV2Pairing(paired)) return false
+        val roomId = paired.wanRoomId.ifBlank {
+            if (paired.macPubKeyBase64Url.isNotBlank()) {
+                OmsFrameProtocol.deriveWanRoomId(paired.macPubKeyBase64Url, repo.getOrCreatePhoneId())
+            } else ""
+        }
+        if (roomId.isBlank()) return false
+        return runCatching {
+            val env = MailboxEnvelopeCrypto.seal(
+                pairSecretHex = paired.pairSecretHex,
+                wanRoomId = roomId,
+                senderRole = "phone",
+                clientMsgId = clientMsgId,
+                category = category,
+                priority = priority,
+                payload = payload
+            )
+            ws.send(
+                JSONObject()
+                    .put("omsRelay", 2)
+                    .put("type", "mailbox_post")
+                    .put("envelope", env)
+                    .toString()
+            )
+        }.getOrDefault(false)
     }
 
     fun connectWanRelay(wssUrl: String) {

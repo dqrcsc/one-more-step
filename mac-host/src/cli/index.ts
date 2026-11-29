@@ -162,12 +162,13 @@ function getCliVersion(): string {
 const HELP_SECTIONS: Record<string, string> = {
   system: `【一、连接诊断、跨网中继与守护进程 (system)】
   oms status [--live]                           全维状态总览（在场 AT_DESK/AWAY、三级通道、手机遥测、中继、防休眠、微信尺素）
-  oms wan [status|test|on|off|set]              跨网加密中继（Tier 3 WAN）状态、HTTPS 延迟探测、开关与配置下发
+  oms wan [status|test|doctor|on|off|set]       跨网加密中继（Tier 3 WAN）状态、HTTPS 延迟探测、全链路握手诊断与配置下发
     • oms wan status                              查看本机与跨网中继房间连接状态
     • oms wan test                                实测本机到云端中继 HTTPS 健康度与 RTT 延迟
+    • oms wan doctor                              全链路诊断 HTTPS /health ➔ WebSocket 101 Upgrade ➔ v2 信箱轮询及反代修复建议
     • oms wan on | off                            启用或停用跨网远程加密通道
     • oms wan set --url <wss> --token <t> [--ca <pem>]  更新中继配置并自动加密同步至手机
-  oms stay-awake [status|on|off]                Mac 离家驻守防休眠（托管 caffeinate -i -s：允许息屏锁屏，防止断网睡眠）
+  oms stay-awake [status|auto|on|off]           Mac 离家驻守防休眠（托管 caffeinate -i -s：auto 离家自动驻守/回桌自动释放）
   oms pair [--json]                             生成 10 分钟有效的安全 v2 完整配对 URI 与本地无线安装页 (/install)
   oms ota                                       校验 SHA-256 与签名，向手机推送最新 APK 覆盖升级
   oms prefs [--auto-copy|--auto-preview|--auto-otp|--auto-wx-phone|--tts-voice|--unlock-pattern|--unlock-pin]
@@ -899,7 +900,18 @@ async function main() {
 
     case "wan": {
       const op = (positional[0] || "status").toLowerCase();
-      if (op === "test" || op === "probe") {
+      if (op === "doctor" || op === "diag" || op === "diagnose") {
+        const res = await ipc.call(
+          "wan.doctor",
+          {
+            wssUrl: typeof flags.url === "string" ? flags.url : positional[1],
+            authToken: typeof flags.token === "string" ? flags.token : undefined,
+            caCertPath: typeof flags.ca === "string" ? flags.ca : undefined,
+          },
+          20000
+        );
+        console.log(JSON.stringify(res, null, 2));
+      } else if (op === "test" || op === "probe") {
         const res = await ipc.call("wan.probe", {}, 12000);
         console.log(JSON.stringify(res, null, 2));
       } else if (op === "on" || op === "enable") {
@@ -926,11 +938,14 @@ async function main() {
     case "stay-awake":
     case "awake": {
       const op = (positional[0] || "status").toLowerCase();
-      if (op === "on" || op === "enable" || op === "true") {
-        const res = await ipc.call("host.stay_awake", { enabled: true });
+      if (op === "auto" || op === "auto_away" || op === "smart") {
+        const res = await ipc.call("host.stay_awake", { policy: "auto_away" });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (op === "on" || op === "always" || op === "enable" || op === "true") {
+        const res = await ipc.call("host.stay_awake", { policy: "always", enabled: true });
         console.log(JSON.stringify(res, null, 2));
       } else if (op === "off" || op === "disable" || op === "false") {
-        const res = await ipc.call("host.stay_awake", { enabled: false });
+        const res = await ipc.call("host.stay_awake", { policy: "off", enabled: false });
         console.log(JSON.stringify(res, null, 2));
       } else {
         const res = await ipc.call("host.stay_awake", {});

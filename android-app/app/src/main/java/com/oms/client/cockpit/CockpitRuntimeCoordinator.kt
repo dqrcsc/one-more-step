@@ -221,6 +221,24 @@ data class SecretaryBriefUi(
  *  - 3-Tier Memory Sync + Standalone Memory Center (`memory.center.*`, anti-resurrection tombstones)
  *  - Multi-Mac Heavy-Brain Hub (`Codex`, `Antigravity`, `WorkBuddy`, `OpenCode`) & Mac Remote OS Control
  */
+data class AgentWorkspaceFileDiffUi(
+    val path: String,
+    val status: String,
+    val additions: Int,
+    val deletions: Int,
+    val patchExcerpt: String
+)
+
+data class AgentWorkspaceDiffUi(
+    val isGitRepo: Boolean,
+    val branch: String,
+    val totalFiles: Int,
+    val totalAdditions: Int,
+    val totalDeletions: Int,
+    val truncated: Boolean,
+    val files: List<AgentWorkspaceFileDiffUi>
+)
+
 class CockpitRuntimeCoordinator(
     private val appContext: Context,
     val chatRepo: ChatMemoryRepository,
@@ -1958,6 +1976,42 @@ class CockpitRuntimeCoordinator(
             }
         }
     }
+
+    suspend fun fetchAgentWorkspaceDiff(session: RemoteAgentSessionUi): AgentWorkspaceDiffUi? =
+        withContext(Dispatchers.IO) {
+            val req = JSONObject().apply {
+                put("backend", session.backend)
+                put("sessionId", session.sessionId)
+                if (session.workspacePath.isNotBlank()) put("workspacePath", session.workspacePath)
+            }
+            val resp = transportClient.callHostRpc("agent.session.diff", req, 12_000L) ?: return@withContext null
+            val diffObj = resp.optJSONObject("diff") ?: return@withContext null
+            val filesArr = diffObj.optJSONArray("files")
+            val files = ArrayList<AgentWorkspaceFileDiffUi>(filesArr?.length() ?: 0)
+            if (filesArr != null) {
+                for (i in 0 until filesArr.length()) {
+                    val f = filesArr.optJSONObject(i) ?: continue
+                    files.add(
+                        AgentWorkspaceFileDiffUi(
+                            path = f.optString("path"),
+                            status = f.optString("status", "M"),
+                            additions = f.optInt("additions", 0),
+                            deletions = f.optInt("deletions", 0),
+                            patchExcerpt = f.optString("patchExcerpt", "")
+                        )
+                    )
+                }
+            }
+            AgentWorkspaceDiffUi(
+                isGitRepo = diffObj.optBoolean("isGitRepo", false),
+                branch = diffObj.optString("branch", ""),
+                totalFiles = diffObj.optInt("totalFiles", files.size),
+                totalAdditions = diffObj.optInt("totalAdditions", 0),
+                totalDeletions = diffObj.optInt("totalDeletions", 0),
+                truncated = diffObj.optBoolean("truncated", false),
+                files = files
+            )
+        }
 
     fun onRemoteAgentSessionEvent(params: JSONObject) {
         val backend = params.optString("backend", "codex")

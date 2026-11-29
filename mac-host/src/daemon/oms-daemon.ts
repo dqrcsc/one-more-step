@@ -68,7 +68,15 @@ import {
 } from "./mac-chrome-handoff.js";
 import { importEpubToVault, listImportedBooks } from "../knowledge/epub-importer.js";
 import { AgentSessionHub, type AgentSessionHubOptions } from "../agent/agent-session-hub.js";
+import { inspectWorkspaceGitDiff } from "../agent/agent-git-diff.js";
 import { MacOsController, type MacControlRuntimeContext } from "./mac-os-controller.js";
+import {
+  evaluateSmartAwayDecision,
+  sampleMacPowerSource,
+  type PowerSourceSample,
+  type StayAwakePolicy,
+} from "./smart-away-guard.js";
+import { runWanDoctor } from "../cli/wan-doctor.js";
 
 function normalizeAgentBackend(raw: unknown): AgentBackendType {
   if (raw === "agy" || raw === "workbuddy" || raw === "opencode") return raw;
@@ -81,6 +89,7 @@ export interface OmsHostConfig {
   wanRelay?: WanRelayClientConfig;
   wanOtaDownloadUrl?: string;
   stayAwakeEnabled?: boolean;
+  stayAwakePolicy?: StayAwakePolicy;
   enableBluetoothBridge: boolean;
   enableWeChatBridge?: boolean;
   wechatInternalPort?: number;
@@ -218,6 +227,10 @@ export class OmsDaemon {
   private lastKnownPhoneWifiSsid = "";
   private edgeCursorSyncTimer: Timer | null = null;
   private stayAwakeProc: ReturnType<typeof spawn> | null = null;
+  private stayAwakeHoldingAssertion = false;
+  private stayAwakeLastReason = "init";
+  private stayAwakePowerPollTimer: Timer | null = null;
+  private powerSampler: () => PowerSourceSample = sampleMacPowerSource;
 
   constructor(customHomeDir?: string) {
     this.homeDir = customHomeDir || path.join(os.homedir(), ".one_more_step");
@@ -275,10 +288,25 @@ export class OmsDaemon {
       defaultWorkspacePath: repoRoot,
     });
     this.agentHub.on("session_event", (evt: AgentSessionStreamEventParams) => {
-      if (this.session.getActiveTier() !== "DISCONNECTED") {
+      const tier = this.session.getActiveTier();
+      if (tier !== "DISCONNECTED") {
         void this.session
           .callPhone("agent.session.event", evt as unknown as Record<string, unknown>, 4000)
           .catch(() => {});
+      }
+      const statusUpper = String((evt as any).session?.status || (evt as any).status || "").toUpperCase();
+      const isMilestone =
+        statusUpper === "COMPLETED" ||
+        statusUpper === "DONE" ||
+        statusUpper === "ERROR" ||
+        statusUpper === "FAILED" ||
+        statusUpper === "WAITING_APPROVAL";
+      if (tier === "DISCONNECTED" || (tier === "WAN_WEBRTC" && isMilestone)) {
+        this.session.postWanMailboxEnvelope(
+          "agent_event",
+          isMilestone ? "urgent" : "normal",
+          evt as unknown as Record<string, unknown>,
+        );
       }
     });
 
@@ -293,6 +321,7 @@ export class OmsDaemon {
     });
 
     this.wireSessionEvents();
+    this.applyStayAwakeState(false);
     if (this.config.wanOtaDownloadUrl) {
       this.session.setWanOtaDownloadUrl(this.config.wanOtaDownloadUrl);
     }
@@ -481,26 +510,57 @@ export class OmsDaemon {
     return this.getHostPreferences();
   }
 
+  public getStayAwakePolicy(): StayAwakePolicy {
+    if (
+      this.config.stayAwakePolicy === "auto_away" ||
+      this.config.stayAwakePolicy === "always" ||
+      this.config.stayAwakePolicy === "off"
+    ) {
+      return this.config.stayAwakePolicy;
+    }
+    if (typeof this.config.stayAwakeEnabled === "boolean") {
+      return this.config.stayAwakeEnabled ? "always" : "off";
+    }
+    return "auto_away";
+  }
+
+  public setPowerSamplerForTest(sampler: () => PowerSourceSample): void {
+    this.powerSampler = sampler;
+    this.applyStayAwakeState(false);
+  }
+
   public getStayAwakeStatus(): {
     enabled: boolean;
+    policy: StayAwakePolicy;
+    holdingAssertion: boolean;
+    reason: string;
     running: boolean;
     pid: number | null;
     mode: string;
   } {
+    const policy = this.getStayAwakePolicy();
     const running = Boolean(this.stayAwakeProc && this.stayAwakeProc.exitCode === null && !this.stayAwakeProc.killed);
     return {
-      enabled: Boolean(this.config.stayAwakeEnabled),
+      enabled: policy !== "off",
+      policy,
+      holdingAssertion: this.stayAwakeHoldingAssertion,
+      reason: this.stayAwakeLastReason,
       running,
       pid: running ? this.stayAwakeProc?.pid ?? null : null,
       mode: "caffeinate -i -s (允许锁屏息屏，防止系统与网络休眠)",
     };
   }
 
-  public setStayAwakeEnabled(enabled: boolean) {
-    this.config.stayAwakeEnabled = enabled;
+  public setStayAwakePolicy(policy: StayAwakePolicy) {
+    this.config.stayAwakePolicy = policy;
+    this.config.stayAwakeEnabled = policy !== "off";
     this.saveConfig();
-    this.applyStayAwakeState();
+    this.applyStayAwakeState(true);
     return this.getStayAwakeStatus();
+  }
+
+  public setStayAwakeEnabled(enabled: boolean) {
+    return this.setStayAwakePolicy(enabled ? "always" : "off");
   }
 
   private buildMacControlContext(): MacControlRuntimeContext {
@@ -508,20 +568,61 @@ export class OmsDaemon {
       macId: this.identity.deviceId,
       macName: os.hostname().replace(/\.local$/i, "") || "Mac",
       activeTier: this.session.getActiveTier(),
-      stayAwakeEnabled: Boolean(this.config.stayAwakeEnabled),
+      stayAwakeEnabled: this.getStayAwakeStatus().enabled,
       onSetStayAwake: (en: boolean) => this.setStayAwakeEnabled(en).enabled,
     };
   }
 
-  private applyStayAwakeState(): void {
-    if (!this.config.stayAwakeEnabled) {
+  private ensureStayAwakePowerMonitor(): void {
+    if (this.stayAwakePowerPollTimer) return;
+    this.stayAwakePowerPollTimer = setInterval(() => {
+      this.applyStayAwakeState(true);
+    }, 60_000);
+    (this.stayAwakePowerPollTimer as any).unref?.();
+  }
+
+  private applyStayAwakeState(allowSpawn = true): void {
+    const policy = this.getStayAwakePolicy();
+    const presenceState = this.session.presence.getSnapshot().state;
+    const power = this.powerSampler();
+    const decision = evaluateSmartAwayDecision({
+      policy,
+      presenceState,
+      power,
+      currentlyHoldingAssertion: this.stayAwakeHoldingAssertion,
+    });
+    this.stayAwakeHoldingAssertion = decision.shouldHoldCaffeinate;
+    this.stayAwakeLastReason = decision.reason;
+
+    if (decision.emitLowBatteryWarning && this.session.getActiveTier() !== "DISCONNECTED") {
+      void this.session
+        .callPhone(
+          "notify.push",
+          {
+            title: "Mac 电量低于 25% · 已释放离家防休眠",
+            body: `当前电量 ${power.batteryPct}%，已恢复系统原生休眠策略以保护电池。`,
+            level: "urgent",
+          },
+          4000,
+        )
+        .catch(() => {});
+    }
+
+    if (!decision.shouldHoldCaffeinate) {
       this.stopStayAwakeProcess();
+      return;
+    }
+    if (!allowSpawn) {
       return;
     }
     if (this.stayAwakeProc && this.stayAwakeProc.exitCode === null && !this.stayAwakeProc.killed) {
       return;
     }
-    if (process.platform !== "darwin" || process.env.OMS_DISABLE_OSASCRIPT === "1") {
+    if (
+      process.platform !== "darwin" ||
+      process.env.OMS_TEST_ISOLATION === "1" ||
+      process.env.OMS_DISABLE_OSASCRIPT === "1"
+    ) {
       return;
     }
     try {
@@ -584,7 +685,7 @@ export class OmsDaemon {
     try {
       const u = new URL(cfg.wssUrl);
       u.protocol = u.protocol === "wss:" ? "https:" : "http:";
-      u.pathname = u.pathname.replace(/\/v1\/?$/, "/health");
+      u.pathname = u.pathname.replace(/\/v[12]\/?$/, "/health");
       if (!u.pathname.endsWith("/health")) {
         u.pathname = u.pathname.replace(/\/+$/, "") + "/health";
       }
@@ -615,6 +716,37 @@ export class OmsDaemon {
         sessionStatus: this.session.getWanRelayStatus(),
       };
     }
+  }
+
+  public async runWanRelayDoctor(overrides?: {
+    wssUrl?: string;
+    authToken?: string;
+    caCertPem?: string;
+    caCertPath?: string;
+  }) {
+    const cfg = this.config.wanRelay;
+    const wssUrl =
+      typeof overrides?.wssUrl === "string" && overrides.wssUrl.trim()
+        ? overrides.wssUrl.trim()
+        : cfg?.wssUrl || this.config.wanRelayWssUrl || "";
+    const authToken =
+      typeof overrides?.authToken === "string" && overrides.authToken.trim()
+        ? overrides.authToken.trim()
+        : cfg?.authToken || "";
+    let caCertPem = typeof overrides?.caCertPem === "string" ? overrides.caCertPem : cfg?.caCertPem;
+    if (typeof overrides?.caCertPath === "string" && overrides.caCertPath.trim()) {
+      caCertPem = fs.readFileSync(overrides.caCertPath.trim(), "utf8");
+    }
+    const diag = await runWanDoctor({
+      wssUrl,
+      authToken,
+      ...(caCertPem ? { caCertPem } : {}),
+    });
+    return {
+      ...diag,
+      sessionStatus: this.session.getWanRelayStatus(),
+      stayAwake: this.getStayAwakeStatus(),
+    };
   }
 
   public resolveNeuralTtsVoice(rawVoice?: string): { alias: string; voiceId: string; label: string } {
@@ -907,6 +1039,11 @@ export class OmsDaemon {
   }
 
   private wireSessionEvents(): void {
+    this.session.presence.on("change", () => {
+      this.applyStayAwakeState(true);
+      this.syncMacHudState();
+    });
+
     this.session.on("trustStore", (devices: TrustedPhoneDevice[]) => {
       this.saveTrustedDevices(devices);
     });
@@ -914,6 +1051,42 @@ export class OmsDaemon {
     this.session.on("hidInput", (hid: HidInputPayload) => {
       this.macControl.handleHidInputFrame(hid);
     });
+
+    this.session.on(
+      "wanMailboxMessage",
+      (msg: { category: string; clientMsgId: string; payload: Record<string, any> }) => {
+        if (msg.category === "agent_cmd" && msg.payload) {
+          const p = msg.payload;
+          const action = String(p.action || "start").toLowerCase();
+          try {
+            if (action === "start" && typeof p.prompt === "string" && p.prompt.trim()) {
+              this.agentHub.startSession({
+                clientRequestId: String(p.clientRequestId || msg.clientMsgId),
+                backend: normalizeAgentBackend(p.backend),
+                prompt: this.enrichAgentPromptWithRecentCurated(p.prompt),
+                workspacePath: typeof p.workspacePath === "string" ? p.workspacePath : undefined,
+                titleHint: typeof p.titleHint === "string" ? p.titleHint : undefined,
+              });
+            } else if (
+              action === "continue" &&
+              typeof p.sessionId === "string" &&
+              typeof p.prompt === "string" &&
+              p.prompt.trim()
+            ) {
+              this.agentHub.continueSession({
+                clientRequestId: String(p.clientRequestId || msg.clientMsgId),
+                backend: normalizeAgentBackend(p.backend),
+                sessionId: p.sessionId,
+                prompt: this.enrichAgentPromptWithRecentCurated(p.prompt),
+                workspacePath: typeof p.workspacePath === "string" ? p.workspacePath : undefined,
+              });
+            } else if (action === "cancel" && typeof p.sessionId === "string") {
+              this.agentHub.cancelSession(normalizeAgentBackend(p.backend), p.sessionId);
+            }
+          } catch {}
+        }
+      },
+    );
 
     this.session.on("tierChanged", (evt: { previous: string; current: string }) => {
       if (evt?.current === "DISCONNECTED") {
@@ -1603,6 +1776,23 @@ export class OmsDaemon {
               String(p.sessionId || "")
             );
             reply({ result: { ok: cancelled } });
+          } else if (req.method === "agent.session.diff") {
+            const p = (req.params || {}) as {
+              workspacePath?: string;
+              backend?: string;
+              sessionId?: string;
+              maxTotalChars?: number;
+            };
+            let targetWorkspace = String(p.workspacePath || "").trim();
+            if (!targetWorkspace && p.sessionId) {
+              const detail = this.agentHub.getSessionDetail(
+                normalizeAgentBackend(p.backend),
+                String(p.sessionId),
+              );
+              targetWorkspace = String(detail.session?.workspacePath || "").trim();
+            }
+            const diff = inspectWorkspaceGitDiff(targetWorkspace, p.maxTotalChars ?? 48_000);
+            reply({ result: { ok: true, workspacePath: targetWorkspace, diff } });
           } else {
             reply({ result: { ack: true } });
           }
@@ -2767,7 +2957,8 @@ export class OmsDaemon {
         wanRelayWssUrl: this.config.wanRelayWssUrl,
         wanRelay: this.config.wanRelay,
       });
-      this.applyStayAwakeState();
+      this.applyStayAwakeState(true);
+      this.ensureStayAwakePowerMonitor();
       this.syncAirpodsConfigToBridgeAndPhone();
 
       if (process.platform === "darwin" && process.env.OMS_DISABLE_OSASCRIPT !== "1") {
@@ -2993,7 +3184,24 @@ export class OmsDaemon {
         return await this.probeWanRelayHealth();
       }
 
+      case "wan.doctor": {
+        return await this.runWanRelayDoctor(params);
+      }
+
       case "host.stay_awake": {
+        if (typeof params.policy === "string") {
+          const normalized = params.policy.trim().toLowerCase();
+          if (normalized === "auto" || normalized === "auto_away") {
+            return this.setStayAwakePolicy("auto_away");
+          }
+          if (normalized === "always" || normalized === "on" || normalized === "true") {
+            return this.setStayAwakePolicy("always");
+          }
+          if (normalized === "off" || normalized === "false") {
+            return this.setStayAwakePolicy("off");
+          }
+          throw new Error(`Invalid stay-awake policy: ${params.policy}`);
+        }
         if (typeof params.enabled === "boolean") {
           return this.setStayAwakeEnabled(params.enabled);
         }
@@ -4411,6 +4619,10 @@ export class OmsDaemon {
     if (this.hudServer) {
       await this.hudServer.stop();
       this.hudServer = null;
+    }
+    if (this.stayAwakePowerPollTimer) {
+      clearInterval(this.stayAwakePowerPollTimer);
+      this.stayAwakePowerPollTimer = null;
     }
     this.stopStayAwakeProcess();
     this.agentHub.stopAll();

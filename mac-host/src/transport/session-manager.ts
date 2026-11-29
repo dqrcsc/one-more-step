@@ -41,6 +41,11 @@ import {
   generateSecureEphemeral,
   secureRandomHex,
   establishSecureSession,
+  MailboxCategory,
+  MailboxEnvelopeV2,
+  MailboxPriority,
+  openMailboxEnvelope,
+  sealMailboxEnvelope,
 } from "@oms/shared-protocol";
 import { ConnectionDiagnostics } from "./connection-diagnostics.js";
 import { PresenceEngine } from "./presence-engine.js";
@@ -1005,14 +1010,50 @@ export class PhoneSessionManager extends EventEmitter {
     };
   }
 
-  private resolvePrimaryWanRoomId(): string | null {
+  private resolvePrimaryWanCredentials(): { roomId: string; pairSecretHex: string } | null {
     for (const dev of this.trustedDevices.values()) {
       if (dev.pairingVersion === 2 && dev.pairSecretHex) {
-        if (dev.wanRoomId) return dev.wanRoomId;
-        return deriveWanRoomId(this.hostIdentity.publicKeyBase64Url, dev.phoneId);
+        const roomId =
+          dev.wanRoomId || deriveWanRoomId(this.hostIdentity.publicKeyBase64Url, dev.phoneId);
+        return { roomId, pairSecretHex: dev.pairSecretHex };
       }
     }
     return null;
+  }
+
+  private resolvePrimaryWanRoomId(): string | null {
+    return this.resolvePrimaryWanCredentials()?.roomId ?? null;
+  }
+
+  private wanAckedSeq = 0;
+  private wanConsumedMsgIds = new Set<string>();
+
+  public postWanMailboxEnvelope(
+    category: MailboxCategory,
+    priority: MailboxPriority,
+    payload: Record<string, unknown>,
+    clientMsgId = generateUuidV7(),
+  ): boolean {
+    if (!this.wanRelayWs || this.wanRelayWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const creds = this.resolvePrimaryWanCredentials();
+    if (!creds) return false;
+    try {
+      const envelope = sealMailboxEnvelope({
+        pairSecretHex: creds.pairSecretHex,
+        wanRoomId: creds.roomId,
+        senderRole: "host",
+        clientMsgId,
+        category,
+        priority,
+        payload,
+      });
+      this.wanRelayWs.send(JSON.stringify({ omsRelay: 2, type: "mailbox_post", envelope }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   public configureWanRelay(cfg: WanRelayClientConfig | null): void {
@@ -1093,6 +1134,9 @@ export class PhoneSessionManager extends EventEmitter {
       const url = new URL(cfg.wssUrl);
       url.searchParams.set("room", roomId);
       url.searchParams.set("role", "host");
+      if (/\/v2\/?$/.test(url.pathname)) {
+        url.searchParams.set("afterSeq", String(this.wanAckedSeq));
+      }
       const targetUrl = url.toString();
       this.wanBoundRoomId = roomId;
       const wsOptions: Record<string, any> = {
@@ -1129,7 +1173,7 @@ export class PhoneSessionManager extends EventEmitter {
         if (typeof ev.data === "string") {
           try {
             const ctrl = JSON.parse(ev.data);
-            if (ctrl?.omsRelay === 1) {
+            if (ctrl?.omsRelay === 1 || ctrl?.omsRelay === 2) {
               if (ctrl.event === "waiting_for_peer") {
                 detachCurrentPairPipe();
               } else if (ctrl.event === "peer_paired") {
@@ -1163,6 +1207,49 @@ export class PhoneSessionManager extends EventEmitter {
               } else if (ctrl.event === "peer_left") {
                 if (!ctrl.pairId || ctrl.pairId === this.wanPairId) {
                   detachCurrentPairPipe();
+                }
+              } else if (ctrl.event === "mailbox_deliver" && ctrl.envelope) {
+                const seq = typeof ctrl.seq === "number" ? ctrl.seq : 0;
+                const creds = this.resolvePrimaryWanCredentials();
+                if (creds && creds.roomId === roomId) {
+                  try {
+                    const env = ctrl.envelope as MailboxEnvelopeV2;
+                    if (!this.wanConsumedMsgIds.has(env.clientMsgId)) {
+                      const payload = openMailboxEnvelope({
+                        pairSecretHex: creds.pairSecretHex,
+                        wanRoomId: creds.roomId,
+                        expectedSenderRole: "phone",
+                        envelope: env,
+                      });
+                      this.wanConsumedMsgIds.add(env.clientMsgId);
+                      if (this.wanConsumedMsgIds.size > 512) {
+                        const oldest = this.wanConsumedMsgIds.values().next().value;
+                        if (oldest) this.wanConsumedMsgIds.delete(oldest);
+                      }
+                      this.emit("wanMailboxMessage", {
+                        seq,
+                        clientMsgId: env.clientMsgId,
+                        category: env.category,
+                        priority: env.priority,
+                        createdAtMs: env.createdAtMs,
+                        payload,
+                      });
+                    }
+                    if (seq > this.wanAckedSeq) {
+                      this.wanAckedSeq = seq;
+                    }
+                    if (ws.readyState === WebSocket.OPEN && seq > 0) {
+                      ws.send(
+                        JSON.stringify({
+                          omsRelay: 2,
+                          type: "mailbox_ack_consume",
+                          upToSeq: this.wanAckedSeq,
+                        }),
+                      );
+                    }
+                  } catch {
+                    // Reject unauthenticated/expired envelope without crashing relay connection
+                  }
                 }
               }
             }
