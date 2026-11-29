@@ -27,6 +27,18 @@ data class ChatThreadModel(
     val updatedAtMs: Long
 )
 
+data class AssistantRichCardModel(
+    val cardId: String,
+    val kind: String, // "remote_agent" | "todo_commitment" | "watch_registered" | "vault_hit"
+    val title: String,
+    val subtitle: String = "",
+    val backend: String = "",
+    val sessionId: String = "",
+    val workspacePath: String = "",
+    val status: String = "",
+    val extra: String = ""
+)
+
 data class ChatMessageModel(
     val messageId: String,
     val threadId: String,
@@ -38,6 +50,8 @@ data class ChatMessageModel(
     val calendarActions: List<ProposedCalendarAction> = emptyList(),
     val alarmActions: List<ProposedAlarmAction> = emptyList(),
     val phoneToolActions: List<com.oms.core.ai.ProposedPhoneToolAction> = emptyList(),
+    val richCards: List<AssistantRichCardModel> = emptyList(),
+    val toolBadges: List<String> = emptyList(),
     val specimenCard: FieldGuideSpecimenCard? = null,
     val imageLocalPath: String? = null,
     val status: String = "DONE", // "STREAMING" | "DONE" | "ERROR"
@@ -266,7 +280,16 @@ class ChatMemoryRepository(context: Context) :
             put("reasoning", msg.reasoning)
             put("model_used", msg.modelUsed)
             put("sources_json", encodeSources(msg.sources))
-            put("actions_json", encodeActions(msg.calendarActions, msg.alarmActions, msg.phoneToolActions))
+            put(
+                "actions_json",
+                encodeActions(
+                    msg.calendarActions,
+                    msg.alarmActions,
+                    msg.phoneToolActions,
+                    msg.richCards,
+                    msg.toolBadges
+                )
+            )
             put("specimen_json", msg.specimenCard?.let(::encodeSpecimen).orEmpty())
             put("image_local_path", msg.imageLocalPath)
             put("status", msg.status)
@@ -321,7 +344,7 @@ class ChatMemoryRepository(context: Context) :
             arrayOf(threadId)
         ).use { c ->
             while (c.moveToNext()) {
-                val (cals, alarms, phoneTools) = decodeActions(c.getString(7).orEmpty())
+                val decoded = decodeActions(c.getString(7).orEmpty())
                 list.add(
                     ChatMessageModel(
                         messageId = c.getString(0),
@@ -331,9 +354,11 @@ class ChatMemoryRepository(context: Context) :
                         reasoning = c.getString(4).orEmpty(),
                         modelUsed = c.getString(5).orEmpty(),
                         sources = decodeSources(c.getString(6).orEmpty()),
-                        calendarActions = cals,
-                        alarmActions = alarms,
-                        phoneToolActions = phoneTools,
+                        calendarActions = decoded.calendars,
+                        alarmActions = decoded.alarms,
+                        phoneToolActions = decoded.phoneTools,
+                        richCards = decoded.richCards,
+                        toolBadges = decoded.toolBadges,
                         specimenCard = decodeSpecimen(c.getString(8).orEmpty()),
                         imageLocalPath = c.getString(9),
                         status = c.getString(10).orEmpty().ifBlank { "DONE" },
@@ -645,10 +670,20 @@ class ChatMemoryRepository(context: Context) :
         }
     }.getOrDefault(emptyList())
 
+    private data class DecodedMessageActions(
+        val calendars: List<ProposedCalendarAction> = emptyList(),
+        val alarms: List<ProposedAlarmAction> = emptyList(),
+        val phoneTools: List<com.oms.core.ai.ProposedPhoneToolAction> = emptyList(),
+        val richCards: List<AssistantRichCardModel> = emptyList(),
+        val toolBadges: List<String> = emptyList()
+    )
+
     private fun encodeActions(
         cals: List<ProposedCalendarAction>,
         alarms: List<ProposedAlarmAction>,
-        phoneTools: List<com.oms.core.ai.ProposedPhoneToolAction> = emptyList()
+        phoneTools: List<com.oms.core.ai.ProposedPhoneToolAction> = emptyList(),
+        richCards: List<AssistantRichCardModel> = emptyList(),
+        toolBadges: List<String> = emptyList()
     ): String {
         val calArr = JSONArray()
         for (c in cals) {
@@ -683,15 +718,32 @@ class ChatMemoryRepository(context: Context) :
                     .put("requiresConfirm", t.requiresConfirm)
             )
         }
+        val cardArr = JSONArray()
+        for (rc in richCards) {
+            cardArr.put(
+                JSONObject()
+                    .put("cardId", rc.cardId)
+                    .put("kind", rc.kind)
+                    .put("title", rc.title)
+                    .put("subtitle", rc.subtitle)
+                    .put("backend", rc.backend)
+                    .put("sessionId", rc.sessionId)
+                    .put("workspacePath", rc.workspacePath)
+                    .put("status", rc.status)
+                    .put("extra", rc.extra)
+            )
+        }
         return JSONObject()
             .put("calendars", calArr)
             .put("alarms", alArr)
             .put("phoneTools", toolArr)
+            .put("richCards", cardArr)
+            .put("toolBadges", JSONArray(toolBadges))
             .toString()
     }
 
-    private fun decodeActions(raw: String): Triple<List<ProposedCalendarAction>, List<ProposedAlarmAction>, List<com.oms.core.ai.ProposedPhoneToolAction>> = runCatching {
-        if (raw.isBlank()) return Triple(emptyList(), emptyList(), emptyList())
+    private fun decodeActions(raw: String): DecodedMessageActions = runCatching {
+        if (raw.isBlank()) return DecodedMessageActions()
         val root = JSONObject(raw)
         val cals = ArrayList<ProposedCalendarAction>()
         root.optJSONArray("calendars")?.let { arr ->
@@ -745,8 +797,37 @@ class ChatMemoryRepository(context: Context) :
                 }
             }
         }
-        Triple(cals, alarms, phoneTools)
-    }.getOrDefault(Triple(emptyList(), emptyList(), emptyList()))
+        val richCards = ArrayList<AssistantRichCardModel>()
+        root.optJSONArray("richCards")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val kind = o.optString("kind", "").trim()
+                if (kind.isNotEmpty()) {
+                    richCards.add(
+                        AssistantRichCardModel(
+                            cardId = o.optString("cardId", "rc_$i"),
+                            kind = kind,
+                            title = o.optString("title", ""),
+                            subtitle = o.optString("subtitle", ""),
+                            backend = o.optString("backend", ""),
+                            sessionId = o.optString("sessionId", ""),
+                            workspacePath = o.optString("workspacePath", ""),
+                            status = o.optString("status", ""),
+                            extra = o.optString("extra", "")
+                        )
+                    )
+                }
+            }
+        }
+        val toolBadges = ArrayList<String>()
+        root.optJSONArray("toolBadges")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val b = arr.optString(i, "").trim()
+                if (b.isNotEmpty()) toolBadges.add(b)
+            }
+        }
+        DecodedMessageActions(cals, alarms, phoneTools, richCards, toolBadges)
+    }.getOrDefault(DecodedMessageActions())
 
     private fun encodeSpecimen(card: FieldGuideSpecimenCard): String = JSONObject().apply {
         put("specimenId", card.specimenId)

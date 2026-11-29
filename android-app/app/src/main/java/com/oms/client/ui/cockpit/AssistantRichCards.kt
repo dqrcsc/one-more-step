@@ -1,0 +1,477 @@
+package com.oms.client.ui.cockpit
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import com.oms.client.cockpit.AgentWorkspaceDiffUi
+import com.oms.client.cockpit.AssistantRichCardModel
+import com.oms.client.cockpit.CockpitRuntimeCoordinator
+import com.oms.client.cockpit.RemoteAgentSessionUi
+import com.oms.client.ui.theme.OmsIcons
+import com.oms.client.ui.theme.OmsSecondaryButton
+import com.oms.client.ui.theme.OmsSurfaceCard
+import com.oms.client.ui.theme.OmsTheme
+import kotlinx.coroutines.launch
+
+@Composable
+fun ExecutiveToolBadgesStrip(
+    badges: List<String>,
+    modifier: Modifier = Modifier
+) {
+    if (badges.isEmpty()) return
+    val palette = OmsTheme.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        badges.forEach { badge ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.subtleSurface)
+                    .border(0.6.dp, palette.hairline, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Icon(
+                    imageVector = OmsIcons.Check,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(12.dp)
+                )
+                Text(
+                    text = badge,
+                    color = palette.textSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun InlineAssistantRichCardView(
+    card: AssistantRichCardModel,
+    coordinator: CockpitRuntimeCoordinator,
+    onOpenInMissionHub: (RemoteAgentSessionUi) -> Unit
+) {
+    when (card.kind) {
+        "remote_agent" -> InlineRemoteAgentLiveCard(
+            card = card,
+            coordinator = coordinator,
+            onOpenInMissionHub = onOpenInMissionHub
+        )
+        "todo_commitment" -> InlineTodoRichCard(
+            card = card,
+            coordinator = coordinator
+        )
+        "watch_registered" -> InlineWatchStatusPill(card = card)
+    }
+}
+
+@Composable
+private fun InlineRemoteAgentLiveCard(
+    card: AssistantRichCardModel,
+    coordinator: CockpitRuntimeCoordinator,
+    onOpenInMissionHub: (RemoteAgentSessionUi) -> Unit
+) {
+    val palette = OmsTheme.colors
+    val scope = rememberCoroutineScope()
+    val sessions by coordinator.agentSessionsFlow.collectAsState()
+    val liveSession = remember(sessions, card.backend, card.sessionId) {
+        sessions.firstOrNull {
+            it.backend == card.backend && it.sessionId == card.sessionId
+        }
+    }
+
+    val statusRaw = (liveSession?.status ?: card.status).lowercase()
+    val isRunning = statusRaw == "running" || statusRaw == "queued_mailbox"
+    val isError = statusRaw == "error" || statusRaw == "failed"
+    val statusLabel = when {
+        statusRaw == "queued_mailbox" -> "☁️ 云端密文待发"
+        isRunning -> "运行中"
+        isError -> "执行异常"
+        statusRaw in setOf("completed", "done", "idle") -> "已就绪"
+        else -> statusRaw.ifBlank { "已派发" }
+    }
+    val statusColor = when {
+        isRunning -> palette.accent
+        isError -> palette.danger
+        else -> Color(0xFF10B981)
+    }
+    val agentLabel = when (card.backend.lowercase()) {
+        "agy", "antigravity" -> "Antigravity"
+        "workbuddy" -> "WorkBuddy"
+        "opencode" -> "OpenCode"
+        else -> "Codex"
+    }
+    val workspacePath = liveSession?.workspacePath?.ifBlank { card.workspacePath } ?: card.workspacePath
+    val repoName = workspacePath.substringAfterLast('/').ifBlank { "Mac 工作区" }
+    val summaryLine = liveSession?.lastSummary?.takeIf { it.isNotBlank() } ?: card.subtitle
+
+    var showInlineDiff by remember(card.cardId) { mutableStateOf(false) }
+    var isLoadingDiff by remember(card.cardId) { mutableStateOf(false) }
+    var diffSnap by remember(card.cardId) { mutableStateOf<AgentWorkspaceDiffUi?>(null) }
+
+    OmsSurfaceCard(
+        cornerRadius = 16.dp,
+        contentPadding = PaddingValues(13.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                    Text(
+                        text = "$agentLabel · $repoName",
+                        color = palette.textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = statusLabel,
+                    color = statusColor,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            Text(
+                text = liveSession?.title?.ifBlank { card.title } ?: card.title,
+                color = palette.textPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            if (summaryLine.isNotBlank()) {
+                Text(
+                    text = summaryLine,
+                    color = palette.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (workspacePath.isNotBlank()) {
+                    OmsSecondaryButton(
+                        label = "查看 Diff",
+                        icon = OmsIcons.Terminal,
+                        height = 30.dp,
+                        onClick = {
+                            showInlineDiff = true
+                            isLoadingDiff = true
+                            scope.launch {
+                                val target = liveSession ?: RemoteAgentSessionUi(
+                                    sessionId = card.sessionId,
+                                    backend = card.backend.ifBlank { "codex" },
+                                    origin = "mobile",
+                                    title = card.title,
+                                    workspacePath = workspacePath,
+                                    status = statusRaw,
+                                    lastSummary = summaryLine,
+                                    updatedAtMs = System.currentTimeMillis(),
+                                    canContinue = true
+                                )
+                                diffSnap = runCatching { coordinator.fetchAgentWorkspaceDiff(target) }.getOrNull()
+                                isLoadingDiff = false
+                            }
+                        }
+                    )
+                }
+
+                if (card.sessionId.isNotBlank() && !card.sessionId.startsWith("mailbox_")) {
+                    OmsSecondaryButton(
+                        label = "进协同舱",
+                        icon = OmsIcons.Laptop,
+                        height = 30.dp,
+                        onClick = {
+                            val target = liveSession ?: RemoteAgentSessionUi(
+                                sessionId = card.sessionId,
+                                backend = card.backend.ifBlank { "codex" },
+                                origin = "mobile",
+                                title = card.title,
+                                workspacePath = workspacePath,
+                                status = statusRaw,
+                                lastSummary = summaryLine,
+                                updatedAtMs = System.currentTimeMillis(),
+                                canContinue = true
+                            )
+                            onOpenInMissionHub(target)
+                        }
+                    )
+                }
+
+                if (isRunning && card.sessionId.isNotBlank() && !card.sessionId.startsWith("mailbox_")) {
+                    OmsSecondaryButton(
+                        label = "中止",
+                        icon = OmsIcons.StopSquare,
+                        height = 30.dp,
+                        contentColor = palette.danger,
+                        onClick = {
+                            coordinator.cancelRemoteAgentSession(card.backend.ifBlank { "codex" }, card.sessionId)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showInlineDiff) {
+        InlineChatDiffModal(
+            workspacePath = workspacePath,
+            isLoading = isLoadingDiff,
+            diff = diffSnap,
+            onDismiss = { showInlineDiff = false }
+        )
+    }
+}
+
+@Composable
+private fun InlineTodoRichCard(
+    card: AssistantRichCardModel,
+    coordinator: CockpitRuntimeCoordinator
+) {
+    val palette = OmsTheme.colors
+    val brief by coordinator.secretaryBriefFlow.collectAsState()
+    val matchedLoop = remember(brief, card.sessionId, card.title) {
+        brief?.openLoops?.firstOrNull {
+            (card.sessionId.isNotBlank() && it.id == card.sessionId) || it.title == card.title
+        }
+    }
+    var localDone by remember(card.cardId) { mutableStateOf(card.status == "done") }
+    val isDone = if (matchedLoop != null) matchedLoop.status == "done" else localDone
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.subtleSurface)
+            .border(0.7.dp, palette.hairline, RoundedCornerShape(14.dp))
+            .clickable {
+                if (matchedLoop != null) {
+                    coordinator.toggleCommitment(matchedLoop.id)
+                } else {
+                    localDone = !localDone
+                }
+            }
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(18.dp)
+                .clip(CircleShape)
+                .background(if (isDone) palette.accent else Color.Transparent)
+                .border(1.4.dp, palette.accent, CircleShape)
+        ) {
+            if (isDone) {
+                Icon(OmsIcons.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
+            }
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = card.title,
+                color = if (isDone) palette.textTertiary else palette.textPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+            if (card.subtitle.isNotBlank()) {
+                Text(
+                    text = card.subtitle,
+                    color = palette.accent,
+                    fontSize = 11.5.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InlineWatchStatusPill(card: AssistantRichCardModel) {
+    val palette = OmsTheme.colors
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.accentSoft)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Icon(OmsIcons.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.size(13.dp))
+        Text(
+            text = card.title.ifBlank { "已开启后台盯办 · 任务完工将主动通知汇报" },
+            color = palette.accent,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium
+        )
+    }
+}
+
+@Composable
+private fun InlineChatDiffModal(
+    workspacePath: String,
+    isLoading: Boolean,
+    diff: AgentWorkspaceDiffUi?,
+    onDismiss: () -> Unit
+) {
+    val palette = OmsTheme.colors
+    val expanded = remember { mutableStateListOf<String>() }
+
+    Dialog(onDismissRequest = onDismiss) {
+        OmsSurfaceCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 220.dp, max = 560.dp)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "代码变更审阅 · ${workspacePath.substringAfterLast('/')}",
+                        color = palette.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OmsSecondaryButton(label = "关闭", height = 28.dp, onClick = onDismiss)
+                }
+                when {
+                    isLoading -> Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = palette.accent, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                    }
+                    diff == null || !diff.isGitRepo -> Text("暂时无法拉取该目录 Git Diff（请确认 Mac 在线）。", color = palette.textSecondary, fontSize = 13.sp)
+                    diff.files.isEmpty() -> Text("分支 ${diff.branch} 当前工作区干净，暂无未提交改动。", color = palette.textSecondary, fontSize = 13.sp)
+                    else -> {
+                        Text(
+                            text = "分支 ${diff.branch} · ${diff.totalFiles} 个文件 (+${diff.totalAdditions} / -${diff.totalDeletions})",
+                            color = palette.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(diff.files, key = { it.path }) { f ->
+                                val open = expanded.contains(f.path) || diff.files.size <= 3
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.subtleSurface)
+                                        .clickable {
+                                            if (expanded.contains(f.path)) expanded.remove(f.path) else expanded.add(f.path)
+                                        }
+                                        .padding(9.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text("[${f.status}] ${f.path}", color = palette.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Text("+${f.additions} -${f.deletions}", color = palette.textSecondary, fontSize = 11.sp)
+                                    }
+                                    if (open && f.patchExcerpt.isNotBlank()) {
+                                        Column(
+                                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(palette.canvas).padding(7.dp)
+                                        ) {
+                                            f.patchExcerpt.lineSequence().take(60).forEach { ln ->
+                                                val c = when {
+                                                    ln.startsWith("+") && !ln.startsWith("+++") -> Color(0xFF10B981)
+                                                    ln.startsWith("-") && !ln.startsWith("---") -> palette.danger
+                                                    ln.startsWith("@@") -> palette.accent
+                                                    else -> palette.textSecondary
+                                                }
+                                                Text(ln, color = c, fontSize = 10.5.sp, lineHeight = 14.5.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

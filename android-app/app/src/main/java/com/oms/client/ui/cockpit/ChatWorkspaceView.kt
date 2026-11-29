@@ -626,7 +626,11 @@ fun ChatWorkspaceView(
                                         "请基于我在手机咫尺讨论的以下方案直接推进实施并验证：\n\n$recentCtx"
                                     )
                                 },
-                                onOpenWebAppHub = onOpenWebAppHub
+                                onOpenWebAppHub = onOpenWebAppHub,
+                                onOpenAgentSessionInHub = { sess ->
+                                    coordinator.selectAndLoadAgentSession(sess)
+                                    onSwitchTab(CockpitTab.MISSION_HUB)
+                                }
                             )
                         }
 
@@ -1662,7 +1666,8 @@ private fun ChatMessageTurn(
     onFollowUpSpecimen: (com.oms.core.ai.FieldGuideSpecimenCard) -> Unit,
     onRegenerate: () -> Unit,
     onEscalateToMacAgent: () -> Unit,
-    onOpenWebAppHub: (url: String?, title: String?) -> Unit = { _, _ -> }
+    onOpenWebAppHub: (url: String?, title: String?) -> Unit = { _, _ -> },
+    onOpenAgentSessionInHub: (com.oms.client.cockpit.RemoteAgentSessionUi) -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = OmsTheme.colors
@@ -1843,6 +1848,12 @@ private fun ChatMessageTurn(
                         onFollowUp = { onFollowUpSpecimen(msg.specimenCard) }
                     )
                 } else {
+                    if (msg.toolBadges.isNotEmpty()) {
+                        ExecutiveToolBadgesStrip(
+                            badges = msg.toolBadges,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                    }
                     IncrementalMarkdownView(
                         markdown = msg.content,
                         reasoning = msg.reasoning,
@@ -1856,6 +1867,15 @@ private fun ChatMessageTurn(
                             onPreviewImage = onPreviewImage
                         )
                     }
+                }
+
+                // Inline Chief-of-Staff Rich Cards (Remote Mac Codex/Antigravity Live Card, Checkable Todo, Watchdog)
+                msg.richCards.forEach { rc ->
+                    InlineAssistantRichCardView(
+                        card = rc,
+                        coordinator = coordinator,
+                        onOpenInMissionHub = onOpenAgentSessionInHub
+                    )
                 }
 
                 // Inline Native Calendar, Alarm & Phone OS Super-Tool Action Cards (Zero-Click Auto-Execution for fresh safe actions!)
@@ -1998,6 +2018,10 @@ private fun StreamingAssistantTurn(state: com.oms.client.cockpit.StreamingTurnSt
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Medium
             )
+        }
+
+        if (state.toolBadges.isNotEmpty()) {
+            ExecutiveToolBadgesStrip(badges = state.toolBadges)
         }
 
         if (state.markdownText.isNotBlank() || state.reasoningText.isNotBlank()) {

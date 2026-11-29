@@ -10,10 +10,16 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Base64
+import com.oms.client.capability.NotificationExecutor
+import com.oms.client.capability.SpeechAudioPolicy
 import com.oms.client.data.StreamRepository
 import com.oms.client.edge.EdgeSecureStore
 import com.oms.client.transport.OmsFrameProtocol
 import com.oms.client.transport.OmsTransportClient
+import com.oms.core.ai.AssistantAgentLoop
+import com.oms.core.ai.AssistantLoopEvent
+import com.oms.core.ai.AssistantToolExecutionResult
+import com.oms.core.ai.AssistantToolInvocation
 import com.oms.core.ai.BotanicalGlassAnalyzer
 import com.oms.core.ai.CockpitAiServices
 import com.oms.core.ai.CreativeMediaEngine
@@ -23,10 +29,14 @@ import com.oms.core.ai.GroundingSource
 import com.oms.core.ai.LlmImageAttachment
 import com.oms.core.ai.LlmStreamEvent
 import com.oms.core.ai.LlmTurnMessage
+import com.oms.core.ai.MiniJson
 import com.oms.core.ai.ModelCatalogItem
 import com.oms.core.ai.ModelCatalogRefreshResult
 import com.oms.core.ai.ModelCatalogRegistry
 import com.oms.core.ai.ModelRoleCategory
+import com.oms.core.ai.ProposedAlarmAction
+import com.oms.core.ai.ProposedCalendarAction
+import com.oms.core.ai.ProposedPhoneToolAction
 import com.oms.core.ai.RouteIntent
 import com.oms.core.proxy.AiConnectivityReport
 import com.oms.core.proxy.OmsProxyManager
@@ -60,6 +70,7 @@ data class StreamingTurnState(
     val reasoningText: String = "",
     val markdownText: String = "",
     val sources: List<GroundingSource> = emptyList(),
+    val toolBadges: List<String> = emptyList(),
     val modelLabel: String = "",
     val startedAtMs: Long = 0L,
     val statusHint: String = ""
@@ -269,6 +280,8 @@ class CockpitRuntimeCoordinator(
     private fun currentMacId() = streamRepo.getPairedMac()?.macId.orEmpty()
     private fun accepts(ticket: MacRequestScope.Ticket) = macScope.accepts(ticket) && currentMacId() == ticket.macId
     val aiServices = CockpitAiServices({ proxyManager.getOrCreateOkHttpClient() }, llmEngine)
+    val assistantAgentLoop = AssistantAgentLoop({ proxyManager.getOrCreateOkHttpClient() }, llmEngine, maxSteps = 6)
+    val assistantWatchdog = AssistantWatchdogEngine(SharedPreferencesWatchStore(appContext))
     val botanicalAnalyzer = BotanicalGlassAnalyzer(llmEngine)
 
     private val _streamingFlow = MutableStateFlow(StreamingTurnState())
@@ -605,6 +618,16 @@ class CockpitRuntimeCoordinator(
 
         val devPrompt = buildString {
             append(baseDevPrompt)
+            append("\n\n【v4.0 首席随身助理（Chief-of-Staff）多步工具调用准则】：")
+            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖日程/待办/知识库检索、手机应用与导航、以及**远程调度家里 Mac 上的 Codex / Antigravity / WorkBuddy / OpenCode（`mac_agent_dispatch`、`mac_agent_inspect_diff`）**。")
+            append("\n- 当用户让你让家里电脑改代码、跑测试、查项目时，优先调用 `mac_agent_dispatch` 立项并自动开启完工盯办；不要只口头回答。")
+            if (activeThreadForPrompt?.incognito != true) {
+                val sitHeader = buildLiveSituationalHeader(nowFmt)
+                if (sitHeader.isNotBlank()) {
+                    append("\n\n")
+                    append(sitHeader)
+                }
+            }
             if (secretaryContextSuffix.isNotBlank()) {
                 append("\n\n")
                 append(secretaryContextSuffix)
@@ -615,71 +638,44 @@ class CockpitRuntimeCoordinator(
         }
 
         try {
-            val firstPass = streamSinglePassWithRetry(
+            val stagedCalendars = ArrayList<ProposedCalendarAction>()
+            val stagedAlarms = ArrayList<ProposedAlarmAction>()
+            val stagedPhoneTools = ArrayList<ProposedPhoneToolAction>()
+            val stagedRichCards = ArrayList<AssistantRichCardModel>()
+
+            val completed = streamAgenticPassWithFallback(
                 threadId = threadId,
                 assistantMsgId = assistantMsgId,
                 startedMs = startedMs,
                 intent = intent,
                 devPrompt = devPrompt,
                 turns = turns,
-                forceWebSearch = forceWebSearch
+                forceWebSearch = forceWebSearch,
+                stagedCalendars = stagedCalendars,
+                stagedAlarms = stagedAlarms,
+                stagedPhoneTools = stagedPhoneTools,
+                stagedRichCards = stagedRichCards
             )
-            val parsedFirst = CockpitAiServices.parseAssistantActions(firstPass.fullText)
-
-            // Check if model invoked on-demand `search_my_context` or `read_today_calendar`!
-            val finalCompletedAndActions = if (parsedFirst.contextSearchQuery != null || parsedFirst.readCalendarRequested) {
-                val contextParts = ArrayList<String>()
-                if (parsedFirst.contextSearchQuery != null) {
-                    val query = parsedFirst.contextSearchQuery!!
-                    _streamingFlow.value = _streamingFlow.value.copy(
-                        statusHint = "正在按需检索个人知识库：$query",
-                        markdownText = ""
-                    )
-                    contextParts.add(recallPersonalContext(query))
-                }
-                if (parsedFirst.readCalendarRequested) {
-                    _streamingFlow.value = _streamingFlow.value.copy(
-                        statusHint = "正在读取手机近期真实日历…",
-                        markdownText = ""
-                    )
-                    contextParts.add(com.oms.client.capability.PhoneToolExecutor.readUpcomingCalendarSummary(appContext))
-                }
-                val recallBlock = contextParts.joinToString("\n\n")
-                val augmentedTurns = turns + listOf(
-                    LlmTurnMessage("assistant", firstPass.fullText),
-                    LlmTurnMessage("user", "$recallBlock\n\n请基于以上检索到的真实个人背景与日程直接给出完整回答（无需再次调用 search_my_context 或 read_today_calendar）。")
-                )
-                val secondPass = streamSinglePassWithRetry(
-                    threadId = threadId,
-                    assistantMsgId = assistantMsgId,
-                    startedMs = startedMs,
-                    intent = intent,
-                    devPrompt = devPrompt,
-                    turns = augmentedTurns,
-                    forceWebSearch = forceWebSearch
-                )
-                secondPass to CockpitAiServices.parseAssistantActions(secondPass.fullText)
-            } else {
-                firstPass to parsedFirst
-            }
-
-            val (completed, parsedActions) = finalCompletedAndActions
-            val rawCleanMd = parsedActions.cleanMarkdown.ifBlank { completed.fullText }
+            val parsedInline = CockpitAiServices.parseAssistantActions(completed.fullText)
+            val rawCleanMd = parsedInline.cleanMarkdown.ifBlank { completed.fullText }
             val finalCleanMd = if (activeThreadForPrompt?.incognito == true) {
                 rawCleanMd
             } else {
                 extractAndApplySecretaryCommitments(rawCleanMd)
             }
+            val combinedCalendars = stagedCalendars + parsedInline.calendarActions
+            val combinedAlarms = stagedAlarms + parsedInline.alarmActions
+            val basePhoneTools = stagedPhoneTools + parsedInline.phoneToolActions
             val mergedPhoneTools = if (isDirectUserCallConfirm && pendingCallAction != null) {
-                val existingCalls = parsedActions.phoneToolActions.filter { it.tool == "phone_call" }
+                val existingCalls = basePhoneTools.filter { it.tool == "phone_call" }
                 if (existingCalls.isEmpty()) {
-                    parsedActions.phoneToolActions + pendingCallAction.copy(
+                    basePhoneTools + pendingCallAction.copy(
                         title = "正在呼叫：${pendingCallAction.target}",
                         detail = "已收到你的确认 · 正在直接拨出电话",
                         requiresConfirm = false
                     )
                 } else {
-                    parsedActions.phoneToolActions.map { act ->
+                    basePhoneTools.map { act ->
                         if (act.tool == "phone_call") {
                             act.copy(
                                 title = "正在呼叫：${act.target}",
@@ -690,7 +686,7 @@ class CockpitRuntimeCoordinator(
                     }
                 }
             } else {
-                parsedActions.phoneToolActions
+                basePhoneTools
             }
             chatRepo.upsertMessage(
                 ChatMessageModel(
@@ -701,9 +697,11 @@ class CockpitRuntimeCoordinator(
                     reasoning = completed.fullReasoning,
                     modelUsed = completed.modelUsed,
                     sources = completed.sources,
-                    calendarActions = parsedActions.calendarActions,
-                    alarmActions = parsedActions.alarmActions,
+                    calendarActions = combinedCalendars,
+                    alarmActions = combinedAlarms,
                     phoneToolActions = mergedPhoneTools,
+                    richCards = stagedRichCards,
+                    toolBadges = completed.executedBadges,
                     status = "DONE",
                     createdAtMs = System.currentTimeMillis()
                 ),
@@ -736,6 +734,661 @@ class CockpitRuntimeCoordinator(
                 autoTitleFromFirstUserTurn = false
             )
             _streamingFlow.value = StreamingTurnState()
+        }
+    }
+
+    private fun buildLiveSituationalHeader(nowFormatted: String): String {
+        val paired = streamRepo.getPairedMac()
+        val wanCfg = edgeStore.loadWanRelayConfig()
+        val hasWan = wanCfg != null && wanCfg.enabled && wanCfg.wssUrl.isNotBlank() && wanCfg.authToken.isNotBlank()
+        val headset = if (NotificationExecutor.isExternalHeadsetConnected(appContext)) "耳机已连接（支持私密语音播报）" else ""
+        val calLines = runCatching {
+            com.oms.client.capability.PhoneToolExecutor.readUpcomingCalendarSummary(appContext)
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("- ") || it.startsWith("• ") }
+                .map { it.removePrefix("- ").removePrefix("• ") }
+                .take(3)
+                .toList()
+        }.getOrDefault(emptyList())
+        val todos = _secretaryBriefFlow.value?.openLoops
+            ?.filter { it.status == "open" }
+            ?.take(3)
+            ?.map { if (it.dueHint.isNotBlank()) "${it.title} (${it.dueHint})" else it.title }
+            .orEmpty()
+        val runningAgents = _agentSessionsFlow.value
+            .filter { it.status.lowercase() in setOf("running", "waiting_approval") }
+            .take(3)
+            .map { "[${it.backend} · ${it.status}] ${it.title} (${it.projectDisplayName.ifBlank { it.workspacePath.substringAfterLast('/') }})" }
+
+        return SituationalCapsuleBuilder.buildHeader(
+            SituationalSnapshotInput(
+                nowFormatted = nowFormatted,
+                activeTier = transportClient.activeTierFlow.value,
+                wanRelayConfigured = hasWan,
+                pairedMacName = paired?.macName?.ifBlank { "Mac" } ?: "Mac",
+                headsetLabel = headset,
+                upcomingCalendarLines = calLines,
+                openTodos = todos,
+                activeRemoteAgents = runningAgents
+            )
+        )
+    }
+
+    private suspend fun streamAgenticPassWithFallback(
+        threadId: String,
+        assistantMsgId: String,
+        startedMs: Long,
+        intent: RouteIntent,
+        devPrompt: String,
+        turns: List<LlmTurnMessage>,
+        forceWebSearch: Boolean,
+        stagedCalendars: MutableList<ProposedCalendarAction>,
+        stagedAlarms: MutableList<ProposedAlarmAction>,
+        stagedPhoneTools: MutableList<ProposedPhoneToolAction>,
+        stagedRichCards: MutableList<AssistantRichCardModel>
+    ): AssistantLoopEvent.Completed {
+        val textBuf = StringBuilder()
+        val reasonBuf = StringBuilder()
+        val liveBadges = ArrayList<String>()
+        var latestSources: List<GroundingSource> = emptyList()
+        var firstTokenVibrated = false
+        var lastUiFlushMs = 0L
+        var completedEvent: AssistantLoopEvent.Completed? = null
+
+        try {
+            assistantAgentLoop.runTurn(
+                intent = intent,
+                developerPrompt = devPrompt,
+                turns = turns,
+                tools = AssistantToolCatalog.ALL_TOOLS,
+                forceWebSearch = forceWebSearch
+            ) { inv ->
+                executeAssistantToolInvocation(
+                    threadId = threadId,
+                    inv = inv,
+                    stagedCalendars = stagedCalendars,
+                    stagedAlarms = stagedAlarms,
+                    stagedPhoneTools = stagedPhoneTools,
+                    stagedRichCards = stagedRichCards
+                )
+            }.collect { evt ->
+                val now = System.currentTimeMillis()
+                when (evt) {
+                    is AssistantLoopEvent.ToolStepStarted -> {
+                        _streamingFlow.value = _streamingFlow.value.copy(
+                            threadId = threadId,
+                            messageId = assistantMsgId,
+                            toolBadges = liveBadges.toList(),
+                            startedAtMs = startedMs,
+                            statusHint = evt.hint
+                        )
+                    }
+                    is AssistantLoopEvent.ToolStepCompleted -> {
+                        liveBadges.add(evt.badge)
+                        vibrateTick()
+                        _streamingFlow.value = _streamingFlow.value.copy(
+                            threadId = threadId,
+                            messageId = assistantMsgId,
+                            toolBadges = liveBadges.toList(),
+                            startedAtMs = startedMs,
+                            statusHint = "✓ ${evt.badge}"
+                        )
+                    }
+                    is AssistantLoopEvent.ReasoningDelta -> {
+                        reasonBuf.append(evt.text)
+                        if (now - lastUiFlushMs >= 24L) {
+                            lastUiFlushMs = now
+                            _streamingFlow.value = _streamingFlow.value.copy(
+                                reasoningText = reasonBuf.toString(),
+                                toolBadges = liveBadges.toList(),
+                                statusHint = "💭 正在推演…"
+                            )
+                        }
+                    }
+                    is AssistantLoopEvent.TextDelta -> {
+                        if (!firstTokenVibrated) {
+                            firstTokenVibrated = true
+                            vibrateTick()
+                        }
+                        textBuf.append(evt.text)
+                        if (now - lastUiFlushMs >= 24L) {
+                            lastUiFlushMs = now
+                            _streamingFlow.value = _streamingFlow.value.copy(
+                                threadId = threadId,
+                                messageId = assistantMsgId,
+                                reasoningText = reasonBuf.toString(),
+                                markdownText = textBuf.toString(),
+                                sources = latestSources,
+                                toolBadges = liveBadges.toList(),
+                                startedAtMs = startedMs,
+                                statusHint = ""
+                            )
+                        }
+                    }
+                    is AssistantLoopEvent.Grounding -> {
+                        latestSources = evt.sources
+                        _streamingFlow.value = _streamingFlow.value.copy(sources = latestSources)
+                    }
+                    is AssistantLoopEvent.Completed -> {
+                        completedEvent = evt
+                        _streamingFlow.value = _streamingFlow.value.copy(
+                            reasoningText = evt.fullReasoning,
+                            markdownText = evt.fullText,
+                            modelLabel = evt.modelUsed,
+                            sources = evt.sources,
+                            toolBadges = evt.executedBadges,
+                            statusHint = ""
+                        )
+                    }
+                }
+            }
+            completedEvent?.let { return it }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (loopErr: Throwable) {
+            if (textBuf.isNotEmpty()) throw loopErr
+            // Fallback to single-pass streaming if custom proxy endpoint rejected native tools schema
+            val fallback = streamSinglePassWithRetry(
+                threadId = threadId,
+                assistantMsgId = assistantMsgId,
+                startedMs = startedMs,
+                intent = intent,
+                devPrompt = devPrompt,
+                turns = turns,
+                forceWebSearch = forceWebSearch
+            )
+            return AssistantLoopEvent.Completed(
+                fullText = fallback.fullText,
+                fullReasoning = fallback.fullReasoning,
+                modelUsed = fallback.modelUsed,
+                sources = fallback.sources,
+                executedBadges = liveBadges.toList()
+            )
+        }
+
+        return AssistantLoopEvent.Completed(
+            fullText = textBuf.toString(),
+            fullReasoning = reasonBuf.toString(),
+            modelUsed = "",
+            sources = latestSources,
+            executedBadges = liveBadges.toList()
+        )
+    }
+
+    private suspend fun executeAssistantToolInvocation(
+        threadId: String,
+        inv: AssistantToolInvocation,
+        stagedCalendars: MutableList<ProposedCalendarAction>,
+        stagedAlarms: MutableList<ProposedAlarmAction>,
+        stagedPhoneTools: MutableList<ProposedPhoneToolAction>,
+        stagedRichCards: MutableList<AssistantRichCardModel>
+    ): AssistantToolExecutionResult {
+        val args = inv.arguments
+        fun str(key: String, default: String = "") = args[key]?.toString()?.trim().orEmpty().ifBlank { default }
+        fun intVal(key: String, default: Int) = (args[key] as? Number)?.toInt() ?: args[key]?.toString()?.toIntOrNull() ?: default
+        fun longVal(key: String, default: Long) = (args[key] as? Number)?.toLong() ?: args[key]?.toString()?.toLongOrNull() ?: default
+        fun boolVal(key: String, default: Boolean = false): Boolean {
+            val raw = args[key] ?: return default
+            return raw == true || raw.toString().equals("true", ignoreCase = true)
+        }
+
+        return when (inv.name) {
+            "calendar_query" -> {
+                val summary = com.oms.client.capability.PhoneToolExecutor.readUpcomingCalendarSummary(appContext)
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "calendar" to summary)),
+                    stepBadge = "已核查近期日程"
+                )
+            }
+
+            "calendar_add" -> {
+                val title = str("title", "AI 日程安排")
+                val startMs = longVal("startEpochMs", System.currentTimeMillis() + 3600_000L)
+                val dur = intVal("durationMinutes", 60).coerceIn(5, 1440)
+                stagedCalendars.add(
+                    ProposedCalendarAction(
+                        title = title,
+                        startEpochMs = startMs,
+                        durationMinutes = dur,
+                        location = str("location"),
+                        description = str("description")
+                    )
+                )
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "scheduled" to title)),
+                    stepBadge = "已编排日程：$title"
+                )
+            }
+
+            "alarm_set" -> {
+                val h = intVal("hour", 8).coerceIn(0, 23)
+                val m = intVal("minute", 0).coerceIn(0, 59)
+                val label = str("label", "咫尺提醒")
+                stagedAlarms.add(ProposedAlarmAction(hour = h, minute = m, label = label))
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "time" to "%02d:%02d".format(h, m))),
+                    stepBadge = "已设定 %02d:%02d 闹钟".format(h, m)
+                )
+            }
+
+            "todo_manage" -> {
+                val act = str("action", "list").lowercase()
+                when (act) {
+                    "add" -> {
+                        val title = str("title")
+                        val due = str("dueHint")
+                        if (title.isNotBlank()) {
+                            addCommitment(title, due, source = "assistant_tool")
+                            val latestId = _secretaryBriefFlow.value?.openLoops?.firstOrNull { it.title == title }?.id.orEmpty()
+                            stagedRichCards.add(
+                                AssistantRichCardModel(
+                                    cardId = "todo_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                                    kind = "todo_commitment",
+                                    title = title,
+                                    subtitle = due,
+                                    sessionId = latestId,
+                                    status = "open"
+                                )
+                            )
+                        }
+                        AssistantToolExecutionResult(
+                            callId = inv.callId,
+                            name = inv.name,
+                            outputJson = MiniJson.stringify(linkedMapOf("ok" to title.isNotBlank(), "added" to title)),
+                            stepBadge = "已记入待办：${title.take(14)}"
+                        )
+                    }
+                    "toggle" -> {
+                        val id = str("id")
+                        if (id.isNotBlank()) toggleCommitment(id)
+                        AssistantToolExecutionResult(
+                            callId = inv.callId,
+                            name = inv.name,
+                            outputJson = MiniJson.stringify(linkedMapOf("ok" to id.isNotBlank(), "id" to id)),
+                            stepBadge = "已更新待办状态"
+                        )
+                    }
+                    else -> {
+                        val loops = _secretaryBriefFlow.value?.openLoops.orEmpty().map {
+                            linkedMapOf("id" to it.id, "title" to it.title, "due" to it.dueHint, "status" to it.status)
+                        }
+                        AssistantToolExecutionResult(
+                            callId = inv.callId,
+                            name = inv.name,
+                            outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "todos" to loops)),
+                            stepBadge = "已读取待办清单 (${loops.size})"
+                        )
+                    }
+                }
+            }
+
+            "vault_and_chisu_search" -> {
+                val query = str("query")
+                val recalled = recallPersonalContext(query)
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "results" to recalled)),
+                    stepBadge = "已检索知识库与尺素：${query.take(12)}"
+                )
+            }
+
+            "phone_launch_app" -> {
+                val app = str("app")
+                if (app.isNotBlank()) {
+                    stagedPhoneTools.add(
+                        ProposedPhoneToolAction(
+                            tool = "launch_app",
+                            title = "打开应用：$app",
+                            target = app,
+                            detail = "调用手机系统启动「$app」",
+                            requiresConfirm = false
+                        )
+                    )
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to app.isNotBlank(), "app" to app)),
+                    stepBadge = "已唤起应用：$app"
+                )
+            }
+
+            "phone_call_contact" -> {
+                val target = str("target")
+                val speaker = boolVal("speaker", false)
+                val confirmed = boolVal("confirmed", false)
+                if (target.isNotBlank()) {
+                    stagedPhoneTools.add(
+                        ProposedPhoneToolAction(
+                            tool = "phone_call",
+                            title = if (confirmed) "正在呼叫：$target" else "确认拨打电话：$target",
+                            target = target,
+                            extra = if (speaker) "speaker" else "",
+                            detail = if (confirmed) "已确认 · 正在直接拨出" else "请回复“确认”或点击下方按钮直接拨出",
+                            requiresConfirm = !confirmed
+                        )
+                    )
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(
+                        linkedMapOf(
+                            "ok" to target.isNotBlank(),
+                            "awaitingUserConfirm" to !confirmed,
+                            "target" to target
+                        )
+                    ),
+                    stepBadge = if (confirmed) "已发起呼叫：$target" else "已准备拨号确认：$target"
+                )
+            }
+
+            "phone_navigate_map" -> {
+                val dest = str("destination")
+                if (dest.isNotBlank()) {
+                    stagedPhoneTools.add(
+                        ProposedPhoneToolAction(
+                            tool = "navigate_map",
+                            title = "地图导航：$dest",
+                            target = dest,
+                            detail = "正在唤起地图导航至「$dest」",
+                            requiresConfirm = false
+                        )
+                    )
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to dest.isNotBlank(), "destination" to dest)),
+                    stepBadge = "已开启导航：${dest.take(12)}"
+                )
+            }
+
+            "phone_open_webapp" -> {
+                val url = str("url")
+                val title = str("title", url)
+                if (url.isNotBlank()) {
+                    stagedPhoneTools.add(
+                        ProposedPhoneToolAction(
+                            tool = "open_in_browser",
+                            title = "打开网页：$title",
+                            target = url,
+                            extra = title,
+                            detail = "在内置免 VPN 应用舱打开",
+                            requiresConfirm = false
+                        )
+                    )
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to url.isNotBlank(), "url" to url)),
+                    stepBadge = "已在应用舱打开网页"
+                )
+            }
+
+            "mac_list_workspaces" -> {
+                if (transportClient.activeTierFlow.value != "DISCONNECTED") {
+                    refreshAgentSessions()
+                }
+                val projs = _agentProjectsFlow.value.take(15).map {
+                    linkedMapOf("name" to it.displayName, "path" to it.projectPath, "runningCount" to it.runningCount)
+                }
+                val sess = _agentSessionsFlow.value.take(10).map {
+                    linkedMapOf(
+                        "backend" to it.backend,
+                        "sessionId" to it.sessionId,
+                        "title" to it.title,
+                        "workspacePath" to it.workspacePath,
+                        "status" to it.status
+                    )
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(
+                        linkedMapOf(
+                            "ok" to true,
+                            "transportTier" to transportClient.activeTierFlow.value,
+                            "projects" to projs,
+                            "recentSessions" to sess
+                        )
+                    ),
+                    stepBadge = "已获取 Mac 项目目录 (${projs.size})"
+                )
+            }
+
+            "mac_agent_dispatch" -> {
+                val backend = str("backend", "codex").lowercase().let {
+                    when (it) {
+                        "antigravity", "agy" -> "agy"
+                        "workbuddy" -> "workbuddy"
+                        "opencode" -> "opencode"
+                        else -> "codex"
+                    }
+                }
+                val prompt = str("prompt")
+                val sessionId = str("sessionId")
+                val projectQuery = str("projectQuery")
+                val titleHint = str("titleHint", prompt.take(22))
+                val watchWhenDone = boolVal("watchWhenDone", true)
+                val resolvedWorkspace = AssistantToolCatalog.matchWorkspacePath(
+                    projectQuery,
+                    _agentProjectsFlow.value,
+                    _agentSessionsFlow.value
+                )
+
+                var liveCreated: RemoteAgentSessionUi? = null
+                if (transportClient.activeTierFlow.value != "DISCONNECTED") {
+                    liveCreated = runCatching {
+                        if (sessionId.isNotBlank()) {
+                            continueRemoteAgentSession(backend, sessionId, prompt, resolvedWorkspace)
+                        } else {
+                            startRemoteAgentSession(backend, prompt, resolvedWorkspace, titleHint)
+                        }
+                    }.getOrNull()
+                }
+
+                if (liveCreated != null) {
+                    if (watchWhenDone) {
+                        assistantWatchdog.registerAgentWatch(
+                            threadId = threadId,
+                            backend = liveCreated.backend,
+                            sessionId = liveCreated.sessionId,
+                            taskTitle = liveCreated.title,
+                            workspacePath = liveCreated.workspacePath,
+                            speakOnHeadset = true
+                        )
+                    }
+                    stagedRichCards.add(
+                        AssistantRichCardModel(
+                            cardId = "rc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                            kind = "remote_agent",
+                            title = liveCreated.title,
+                            subtitle = if (watchWhenDone) "已开启完工主动通知与耳机汇报" else liveCreated.lastSummary,
+                            backend = liveCreated.backend,
+                            sessionId = liveCreated.sessionId,
+                            workspacePath = liveCreated.workspacePath,
+                            status = liveCreated.status
+                        )
+                    )
+                    val repoLabel = liveCreated.workspacePath.substringAfterLast('/').ifBlank { "Mac" }
+                    AssistantToolExecutionResult(
+                        callId = inv.callId,
+                        name = inv.name,
+                        outputJson = MiniJson.stringify(
+                            linkedMapOf(
+                                "ok" to true,
+                                "delivery" to "live_rpc",
+                                "backend" to liveCreated.backend,
+                                "sessionId" to liveCreated.sessionId,
+                                "workspacePath" to liveCreated.workspacePath,
+                                "watching" to watchWhenDone
+                            )
+                        ),
+                        stepBadge = "已派发 ${backend.uppercase()} ($repoLabel)"
+                    )
+                } else {
+                    val reqId = "mbx_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
+                    val cmdPayload = JSONObject()
+                        .put("action", if (sessionId.isNotBlank()) "continue" else "start")
+                        .put("clientRequestId", reqId)
+                        .put("backend", backend)
+                        .put("prompt", prompt)
+                        .put("workspacePath", resolvedWorkspace)
+                        .put("titleHint", titleHint)
+                        .apply { if (sessionId.isNotBlank()) put("sessionId", sessionId) }
+                    val queued = transportClient.postWanMailboxCommand("agent_cmd", "urgent", cmdPayload, reqId)
+                    if (queued) {
+                        stagedRichCards.add(
+                            AssistantRichCardModel(
+                                cardId = "rc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                                kind = "remote_agent",
+                                title = titleHint,
+                                subtitle = "已加密投递至云端信箱，家里 Mac 将自动拉取执行",
+                                backend = backend,
+                                sessionId = "mailbox_$reqId",
+                                workspacePath = resolvedWorkspace,
+                                status = "queued_mailbox"
+                            )
+                        )
+                    }
+                    AssistantToolExecutionResult(
+                        callId = inv.callId,
+                        name = inv.name,
+                        outputJson = MiniJson.stringify(
+                            linkedMapOf(
+                                "ok" to queued,
+                                "delivery" to if (queued) "wan_encrypted_mailbox" else "offline_failed",
+                                "workspacePath" to resolvedWorkspace
+                            )
+                        ),
+                        stepBadge = if (queued) "已投递云端密文待发箱" else "Mac 未连通，派发未成功"
+                    )
+                }
+            }
+
+            "mac_agent_inspect_diff" -> {
+                val reqBackend = str("backend", "codex")
+                val reqSid = str("sessionId")
+                val reqWs = str("workspacePath")
+                val targetSess = _agentSessionsFlow.value.firstOrNull {
+                    (reqSid.isNotBlank() && it.sessionId == reqSid) ||
+                        (reqSid.isBlank() && it.backend == reqBackend)
+                } ?: _agentSessionsFlow.value.firstOrNull()
+                val effectiveSess = targetSess ?: RemoteAgentSessionUi(
+                    sessionId = reqSid,
+                    backend = reqBackend,
+                    origin = "mobile",
+                    title = "工作区检查",
+                    workspacePath = reqWs,
+                    status = "idle",
+                    lastSummary = "",
+                    updatedAtMs = System.currentTimeMillis(),
+                    canContinue = true
+                )
+                val diff = fetchAgentWorkspaceDiff(effectiveSess)
+                if (effectiveSess.workspacePath.isNotBlank()) {
+                    stagedRichCards.add(
+                        AssistantRichCardModel(
+                            cardId = "rc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                            kind = "remote_agent",
+                            title = effectiveSess.title,
+                            subtitle = diff?.let { "分支 ${it.branch} · ${it.totalFiles} 个文件 (+${it.totalAdditions} / -${it.totalDeletions})" }
+                                ?: effectiveSess.lastSummary,
+                            backend = effectiveSess.backend,
+                            sessionId = effectiveSess.sessionId,
+                            workspacePath = effectiveSess.workspacePath,
+                            status = effectiveSess.status
+                        )
+                    )
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(
+                        linkedMapOf(
+                            "ok" to (diff != null),
+                            "sessionStatus" to effectiveSess.status,
+                            "lastSummary" to effectiveSess.lastSummary,
+                            "branch" to (diff?.branch ?: ""),
+                            "totalFiles" to (diff?.totalFiles ?: 0),
+                            "additions" to (diff?.totalAdditions ?: 0),
+                            "deletions" to (diff?.totalDeletions ?: 0),
+                            "files" to (diff?.files?.take(12)?.map { "${it.status} ${it.path} (+${it.additions}/-${it.deletions})" } ?: emptyList<String>())
+                        )
+                    ),
+                    stepBadge = diff?.let { "已审阅 Diff (${it.totalFiles}个文件)" } ?: "已检查远程任务状态"
+                )
+            }
+
+            "mac_device_control" -> {
+                val act = str("action", "wake")
+                val target = str("target")
+                stagedPhoneTools.add(
+                    ProposedPhoneToolAction(
+                        tool = "mac_control",
+                        title = "Mac 操控：$act",
+                        target = act,
+                        extra = target,
+                        detail = "远程执行 Mac 动作：$act $target".trim(),
+                        requiresConfirm = false
+                    )
+                )
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "action" to act)),
+                    stepBadge = "已下发 Mac 控制：$act"
+                )
+            }
+
+            "assistant_watch_task" -> {
+                val backend = str("backend", "codex")
+                val sid = str("sessionId")
+                val title = str("taskTitle", "远程任务")
+                val speak = boolVal("speakOnHeadset", true)
+                if (sid.isNotBlank()) {
+                    val entry = assistantWatchdog.registerAgentWatch(
+                        threadId = threadId,
+                        backend = backend,
+                        sessionId = sid,
+                        taskTitle = title,
+                        speakOnHeadset = speak
+                    )
+                    stagedRichCards.add(
+                        AssistantRichCardModel(
+                            cardId = entry.watchId,
+                            kind = "watch_registered",
+                            title = "后台盯办中：$title（完工将主动汇报）",
+                            backend = backend,
+                            sessionId = sid,
+                            status = "watching"
+                        )
+                    )
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to sid.isNotBlank(), "watchingSessionId" to sid)),
+                    stepBadge = "已开启后台盯办"
+                )
+            }
+
+            else -> AssistantToolExecutionResult(
+                callId = inv.callId,
+                name = inv.name,
+                outputJson = MiniJson.stringify(linkedMapOf("ok" to false, "error" to "unsupported tool")),
+                stepBadge = inv.name
+            )
         }
     }
 
@@ -2067,18 +2720,84 @@ class CockpitRuntimeCoordinator(
                 selectAndLoadAgentSession(updatedSel, preserveExistingStepsWhileLoading = true)
             }
         }
+
+        // Proactive Chief-of-Staff Watchdog check: notify user & append card into originating chat thread!
+        val matchedSess = _agentSessionsFlow.value.firstOrNull { it.backend == backend && it.sessionId == sessionId }
+        val stepSummaryText = finalSummary.ifBlank {
+            parsedStep?.let { "${it.title}: ${it.detail}".take(160) } ?: matchedSess?.lastSummary.orEmpty()
+        }
+        val triggeredReports = assistantWatchdog.evaluateAgentEvent(
+            backend = backend,
+            sessionId = sessionId,
+            previousSessionId = previousSessionId,
+            rawStatus = status,
+            sessionTitle = matchedSess?.title.orEmpty(),
+            workspacePath = matchedSess?.workspacePath.orEmpty(),
+            stepSummary = stepSummaryText
+        )
+        for (rep in triggeredReports) {
+            val followUpCard = AssistantRichCardModel(
+                cardId = "rc_watch_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                kind = "remote_agent",
+                title = matchedSess?.title?.ifBlank { rep.watch.taskTitle } ?: rep.watch.taskTitle,
+                subtitle = stepSummaryText,
+                backend = backend,
+                sessionId = sessionId,
+                workspacePath = rep.watch.workspacePath,
+                status = rep.finalStatus
+            )
+            chatRepo.upsertMessage(
+                ChatMessageModel(
+                    messageId = "msg_watch_${OmsFrameProtocol.generateUuidV7().takeLast(10)}",
+                    threadId = rep.watch.threadId,
+                    role = "assistant",
+                    content = rep.assistantMarkdown,
+                    modelUsed = "随身助理·主动盯办",
+                    richCards = listOf(followUpCard),
+                    toolBadges = listOf("后台盯办已回执"),
+                    status = "DONE",
+                    createdAtMs = System.currentTimeMillis()
+                ),
+                autoTitleFromFirstUserTurn = false
+            )
+            runCatching {
+                NotificationExecutor.sendNotification(
+                    appContext,
+                    JSONObject()
+                        .put("title", rep.notificationTitle)
+                        .put("body", rep.notificationBody)
+                        .put("level", "urgent")
+                )
+            }
+            if (rep.watch.speakOnHeadset && NotificationExecutor.isExternalHeadsetConnected(appContext)) {
+                runCatching {
+                    transportClient.speakTextSmart(
+                        rep.speechText,
+                        useAlarmStream = false,
+                        audioPolicy = SpeechAudioPolicy.MEDIA_COMMUTE
+                    )
+                }
+            }
+        }
     }
 
     private fun parseSessionJson(o: JSONObject): RemoteAgentSessionUi {
         val ws = o.optString("workspacePath", "")
+        val backend = o.optString("backend", "codex")
         val projName = o.optString("projectDisplayName", "").ifBlank {
-            ws.trimEnd('/').substringAfterLast('/').ifBlank { "工作区" }
+            if (ws == "/") "全局会话" else ws.trimEnd('/').substringAfterLast('/').ifBlank { "工作区" }
+        }
+        val backendLabel = when (backend) {
+            "agy" -> "Antigravity"
+            "workbuddy" -> "WorkBuddy"
+            "opencode" -> "OpenCode"
+            else -> "Codex"
         }
         return RemoteAgentSessionUi(
             sessionId = o.optString("sessionId"),
-            backend = o.optString("backend", "codex"),
+            backend = backend,
             origin = o.optString("origin", "desktop"),
-            title = o.optString("title", "").ifBlank { "${if (o.optString("backend") == "agy") "Antigravity" else "Codex"} · $projName" },
+            title = o.optString("title", "").ifBlank { "$backendLabel · $projName" },
             workspacePath = ws,
             projectDisplayName = projName,
             status = o.optString("status", "idle"),
