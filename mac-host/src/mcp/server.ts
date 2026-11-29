@@ -17,7 +17,7 @@ const OMS_MCP_VERSION = loadPackageVersion();
 
 /**
  * Module 07: Standard MCP Server (`one-more-step-mcp`) over stdio
- * Exposes 13 Tools & 4 Resources to Codex, Antigravity, OpenCode, and Claude Code.
+ * Exposes 14 Tools & 4 Resources to Codex, Antigravity, OpenCode, and Claude Code.
  */
 
 export interface OmsMcpToolAnnotations {
@@ -43,6 +43,23 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05
 const DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 
 export const OMS_MCP_TOOLS: OmsMcpToolDefinition[] = [
+  {
+    name: "phone_browser_verify",
+    description: "请求用户在手机浏览器选择 2–4 页并批准共享。request 需 requestId、question，可选 target。用同一 MCP 会话 get 轮询 taskId。search 按 pageId、snapshotId 检索获准的表格或正文，source 还需 quoteId。showSource 请求用户在手机定位引用。cancel 取消任务。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operation: { type: "string", enum: ["capabilities", "request", "get", "search", "source", "showSource", "cancel"] },
+        requestId: { type: "string" }, question: { type: "string", maxLength: 1000 },
+        target: { type: "string", enum: ["ON_DEVICE", "CLOUD_PROVIDER"] },
+        taskId: { type: "string" }, pageId: { type: "string" }, snapshotId: { type: "string" },
+        quoteId: { type: "string" }, query: { type: "string" },
+        mode: { type: "string", enum: ["TABLE", "KEYWORD", "LINKS"] },
+        cursor: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 50 },
+      }, required: ["operation"],
+    },
+    annotations: { title: "手机多标签只读查证", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
   {
     name: "phone_inbox_latest",
     description:
@@ -659,8 +676,12 @@ export const OMS_MCP_RESOURCES = [
 
 export class OmsMcpServer {
   private readonly ipc: OmsIpcClient;
+  private readonly verificationSession = crypto.randomUUID();
 
-  constructor(customHomeDir?: string) {
+  private readonly tools: OmsMcpToolDefinition[];
+
+  constructor(customHomeDir?: string, private readonly verificationOnly = false) {
+    this.tools = verificationOnly ? OMS_MCP_TOOLS.filter(tool => tool.name === "phone_browser_verify") : OMS_MCP_TOOLS;
     this.ipc = new OmsIpcClient(customHomeDir);
   }
 
@@ -692,7 +713,7 @@ export class OmsMcpServer {
               protocolVersion: negotiatedVersion,
               capabilities: {
                 tools: {},
-                resources: {},
+                ...(this.verificationOnly ? {} : { resources: {} }),
               },
               serverInfo: {
                 name: "one-more-step-mcp",
@@ -709,14 +730,15 @@ export class OmsMcpServer {
           return {
             jsonrpc: "2.0",
             id: req.id,
-            result: { tools: OMS_MCP_TOOLS },
+            result: { tools: this.tools },
           };
 
         case "tools/call": {
           const toolName = req.params?.name;
-          if (!OMS_MCP_TOOLS.some((tool) => tool.name === toolName)) throw new Error("Unknown MCP tool");
+          if (!this.tools.some((tool) => tool.name === toolName)) throw new Error("Unknown MCP tool");
           const toolArgs = req.params?.arguments ?? {};
-          const res = await this.ipc.call(toolName, toolArgs);
+          const res = await this.ipc.call(toolName, toolName === "phone_browser_verify"
+            ? { ...toolArgs, session: this.verificationSession } : toolArgs);
           return {
             jsonrpc: "2.0",
             id: req.id,
@@ -735,10 +757,13 @@ export class OmsMcpServer {
           return {
             jsonrpc: "2.0",
             id: req.id,
-            result: { resources: OMS_MCP_RESOURCES },
+            result: { resources: this.verificationOnly ? [] : OMS_MCP_RESOURCES },
           };
 
         case "resources/read": {
+          if (this.verificationOnly) return {
+            jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "Unknown resource URI" },
+          };
           const uri = req.params?.uri;
           let data: unknown;
           if (uri === "oms://inbox/latest") {

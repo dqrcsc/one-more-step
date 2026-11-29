@@ -3268,6 +3268,27 @@ export class OmsDaemon {
         return this.getHostPreferences();
       }
 
+      case "phone_browser_verify": {
+        if (!/^[0-9a-f-]{36}$/.test(params.session ?? "") ||
+            !["capabilities", "request", "get", "cancel", "search", "source", "showSource"].includes(params.operation)) {
+          return { ok: false, code: "INVALID_ARGUMENT", retryable: false };
+        }
+        const args: Record<string, unknown> = {};
+        for (const key of ["session", "operation", "requestId", "question", "target", "taskId", "pageId",
+                           "snapshotId", "quoteId", "mode", "query", "cursor", "limit"]) {
+          if (params[key] !== undefined) args[key] = params[key];
+        }
+        if (JSON.stringify(args).length > 4096) return { ok: false, code: "INVALID_ARGUMENT", retryable: false };
+        try {
+          return await this.session.callPhone("browser.verify", args);
+        } catch (error) {
+          if (error instanceof Error && error.message.includes("Unknown RPC method: browser.verify")) {
+            return { ok: false, code: "UNSUPPORTED_VERSION", retryable: false };
+          }
+          return { ok: false, code: "OFFLINE_RETRYABLE", retryable: true };
+        }
+      }
+
       // Tool 2: phone_media_recent
       case "phone_media_recent": {
         const sinceMs = params.sinceMinutesAgo
