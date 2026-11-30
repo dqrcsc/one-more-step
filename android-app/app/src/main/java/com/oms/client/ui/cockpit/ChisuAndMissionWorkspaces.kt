@@ -2226,7 +2226,7 @@ private fun AgentSessionCard(session: RemoteAgentSessionUi, onClick: () -> Unit)
                     tint = palette.accent,
                     modifier = Modifier.size(14.dp)
                 )
-                if (hasSavedDraft) {
+                if (hasSavedDraft && session.canContinue) {
                     Text(
                         text = "草稿",
                         color = palette.warning,
@@ -2235,6 +2235,17 @@ private fun AgentSessionCard(session: RemoteAgentSessionUi, onClick: () -> Unit)
                         modifier = Modifier
                             .clip(RoundedCornerShape(5.dp))
                             .background(palette.warningSoft)
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                } else if (!session.canContinue) {
+                    Text(
+                        text = "云端只读",
+                        color = palette.textTertiary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(palette.subtleSurface)
                             .padding(horizontal = 5.dp, vertical = 1.dp)
                     )
                 }
@@ -2485,7 +2496,11 @@ private fun AgentSessionDetailScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (macConnected) "当前会话暂无历史消息记录，可在下方直接发送指令开始对话" else "未连通 Mac，恢复连接后可查看完整历史消息",
+                    text = when {
+                        !session.canContinue -> "该会话属于纯云端对话，本地无轨迹文件且不支持本地 CLI 原位接续；如需执行新任务请返回列表点击「派发任务」"
+                        macConnected -> "当前会话暂无历史消息记录，可在下方直接发送指令开始对话"
+                        else -> "未连通 Mac，恢复连接后可查看完整历史消息"
+                    },
                     color = palette.textTertiary,
                     fontSize = 13.5.sp,
                     lineHeight = 20.sp
@@ -2580,59 +2595,82 @@ private fun AgentSessionDetailScreen(
             }
         }
 
-        // Sculptural Floating Pill Resume Composer
+        // Sculptural Floating Pill Resume Composer (or Read-Only Cloud Notice)
         val pillShape = RoundedCornerShape(24.dp)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-                .shadow(elevation = if (palette.isDark) 2.dp else 6.dp, shape = pillShape, clip = false)
-                .clip(pillShape)
-                .background(palette.composer, pillShape)
-                .border(0.65.dp, palette.strongBorder, pillShape)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Box(modifier = Modifier.weight(1f).padding(vertical = 4.dp)) {
-                if (followUpText.isEmpty()) {
-                    Text(
-                        text = if (session.status == "running") "任务执行中，完成后可直接追问接续…" else "接续当前会话追问或下达下一步指令…",
-                        color = palette.textTertiary,
-                        fontSize = 14.5.sp
-                    )
-                }
-                BasicTextField(
-                    value = followUpText,
-                    onValueChange = { next ->
-                        followUpText = next
-                        OmsApplication.instance?.edgeStore?.saveAgentDraft(draftKey, next)
-                    },
-                    textStyle = TextStyle(color = palette.textPrimary, fontSize = 15.sp, lineHeight = 21.sp),
-                    cursorBrush = SolidColor(palette.accent),
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth()
+        if (!session.canContinue) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .clip(pillShape)
+                    .background(palette.subtleSurface, pillShape)
+                    .border(0.65.dp, palette.hairline, pillShape)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(OmsIcons.Sparkles, contentDescription = null, tint = palette.textTertiary, modifier = Modifier.size(15.dp))
+                Text(
+                    text = "该会话为纯云端记录，不支持本地 CLI 原位接续；请返回任务舱新建本地会话",
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
                 )
             }
-
-            val canResume = macConnected && followUpText.isNotBlank() && session.status != "running"
-            OmsCircleIconButton(
-                icon = OmsIcons.ArrowUp,
-                contentDescription = "发送接续指令",
-                enabled = canResume,
-                size = 36.dp,
-                iconSize = 18.dp,
-                containerColor = palette.sendButtonBg,
-                contentColor = palette.sendButtonFg,
-                onClick = {
-                    val prompt = followUpText.trim()
-                    followUpText = ""
-                    OmsApplication.instance?.edgeStore?.saveAgentDraft(draftKey, "")
-                    onContinuePrompt(prompt)
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .shadow(elevation = if (palette.isDark) 2.dp else 6.dp, shape = pillShape, clip = false)
+                    .clip(pillShape)
+                    .background(palette.composer, pillShape)
+                    .border(0.65.dp, palette.strongBorder, pillShape)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(modifier = Modifier.weight(1f).padding(vertical = 4.dp)) {
+                    if (followUpText.isEmpty()) {
+                        Text(
+                            text = if (session.status == "running") "任务执行中，完成后可直接追问接续…" else "接续当前会话追问或下达下一步指令…",
+                            color = palette.textTertiary,
+                            fontSize = 14.5.sp
+                        )
+                    }
+                    BasicTextField(
+                        value = followUpText,
+                        onValueChange = { next ->
+                            followUpText = next
+                            OmsApplication.instance?.edgeStore?.saveAgentDraft(draftKey, next)
+                        },
+                        textStyle = TextStyle(color = palette.textPrimary, fontSize = 15.sp, lineHeight = 21.sp),
+                        cursorBrush = SolidColor(palette.accent),
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
-            )
+
+                val canResume = session.canContinue && macConnected && followUpText.isNotBlank() && session.status != "running"
+                OmsCircleIconButton(
+                    icon = OmsIcons.ArrowUp,
+                    contentDescription = "发送接续指令",
+                    enabled = canResume,
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                    containerColor = palette.sendButtonBg,
+                    contentColor = palette.sendButtonFg,
+                    onClick = {
+                        val prompt = followUpText.trim()
+                        followUpText = ""
+                        OmsApplication.instance?.edgeStore?.saveAgentDraft(draftKey, "")
+                        onContinuePrompt(prompt)
+                    }
+                )
+            }
         }
     }
 }

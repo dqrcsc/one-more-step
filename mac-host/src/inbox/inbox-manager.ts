@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { extractOtpFromText, InboxSubmitItemParams, IntentTag } from "@oms/shared-protocol";
 import { CompletedFileTransfer } from "../transport/session-manager.js";
+import { tryDepositApprovedBrowserVaultItem } from "./browser-vault-depositor.js";
 
 const MAX_INBOX_ITEMS = 500;
 const MAX_INDEXED_ATTACHMENT_BYTES = 2 * 1024 * 1024 * 1024;
@@ -29,6 +30,7 @@ export interface StoredInboxItem {
   otpCode?: string;
   otpSender?: string;
   processed: boolean;
+  depositedVaultPaths?: string[];
   files: StoredInboxFile[];
 }
 
@@ -304,18 +306,25 @@ export class InboxManager {
     const otpCode = params.otpCode || extractedOtp?.code;
     const otpSender = params.otpSender || extractedOtp?.sender;
 
+    const resolvedIntentTag = params.intentTag || (otpCode ? "sms_otp" : "default_inbox");
+    const vaultDeposit =
+      resolvedIntentTag === "pkb_vault"
+        ? tryDepositApprovedBrowserVaultItem(storedFiles)
+        : { deposited: false, depositedRelativePaths: [] };
+
     const stored: StoredInboxItem = {
       itemId: params.clientItemId,
       receivedAt: now.toISOString(),
       createdAtMs: params.createdAtMs || Date.now(),
-      intentTag: params.intentTag || (otpCode ? "sms_otp" : "default_inbox"),
+      intentTag: resolvedIntentTag,
       title: params.title,
       textContent: params.textContent,
       voiceTranscript: params.voiceTranscript,
       sourceApp: params.sourceApp,
       ...(otpCode ? { otpCode } : {}),
       ...(otpSender ? { otpSender } : {}),
-      processed: false,
+      ...(vaultDeposit.deposited ? { depositedVaultPaths: vaultDeposit.depositedRelativePaths } : {}),
+      processed: vaultDeposit.deposited ? true : false,
       files: storedFiles,
     };
 

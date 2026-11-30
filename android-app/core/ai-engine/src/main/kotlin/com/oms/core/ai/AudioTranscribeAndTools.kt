@@ -36,9 +36,19 @@ data class ProposedPhoneToolAction(
     val requiresConfirm: Boolean = false
 )
 
+data class MemoryDeltaSpec(
+    val op: String, // "add" | "update" | "reinforce" | "forget"
+    val id: String = "",
+    val text: String = "",
+    val dimension: String = "",
+    val pinned: Boolean? = null,
+    val originDetail: String = ""
+)
+
 data class MemoryEvolutionResult(
     val workingMemory: List<String>,
     val profileAdditions: List<String> = emptyList(),
+    val deltas: List<MemoryDeltaSpec> = emptyList(),
     val implicitCommitments: List<Pair<String, String>> = emptyList()
 )
 
@@ -250,16 +260,21 @@ class CockpitAiServices(
             return MemoryEvolutionResult(workingMemory = existingWorkingMemory)
         }
         val systemPrompt = """
-            你是用户的随身助理持续记忆演化引擎（Dual-Speed Living Memory Distiller）。
-            请审阅最近的手机对话，缓慢、克制、高质量地演化三层记忆：
+            你是用户的随身助理持续记忆演化引擎（Structured Dual-Speed Living Memory Distiller V2）。
+            请审阅最近的手机对话，克制、精准地演化三层记忆，并支持对旧偏好的冲突覆盖（Supersede）：
             1. `working_memory`（近期焦点，最多 8 条）：合并保留已有焦点，更新用户近期正在推进的项目、研究主题或阅读关注；忽略查天气/定闹钟/寒暄。
-            2. `profile_additions`（长期稳定画像增量，0~2 条，宁缺毋滥）：仅提取跨月仍成立的稳定事实、工作习惯、表达偏好、技术栈、兴趣领域或重要人际称呼（如“偏好直接先给结论”“深度关注 AI Agent 记忆与本体工程”“习惯通勤时听语音总结”）。若没有新发现或已在已有画像中存在，必须输出空数组 `[]`！
+            2. `deltas`（长期画像结构化增量，0~3 条，宁缺毋滥）：支持 4 种操作：
+               - `{"op":"add","dimension":"identity|style|workflow|projects|habits|people","text":"精炼稳定事实/偏好"}`
+               - `{"op":"update","id":"被替代旧条目的id","dimension":"...","text":"更新后的事实/偏好"}`（当新对话推翻/更新了旧画像，例如主力工具变更、习惯变化时，**必须用 update 覆盖旧 id**，禁止留两条冲突记忆！）
+               - `{"op":"reinforce","id":"已有条目id"}`（再次印证了某条已有习惯）
+               - `{"op":"forget","id":"已有条目id"}`（用户明确要求忘掉/不再适用）
+               若本批无新发现，输出空数组 `[]`。
             3. `implicit_commitments`（隐性未闭环事项，0~2 条）：仅提取用户明确流露要去做、尚未完成的真实待办（格式 `{"title":"精炼事项","due":"时间提示或空"}`）；若无则输出 `[]`。
             严格只输出 JSON：
-            {"working_memory":["..."],"profile_additions":["..."],"implicit_commitments":[{"title":"...","due":""}]}
+            {"working_memory":["..."],"deltas":[{"op":"add","dimension":"workflow","text":"..."}],"implicit_commitments":[{"title":"...","due":""}]}
         """.trimIndent()
         val userInput = buildString {
-            appendLine("【已有长期画像】")
+            appendLine("【已有长期画像（含 id 与维度）】")
             if (existingProfileMemories.isEmpty()) appendLine("（暂无）")
             else existingProfileMemories.forEach { appendLine("- $it") }
             appendLine("\n【已有近期焦点】")
@@ -274,7 +289,15 @@ class CockpitAiServices(
             turns = listOf(LlmTurnMessage("user", userInput)),
             jsonMode = true
         )
-        val jsonText = MiniJson.extractJsonObject(completed.fullText)
+        return parseMemoryEvolutionJson(completed.fullText, existingWorkingMemory)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun parseMemoryEvolutionJson(
+        rawModelText: String,
+        existingWorkingMemory: List<String>
+    ): MemoryEvolutionResult {
+        val jsonText = MiniJson.extractJsonObject(rawModelText)
         val parsed = MiniJson.parseObject(jsonText)
 
         val wm = (parsed["working_memory"] as? List<*>)
@@ -282,10 +305,35 @@ class CockpitAiServices(
             ?.take(8)
             ?.takeIf { it.isNotEmpty() }
             ?: existingWorkingMemory
-        val profileAdds = (parsed["profile_additions"] as? List<*>)
+        val deltas = (parsed["deltas"] as? List<*>)
+            ?.mapNotNull { item ->
+                val m = item as? Map<*, *> ?: return@mapNotNull null
+                val op = m["op"]?.toString()?.trim()?.lowercase().orEmpty()
+                if (op !in setOf("add", "update", "reinforce", "forget")) return@mapNotNull null
+                val id = m["id"]?.toString()?.trim().orEmpty()
+                val text = m["text"]?.toString()?.trim().orEmpty()
+                val dim = m["dimension"]?.toString()?.trim()?.lowercase().orEmpty()
+                if ((op == "add" || op == "update") && text.length < 3) return@mapNotNull null
+                if ((op == "reinforce" || op == "forget") && id.isEmpty() && text.isEmpty()) return@mapNotNull null
+                MemoryDeltaSpec(
+                    op = op,
+                    id = id,
+                    text = text.take(140),
+                    dimension = dim,
+                    pinned = m["pinned"] as? Boolean
+                )
+            }
+            ?.take(4)
+            ?: emptyList()
+        val legacyAdds = (parsed["profile_additions"] as? List<*>)
             ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.length >= 4 } }
             ?.take(2)
             ?: emptyList()
+        val combinedDeltas = if (deltas.isNotEmpty()) {
+            deltas
+        } else {
+            legacyAdds.map { MemoryDeltaSpec(op = "add", text = it) }
+        }
         val commitments = (parsed["implicit_commitments"] as? List<*>)
             ?.mapNotNull { item ->
                 val m = item as? Map<*, *> ?: return@mapNotNull null
@@ -298,7 +346,8 @@ class CockpitAiServices(
 
         return MemoryEvolutionResult(
             workingMemory = wm,
-            profileAdditions = profileAdds,
+            profileAdditions = legacyAdds,
+            deltas = combinedDeltas,
             implicitCommitments = commitments
         )
     }

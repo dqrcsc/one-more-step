@@ -180,8 +180,12 @@ data class SecretaryNudgeUi(
 data class LivingMemoryEntryUi(
     val id: String,
     val text: String,
-    val source: String, // "manual" | "auto"
+    val source: String, // "manual" | "auto" | "explicit_tool" | "behavior"
     val category: String, // "profile" | "working" | "vault"
+    val dimension: String = "identity",
+    val confidence: Double = 0.8,
+    val pinned: Boolean = false,
+    val supersededFromId: String = "",
     val originDetail: String = "",
     val observations: Int = 1,
     val createdAtMs: Long = 0L,
@@ -221,6 +225,8 @@ data class SecretaryBriefUi(
     val dateLabel: String,
     val headline: String,
     val profileItems: List<String> = emptyList(),
+    val profileEntries: List<LivingMemoryEntryUi> = emptyList(),
+    val desktopFocusItems: List<String> = emptyList(),
     val openLoops: List<SecretaryCommitmentUi> = emptyList(),
     val nudges: List<SecretaryNudgeUi> = emptyList(),
     val recentChisuCount: Int = 0,
@@ -355,6 +361,13 @@ class CockpitRuntimeCoordinator(
     private val _macControlStatusFlow = MutableStateFlow<MacControlStatusUi?>(null)
     val macControlStatusFlow: StateFlow<MacControlStatusUi?> = _macControlStatusFlow
 
+    // Configurable Multi-Agent Routing Policy & OMS Self-Heal Crash Recovery
+    private val _routingPolicyFlow = MutableStateFlow(AgentRoutingPolicy.defaultPolicy())
+    val routingPolicyFlow: StateFlow<AgentRoutingPolicy> = _routingPolicyFlow
+
+    private val _pendingCrashDiagnosticFlow = MutableStateFlow<OmsDiagnosticSnapshot?>(null)
+    val pendingCrashDiagnosticFlow: StateFlow<OmsDiagnosticSnapshot?> = _pendingCrashDiagnosticFlow
+
     // Proxy & Model Studio Reactive Flows
     private val _proxyNodesFlow = MutableStateFlow<List<ProxyNodeStatusView>>(emptyList())
     val proxyNodesFlow: StateFlow<List<ProxyNodeStatusView>> = _proxyNodesFlow
@@ -435,6 +448,10 @@ class CockpitRuntimeCoordinator(
         refreshProxyUiState()
 
         loadCachedCatalogForMac(currentMacId())
+        loadCachedRoutingPolicy()?.let { _routingPolicyFlow.value = it }
+        OmsDiagnosticRecorder.consumePendingCrashSnapshot(appContext.filesDir)?.let {
+            _pendingCrashDiagnosticFlow.value = it
+        }
         loadCachedSecretaryBrief()?.let { _secretaryBriefFlow.value = it }
         loadCachedMemoryCenter()?.let { _memoryCenterFlow.value = it } ?: syncLocalFallbackMemoryCenter()
 
@@ -447,6 +464,7 @@ class CockpitRuntimeCoordinator(
                     if (macScope.ticket().macId != currentMacId()) withContext(Dispatchers.Main.immediate) { loadCachedCatalogForMac(currentMacId()) }
                     flushPendingSyncToMac()
                     flushPendingBrowserCurates()
+                    refreshRoutingPolicy()
                     refreshAgentSessions()
                     refreshMemoryCenter()
                     refreshMacControlStatus()
@@ -601,7 +619,10 @@ class CockpitRuntimeCoordinator(
             webSearchEnabled = forceWebSearch
         )
         val activeThreadForPrompt = chatRepo.getThreadById(threadId)
-        val secretaryContextSuffix = if (activeThreadForPrompt?.incognito == true) "" else buildSecretaryMemoryPromptBlock()
+        val recentUserTexts = history.filter { it.role == "user" }.map { it.content }
+        val currentQueryForMem = recentUserTexts.lastOrNull().orEmpty()
+        val secretaryContextSuffix = if (activeThreadForPrompt?.incognito == true) ""
+        else buildSecretaryMemoryPromptBlock(currentQueryForMem, recentUserTexts.dropLast(1))
 
         // Detect pending unconfirmed `phone_call` from the immediately preceding assistant turn
         val prevAssistantMsg = history.dropLast(1).lastOrNull { it.role == "assistant" }
@@ -625,10 +646,16 @@ class CockpitRuntimeCoordinator(
 
         val devPrompt = buildString {
             append(baseDevPrompt)
-            append("\n\n【v4.0 首席随身助理（Chief-of-Staff）多步工具调用准则】：")
-            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖日程/待办/知识库检索、手机应用与导航、**远程调度家里 Mac 上的 Codex / Antigravity / WorkBuddy / OpenCode（`mac_agent_dispatch`、`mac_agent_inspect_diff`）**、以及 **AI 多镜头影视工坊与音乐制作工坊（`studio_plan_video`、`studio_plan_song`）**。")
-            append("\n- 当用户让你让家里电脑改代码、跑测试、查项目时，优先调用 `mac_agent_dispatch` 立项并自动开启完工盯办；不要只口头回答。")
-            append("\n- 当用户想拍视频、剪短片、做 Vlog/MV 时，调用 `studio_plan_video` 生成多镜头分镜企划卡；当用户想写歌、编曲、做背景音乐时，调用 `studio_plan_song` 生成词曲制作企划卡。")
+            append("\n\n【v4.1 首席随身助理（Chief-of-Staff）端/Mac 分流与多步工具准则】：")
+            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖日程/待办/知识库只读检索、手机应用与导航、**可配置 Mac 多智能体调度（`mac_agent_dispatch`、`routing_policy_manage`、`mac_agent_inspect_diff`）**、以及 **AI 多镜头影视工坊与音乐制作工坊（`studio_plan_video`、`studio_plan_song`）**。")
+            append("\n- 【端侧直解 vs Mac 派单边界（支持隐式意图识别，无需用户显式说“让电脑/让 Antigravity”）】：")
+            append("\n  1. 留在手机端直接完成：日常问答/深度思考/联网搜索/文案或思路草稿、手机原生操作（日历/闹钟/待办/打开App/导航/打电话）、只读检索知识库或尺素（`vault_and_chisu_search`）、轻量查看 Mac 项目/Diff 或锁屏唤醒（`mac_list_workspaces` / `mac_agent_inspect_diff` / `mac_device_control`）。")
+            append("\n  2. 自动派发给 Mac Agent（调用 `mac_agent_dispatch`）：凡涉及读写本地代码仓库、修 Bug/加功能/跑测试/构建打包、**青简/OMS 自身问题诊断与自我进化**、向个人知识库 Vault **写入/整理笔记**、调用 Mac 本地文件/钉钉 CLI(`dws`)/3D硬件/专属 Skill 或长耗时后台重活——即使用户没提“电脑”或具体 Agent 名字，也要主动识别并派单。")
+            append("\n  3. 派单参数规则：务必准确填写 `taskCategory`；**除非用户本轮明确点名指定了某个 Agent，否则不要填 `explicitBackend`**，由本地确定性路由引擎自动匹配对应 Agent。")
+            append("\n  4. 当用户想调整分工/绑定（如“以后某项目派给 Codex”“主力改成 Antigravity”）时，调用 `routing_policy_manage` 立即生效。")
+            append("\n- 当用户想拍视频、剪短片、做 Vlog/MV 时，调用 `studio_plan_video`；当用户想写歌、编曲、做背景音乐时，调用 `studio_plan_song`。")
+            append("\n\n")
+            append(_routingPolicyFlow.value.buildCompactPromptSummary(_agentProjectsFlow.value))
             if (activeThreadForPrompt?.incognito != true) {
                 val sitHeader = buildLiveSituationalHeader(nowFmt)
                 if (sitHeader.isNotBlank()) {
@@ -731,15 +758,40 @@ class CockpitRuntimeCoordinator(
             vibrateConfirm()
             _streamingFlow.value = StreamingTurnState()
 
-            // Background L0 mirror & slow continuous living-memory evolution (every 3 turns)
+            // Background L0 mirror & dual-speed living-memory evolution (high-signal single turn OR every 3 turns)
             flushPendingSyncToMac()
             val thread = chatRepo.getThreadById(threadId)
-            if (thread?.incognito == false && completedTurnsSinceDistill.incrementAndGet() >= 3) {
+            val highSignalHit = MemorySignalDetector.shouldTriggerSingleTurnDistill(latestUserText, finalCleanMd)
+            if (thread?.incognito == false && (highSignalHit || completedTurnsSinceDistill.incrementAndGet() >= 3)) {
                 completedTurnsSinceDistill.set(0)
                 distillWorkingMemoryQuietly(threadId)
             }
         } catch (err: Throwable) {
             if (err is kotlinx.coroutines.CancellationException) return
+            val appVer = runCatching {
+                appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName ?: "4.0.0"
+            }.getOrDefault("4.0.0")
+            val diagSnap = OmsDiagnosticRecorder.captureError(
+                source = "chat_error",
+                throwable = err,
+                fallbackMessage = "对话流执行异常",
+                appVersion = appVer,
+                transportTier = transportClient.activeTierFlow.value
+            )
+            val diagCard = AssistantRichCardModel(
+                cardId = "diag_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                kind = "oms_diagnostic",
+                title = "检测到异常：${diagSnap.errorType}",
+                subtitle = diagSnap.errorMessage.take(120),
+                backend = "agy",
+                workspacePath = AssistantToolCatalog.matchWorkspacePath(
+                    "one_more_step",
+                    _agentProjectsFlow.value,
+                    _agentSessionsFlow.value
+                ),
+                status = "ready",
+                extra = diagSnap.toJsonString()
+            )
             val fallbackMsg = "⚠️ 请求未完成：${err.message ?: "网络异常，请检查内置节点或密钥配置"}"
             chatRepo.upsertMessage(
                 ChatMessageModel(
@@ -749,6 +801,7 @@ class CockpitRuntimeCoordinator(
                     content = _streamingFlow.value.markdownText.takeIf { it.length > 20 }
                         ?.let { "$it\n\n---\n*$fallbackMsg*" } ?: fallbackMsg,
                     reasoning = _streamingFlow.value.reasoningText,
+                    richCards = listOf(diagCard),
                     status = "ERROR",
                     createdAtMs = System.currentTimeMillis()
                 ),
@@ -1061,6 +1114,123 @@ class CockpitRuntimeCoordinator(
                 )
             }
 
+            "memory_manage" -> {
+                val action = str("action", "list").lowercase()
+                val content = str("content").trim()
+                val targetQuery = str("targetQuery").trim()
+                val dimUi = MemoryDimensionUi.fromKey(str("dimension"), content.ifBlank { targetQuery })
+                val pinFlag = if (inv.arguments.containsKey("pin")) boolVal("pin", false) else null
+
+                val curEntries = currentStructuredProfileEntries()
+                when (action) {
+                    "list" -> {
+                        val listText = curEntries.take(16).map { e ->
+                            "[${e.id}|${MemoryDimensionUi.fromKey(e.dimension, e.text).label}] ${e.text}"
+                        }
+                        AssistantToolExecutionResult(
+                            callId = inv.callId,
+                            name = inv.name,
+                            outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "count" to curEntries.size, "memories" to listText)),
+                            stepBadge = "已查看核心画像 (${curEntries.size})"
+                        )
+                    }
+                    "forget" -> {
+                        val needle = targetQuery.ifBlank { content }.lowercase()
+                        val matched = curEntries.firstOrNull {
+                            it.id.equals(needle, ignoreCase = true) ||
+                                (needle.isNotBlank() && it.text.lowercase().contains(needle))
+                        }
+                        val opId = "memop_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
+                        val delta = JSONObject()
+                            .put("op", "forget")
+                            .put("id", matched?.id.orEmpty())
+                            .put("text", matched?.text ?: needle)
+                            .put("source", "explicit_tool")
+                        if (matched != null) {
+                            deleteMemoryCenterEntry(matched)
+                        } else {
+                            submitOrQueueMemoryDeltas(opId, listOf(delta), emptyList())
+                        }
+                        AssistantToolExecutionResult(
+                            callId = inv.callId,
+                            name = inv.name,
+                            outputJson = MiniJson.stringify(
+                                linkedMapOf("ok" to true, "action" to "forget", "forgotten" to (matched?.text ?: needle))
+                            ),
+                            stepBadge = "已遗忘并屏蔽该记忆"
+                        )
+                    }
+                    "correct", "remember" -> {
+                        val clean = content.take(140)
+                        if (clean.isBlank()) {
+                            AssistantToolExecutionResult(
+                                callId = inv.callId,
+                                name = inv.name,
+                                outputJson = MiniJson.stringify(linkedMapOf("ok" to false, "error" to "content required")),
+                                stepBadge = "记忆内容为空"
+                            )
+                        } else {
+                            val matchedOld = if (action == "correct" && targetQuery.isNotBlank()) {
+                                val tq = targetQuery.lowercase()
+                                curEntries.firstOrNull {
+                                    it.id.equals(tq, ignoreCase = true) || it.text.lowercase().contains(tq)
+                                }
+                            } else null
+                            val opId = "memop_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
+                            val entryId = matchedOld?.id ?: "mem_${clean.hashCode()}_${System.currentTimeMillis()}"
+                            val delta = JSONObject()
+                                .put("op", if (matchedOld != null) "update" else "add")
+                                .put("id", matchedOld?.id.orEmpty())
+                                .put("text", clean)
+                                .put("dimension", dimUi.key)
+                                .put("source", "explicit_tool")
+                                .put("originDetail", if (matchedOld != null) "对话显式更新" else "对话显式记住")
+                                .apply { if (pinFlag != null) put("pinned", pinFlag) }
+                            applyLocalMemoryDeltaOptimistic(
+                                id = entryId,
+                                op = if (matchedOld != null) "update" else "add",
+                                text = clean,
+                                dimension = dimUi.key,
+                                source = "explicit_tool",
+                                pinned = pinFlag ?: matchedOld?.pinned ?: false,
+                                originDetail = if (matchedOld != null) "对话显式更新" else "对话显式记住"
+                            )
+                            submitOrQueueMemoryDeltas(opId, listOf(delta), emptyList())
+                            stagedRichCards.add(
+                                AssistantRichCardModel(
+                                    cardId = "mc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                                    kind = "memory_saved",
+                                    title = if (matchedOld != null) "已更新记忆 · ${dimUi.label}" else "已记住 · ${dimUi.label}",
+                                    subtitle = clean,
+                                    sessionId = entryId,
+                                    status = dimUi.key
+                                )
+                            )
+                            AssistantToolExecutionResult(
+                                callId = inv.callId,
+                                name = inv.name,
+                                outputJson = MiniJson.stringify(
+                                    linkedMapOf(
+                                        "ok" to true,
+                                        "action" to action,
+                                        "dimension" to dimUi.key,
+                                        "saved" to clean,
+                                        "replacedId" to (matchedOld?.id ?: "")
+                                    )
+                                ),
+                                stepBadge = if (matchedOld != null) "已更新记忆 (${dimUi.label})" else "已记住 (${dimUi.label})"
+                            )
+                        }
+                    }
+                    else -> AssistantToolExecutionResult(
+                        callId = inv.callId,
+                        name = inv.name,
+                        outputJson = MiniJson.stringify(linkedMapOf("ok" to false, "error" to "unknown action")),
+                        stepBadge = "未知记忆操作"
+                    )
+                }
+            }
+
             "phone_launch_app" -> {
                 val app = str("app")
                 if (app.isNotBlank()) {
@@ -1188,23 +1358,41 @@ class CockpitRuntimeCoordinator(
             }
 
             "mac_agent_dispatch" -> {
-                val backend = str("backend", "codex").lowercase().let {
-                    when (it) {
-                        "antigravity", "agy" -> "agy"
-                        "workbuddy" -> "workbuddy"
-                        "opencode" -> "opencode"
-                        else -> "codex"
-                    }
-                }
+                val explicitBackend = str("explicitBackend").ifBlank { str("backend") }.takeIf { it.isNotBlank() }
+                val taskCategory = str("taskCategory")
                 val prompt = str("prompt")
                 val sessionId = str("sessionId")
                 val projectQuery = str("projectQuery")
                 val titleHint = str("titleHint", prompt.take(22))
                 val watchWhenDone = boolVal("watchWhenDone", true)
-                val resolvedWorkspace = AssistantToolCatalog.matchWorkspacePath(
-                    projectQuery,
-                    _agentProjectsFlow.value,
-                    _agentSessionsFlow.value
+
+                val routed = AgentRoutingResolver.resolve(
+                    input = RoutingResolutionInput(
+                        explicitBackend = explicitBackend,
+                        taskCategory = taskCategory,
+                        projectQuery = projectQuery,
+                        sessionId = sessionId,
+                        prompt = prompt
+                    ),
+                    policy = _routingPolicyFlow.value,
+                    projects = _agentProjectsFlow.value,
+                    sessions = _agentSessionsFlow.value,
+                    quotas = _agentQuotasFlow.value
+                )
+                val backend = routed.backend
+                val resolvedWorkspace = routed.workspacePath
+                OmsDiagnosticRecorder.recordBreadcrumb(
+                    "dispatch",
+                    "route ${routed.taskCategory.key} -> $backend (${routed.reason})"
+                )
+
+                val cardMetaJson = MiniJson.stringify(
+                    linkedMapOf(
+                        "routingReason" to routed.reason,
+                        "taskCategory" to routed.taskCategory.key,
+                        "prompt" to prompt.take(1200),
+                        "lowQuotaWarning" to routed.lowQuotaWarning
+                    )
                 )
 
                 var liveCreated: RemoteAgentSessionUi? = null
@@ -1229,19 +1417,26 @@ class CockpitRuntimeCoordinator(
                             speakOnHeadset = true
                         )
                     }
+                    val sub = buildString {
+                        append(routed.reason)
+                        if (routed.lowQuotaWarning.isNotBlank()) append(" · ⚠️ ${routed.lowQuotaWarning}")
+                        else if (watchWhenDone) append(" · 完工主动通知")
+                    }
                     stagedRichCards.add(
                         AssistantRichCardModel(
                             cardId = "rc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
                             kind = "remote_agent",
                             title = liveCreated.title,
-                            subtitle = if (watchWhenDone) "已开启完工主动通知与耳机汇报" else liveCreated.lastSummary,
+                            subtitle = sub,
                             backend = liveCreated.backend,
                             sessionId = liveCreated.sessionId,
                             workspacePath = liveCreated.workspacePath,
-                            status = liveCreated.status
+                            status = liveCreated.status,
+                            extra = cardMetaJson
                         )
                     )
                     val repoLabel = liveCreated.workspacePath.substringAfterLast('/').ifBlank { "Mac" }
+                    val backendLabel = AgentRoutingPolicy.backendDisplayLabel(liveCreated.backend)
                     AssistantToolExecutionResult(
                         callId = inv.callId,
                         name = inv.name,
@@ -1250,12 +1445,15 @@ class CockpitRuntimeCoordinator(
                                 "ok" to true,
                                 "delivery" to "live_rpc",
                                 "backend" to liveCreated.backend,
+                                "backendLabel" to backendLabel,
+                                "routingReason" to routed.reason,
+                                "lowQuotaWarning" to routed.lowQuotaWarning,
                                 "sessionId" to liveCreated.sessionId,
                                 "workspacePath" to liveCreated.workspacePath,
                                 "watching" to watchWhenDone
                             )
                         ),
-                        stepBadge = "已派发 ${backend.uppercase()} ($repoLabel)"
+                        stepBadge = "已派发 $backendLabel ($repoLabel)"
                     )
                 } else {
                     val reqId = "mbx_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
@@ -1268,17 +1466,19 @@ class CockpitRuntimeCoordinator(
                         .put("titleHint", titleHint)
                         .apply { if (sessionId.isNotBlank()) put("sessionId", sessionId) }
                     val queued = transportClient.postWanMailboxCommand("agent_cmd", "urgent", cmdPayload, reqId)
+                    val backendLabel = AgentRoutingPolicy.backendDisplayLabel(backend)
                     if (queued) {
                         stagedRichCards.add(
                             AssistantRichCardModel(
                                 cardId = "rc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
                                 kind = "remote_agent",
                                 title = titleHint,
-                                subtitle = "已加密投递至云端信箱，家里 Mac 将自动拉取执行",
+                                subtitle = "${routed.reason} · 已加密投递云端信箱",
                                 backend = backend,
                                 sessionId = "mailbox_$reqId",
                                 workspacePath = resolvedWorkspace,
-                                status = "queued_mailbox"
+                                status = "queued_mailbox",
+                                extra = cardMetaJson
                             )
                         )
                     }
@@ -1289,16 +1489,88 @@ class CockpitRuntimeCoordinator(
                             linkedMapOf(
                                 "ok" to queued,
                                 "delivery" to if (queued) "wan_encrypted_mailbox" else "offline_failed",
+                                "backend" to backend,
+                                "routingReason" to routed.reason,
                                 "workspacePath" to resolvedWorkspace
                             )
                         ),
-                        stepBadge = if (queued) "已投递云端密文待发箱" else "Mac 未连通，派发未成功"
+                        stepBadge = if (queued) "已投递 $backendLabel 云端信箱" else "Mac 未连通，派发未成功"
                     )
                 }
             }
 
+            "routing_policy_manage" -> {
+                val action = str("action", "get").lowercase()
+                val cur = _routingPolicyFlow.value
+                val updated: AgentRoutingPolicy? = when (action) {
+                    "set_default" -> {
+                        val b = AgentRoutingPolicy.normalizeBackend(str("backend"), cur.defaultBackend)
+                        cur.copy(defaultBackend = b, updatedAtMs = System.currentTimeMillis())
+                    }
+                    "set_category" -> {
+                        val cat = AgentTaskCategory.fromKey(str("category"))
+                        val prev = cur.categoryRules[cat] ?: AgentRoutingPolicy.defaultCategoryRules()[cat]!!
+                        val pri = AgentRoutingPolicy.normalizeBackend(str("backend"), prev.primary)
+                        val fbRaw = str("fallbackBackend")
+                        val fb = if (fbRaw.isNotBlank()) AgentRoutingPolicy.normalizeBackend(fbRaw, prev.fallback ?: "codex") else prev.fallback
+                        val strict = if (inv.arguments.containsKey("strictPin")) boolVal("strictPin", prev.strictPin) else prev.strictPin
+                        val nextMap = cur.categoryRules.toMutableMap()
+                        nextMap[cat] = AgentCategoryRule(pri, fb?.takeIf { it != pri }, strict)
+                        cur.copy(categoryRules = nextMap, updatedAtMs = System.currentTimeMillis())
+                    }
+                    "bind_project" -> {
+                        val key = str("projectKey").trim()
+                        if (key.isNotEmpty()) {
+                            val b = AgentRoutingPolicy.normalizeBackend(str("backend"), cur.defaultBackend)
+                            val aliases = str("aliases").split(",", "，").map { it.trim() }.filter { it.isNotEmpty() }
+                            val prev = cur.projectBindings.firstOrNull { it.projectKey.equals(key, ignoreCase = true) }
+                            val strict = if (inv.arguments.containsKey("strictPin")) boolVal("strictPin", false) else (prev?.strictPin ?: false)
+                            val nextBinding = AgentProjectBinding(
+                                projectKey = key,
+                                aliases = if (aliases.isNotEmpty()) aliases else (prev?.aliases ?: emptyList()),
+                                backend = b,
+                                strictPin = strict,
+                                note = prev?.note.orEmpty()
+                            )
+                            val others = cur.projectBindings.filterNot { it.projectKey.equals(key, ignoreCase = true) }
+                            cur.copy(projectBindings = listOf(nextBinding) + others, updatedAtMs = System.currentTimeMillis())
+                        } else null
+                    }
+                    "unbind_project" -> {
+                        val key = str("projectKey").trim()
+                        cur.copy(
+                            projectBindings = cur.projectBindings.filterNot { it.projectKey.equals(key, ignoreCase = true) },
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    }
+                    "set_quota_mode" -> {
+                        val mode = QuotaFallbackMode.fromKey(str("quotaMode"))
+                        cur.copy(quotaFallbackMode = mode, updatedAtMs = System.currentTimeMillis())
+                    }
+                    else -> null
+                }
+                if (updated != null) {
+                    saveRoutingPolicy(updated)
+                }
+                val finalPolicy = updated ?: cur
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(
+                        linkedMapOf(
+                            "ok" to true,
+                            "action" to action,
+                            "defaultBackend" to finalPolicy.defaultBackend,
+                            "quotaFallbackMode" to finalPolicy.quotaFallbackMode.key,
+                            "summary" to finalPolicy.buildCompactPromptSummary(_agentProjectsFlow.value)
+                        )
+                    ),
+                    stepBadge = if (updated != null) "已更新 Mac 智能体路由策略" else "已读取当前路由策略"
+                )
+            }
+
             "mac_agent_inspect_diff" -> {
-                val reqBackend = str("backend", "codex")
+                val reqBackend = str("backend", _routingPolicyFlow.value.defaultBackend)
                 val reqSid = str("sessionId")
                 val reqWs = str("workspacePath")
                 val targetSess = _agentSessionsFlow.value.firstOrNull {
@@ -1604,25 +1876,50 @@ class CockpitRuntimeCoordinator(
                 if (recent.size < 2) return@runCatching
                 val summary = recent.joinToString("\n") { "${it.role}: ${it.content.take(360)}" }
                 val existingWm = (edgeStore.loadContextCapsule().recentWorkingMemory + chatRepo.getLocalWorkingMemory()).distinct()
-                val existingProfile = _secretaryBriefFlow.value?.profileItems.orEmpty()
-                val evolved = aiServices.distillMemoryEvolution(summary, existingWm, existingProfile)
+                val existingStructured = currentStructuredProfileEntries()
+                val existingProfileTagged = existingStructured.map { e ->
+                    "[id=${e.id} | ${MemoryDimensionUi.fromKey(e.dimension, e.text).key}] ${e.text}"
+                }
+                val evolved = aiServices.distillMemoryEvolution(summary, existingWm, existingProfileTagged)
                 chatRepo.saveLocalWorkingMemory(evolved.workingMemory)
                 flushPendingSyncToMac()
 
-                // Slowly evolve long-term Living Memory & implicit commitments on Mac SecretaryCore
-                if ((evolved.profileAdditions.isNotEmpty() || evolved.implicitCommitments.isNotEmpty()) &&
-                    transportClient.activeTierFlow.value != "DISCONNECTED"
-                ) {
-                    val req = JSONObject().apply {
-                        put("profileAdditions", JSONArray(evolved.profileAdditions))
-                        val cArr = JSONArray()
-                        evolved.implicitCommitments.forEach { (title, due) ->
-                            cArr.put(JSONObject().put("title", title).put("dueHint", due))
+                if (evolved.deltas.isNotEmpty() || evolved.implicitCommitments.isNotEmpty()) {
+                    val opId = "distill_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
+                    val deltaJsonList = evolved.deltas.map { d ->
+                        val dim = MemoryDimensionUi.fromKey(d.dimension, d.text).key
+                        if (d.op == "add" || d.op == "update") {
+                            val localId = d.id.ifBlank { "mem_${d.text.hashCode()}_${System.currentTimeMillis()}" }
+                            applyLocalMemoryDeltaOptimistic(
+                                id = localId,
+                                op = d.op,
+                                text = d.text,
+                                dimension = dim,
+                                source = "auto",
+                                pinned = d.pinned ?: false,
+                                originDetail = if (d.op == "update") "对话演化更新" else "对话增量提取"
+                            )
+                        } else if (d.op == "forget" && d.id.isNotBlank()) {
+                            applyLocalMemoryDeltaOptimistic(
+                                id = d.id,
+                                op = "forget",
+                                text = d.text,
+                                dimension = dim,
+                                source = "auto",
+                                pinned = false,
+                                originDetail = ""
+                            )
                         }
-                        put("implicitCommitments", cArr)
+                        JSONObject().apply {
+                            put("op", d.op)
+                            if (d.id.isNotBlank()) put("id", d.id)
+                            if (d.text.isNotBlank()) put("text", d.text)
+                            put("dimension", dim)
+                            put("source", "auto")
+                            if (d.pinned != null) put("pinned", d.pinned)
+                        }
                     }
-                    transportClient.callHostRpc("secretary.memory.evolve", req, 8_000L)
-                    refreshSecretaryBrief()
+                    submitOrQueueMemoryDeltas(opId, deltaJsonList, evolved.implicitCommitments)
                 }
             }
         }
@@ -1760,7 +2057,156 @@ class CockpitRuntimeCoordinator(
 
     fun flushPendingSyncToMac() {
         if (transportClient.activeTierFlow.value == "DISCONNECTED") return
-        scope.launch { chatSync.flush() }
+        scope.launch {
+            chatSync.flush()
+            flushPendingMemoryEvolutions()
+        }
+    }
+
+    private suspend fun flushPendingMemoryEvolutions() {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        val macId = currentMacId()
+        val pending = chatRepo.listPendingMemoryEvolutions(macId)
+        if (pending.isEmpty()) return
+        var replayedAny = false
+        for (row in pending) {
+            val req = runCatching { JSONObject(row.payloadJson) }.getOrNull() ?: continue
+            val resp = runCatching {
+                transportClient.callHostRpc("secretary.memory.evolve_v2", req, 8_000L)
+            }.getOrNull()
+            if (resp != null && resp.optBoolean("ok", false)) {
+                chatRepo.ackMemoryEvolution(row.opId)
+                replayedAny = true
+            }
+        }
+        if (replayedAny) {
+            refreshMemoryCenter()
+            refreshSecretaryBrief()
+        }
+    }
+
+    private fun currentStructuredProfileEntries(): List<LivingMemoryEntryUi> {
+        val fromCenter = _memoryCenterFlow.value.profileEntries
+        if (fromCenter.isNotEmpty()) return fromCenter
+        val fromBrief = _secretaryBriefFlow.value?.profileEntries.orEmpty()
+        if (fromBrief.isNotEmpty()) return fromBrief
+        return _secretaryBriefFlow.value?.profileItems.orEmpty().map { txt ->
+            LivingMemoryEntryUi(
+                id = "prof_local_${txt.hashCode()}",
+                text = txt,
+                source = "manual",
+                category = "profile",
+                dimension = MemoryDimensionUi.infer(txt).key,
+                confidence = 0.9,
+                originDetail = "本地缓存画像"
+            )
+        }
+    }
+
+    private fun applyLocalMemoryDeltaOptimistic(
+        id: String,
+        op: String,
+        text: String,
+        dimension: String,
+        source: String,
+        pinned: Boolean,
+        originDetail: String
+    ) {
+        val cur = _memoryCenterFlow.value
+        val now = System.currentTimeMillis()
+        val nextProfiles = when (op) {
+            "forget" -> cur.profileEntries.filterNot { it.id == id || (text.isNotBlank() && it.text == text) }
+            "update" -> {
+                val hasTarget = cur.profileEntries.any { it.id == id }
+                if (hasTarget) {
+                    cur.profileEntries.map { prev ->
+                        if (prev.id == id) {
+                            prev.copy(
+                                text = text,
+                                dimension = dimension.ifBlank { prev.dimension },
+                                pinned = pinned,
+                                source = if (source == "explicit_tool" || source == "manual") source else prev.source,
+                                confidence = maxOf(prev.confidence, 0.92),
+                                observations = prev.observations + 1,
+                                originDetail = originDetail.ifBlank { prev.originDetail },
+                                lastSeenAtMs = now
+                            )
+                        } else prev
+                    }
+                } else {
+                    listOf(
+                        LivingMemoryEntryUi(
+                            id = id,
+                            text = text,
+                            source = source,
+                            category = "profile",
+                            dimension = dimension,
+                            confidence = if (source == "explicit_tool" || source == "manual") 0.95 else 0.65,
+                            pinned = pinned,
+                            originDetail = originDetail,
+                            observations = 1,
+                            createdAtMs = now,
+                            lastSeenAtMs = now
+                        )
+                    ) + cur.profileEntries.filterNot { it.text == text }
+                }
+            }
+            else -> {
+                val entry = LivingMemoryEntryUi(
+                    id = id,
+                    text = text,
+                    source = source,
+                    category = "profile",
+                    dimension = dimension,
+                    confidence = if (source == "explicit_tool" || source == "manual") 0.95 else 0.65,
+                    pinned = pinned,
+                    originDetail = originDetail,
+                    observations = 1,
+                    createdAtMs = now,
+                    lastSeenAtMs = now
+                )
+                listOf(entry) + cur.profileEntries.filterNot { it.id == id || it.text == text }
+            }
+        }
+        _memoryCenterFlow.value = cur.copy(profileEntries = nextProfiles, updatedAtMs = now)
+        _secretaryBriefFlow.value?.let { b ->
+            _secretaryBriefFlow.value = b.copy(
+                profileItems = nextProfiles.map { it.text },
+                profileEntries = nextProfiles
+            )
+        }
+    }
+
+    private fun submitOrQueueMemoryDeltas(
+        opId: String,
+        deltas: List<JSONObject>,
+        implicitCommitments: List<Pair<String, String>>
+    ) {
+        val req = JSONObject().apply {
+            put("opId", opId)
+            val dArr = JSONArray()
+            deltas.forEach { dArr.put(it) }
+            put("deltas", dArr)
+            val cArr = JSONArray()
+            implicitCommitments.forEach { (title, due) ->
+                cArr.put(JSONObject().put("title", title).put("dueHint", due))
+            }
+            put("implicitCommitments", cArr)
+        }
+        val macId = currentMacId()
+        chatRepo.enqueueMemoryEvolution(opId, macId, req.toString())
+        if (transportClient.activeTierFlow.value != "DISCONNECTED") {
+            scope.launch {
+                val resp = runCatching {
+                    transportClient.callHostRpc("secretary.memory.evolve_v2", req, 8_000L)
+                }.getOrNull()
+                if (resp != null && resp.optBoolean("ok", false)) {
+                    chatRepo.ackMemoryEvolution(opId)
+                    refreshMemoryCenter()
+                    refreshSecretaryBrief()
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -2085,31 +2531,24 @@ class CockpitRuntimeCoordinator(
 
     private fun secretaryBriefCacheFile(): File = File(appContext.filesDir, "secretary_brief_cache.json")
 
-    private fun buildSecretaryMemoryPromptBlock(): String {
-        val brief = _secretaryBriefFlow.value ?: return ""
-        val parts = ArrayList<String>()
-        if (brief.profileItems.isNotEmpty()) {
-            parts.add("长期个人偏好：\n" + brief.profileItems.take(8).joinToString("\n") { "- $it" })
-        }
-        if (brief.openLoops.isNotEmpty()) {
-            parts.add(
-                "当前未闭环事项（Open Loops）：\n" +
-                    brief.openLoops.take(6).joinToString("\n") {
-                        "- ${it.title}${if (it.dueHint.isNotBlank()) "（${it.dueHint}）" else ""}"
-                    }
+    private fun buildSecretaryMemoryPromptBlock(
+        currentUserQuery: String = "",
+        recentUserTurns: List<String> = emptyList()
+    ): String {
+        val brief = _secretaryBriefFlow.value
+        val structured = currentStructuredProfileEntries()
+        val working = (edgeStore.loadContextCapsule().recentWorkingMemory + chatRepo.getLocalWorkingMemory()).distinct()
+        return MemoryPromptComposer.compose(
+            MemoryPromptInput(
+                currentUserQuery = currentUserQuery,
+                recentUserTurns = recentUserTurns,
+                profileEntries = structured,
+                workingItems = working,
+                desktopFocusItems = brief?.desktopFocusItems.orEmpty(),
+                openLoops = brief?.openLoops.orEmpty(),
+                vaultFocusTitles = brief?.vaultFocusTitles.orEmpty()
             )
-        }
-        if (brief.vaultFocusTitles.isNotEmpty()) {
-            parts.add("近期知识库聚焦主题：${brief.vaultFocusTitles.take(5).joinToString("、")}")
-        }
-        if (parts.isEmpty()) return ""
-        return """
-            |<PERSONAL_SECRETARY_MEMORY>
-            |你是用户的长期随身助理，拥有跨对话的持续记忆。回答时自然承接以下背景，不要机械复述。
-            |当用户明确表达某项待办/承诺（如“提醒我这周……”“记一下明天……”）时，可在回复末尾追加一行隐藏指令 `[COMMITMENT:精炼事项标题|时间提示]`（无时间提示可留空），系统会自动记入今日简报的未闭环事项。
-            |${parts.joinToString("\n")}
-            |</PERSONAL_SECRETARY_MEMORY>
-        """.trimMargin()
+        )
     }
 
     private fun extractAndApplySecretaryCommitments(markdown: String): String {
@@ -2349,11 +2788,28 @@ class CockpitRuntimeCoordinator(
                 if (s.isNotBlank()) focus.add(s)
             }
         }
+        val desktopFocus = ArrayList<String>()
+        o.optJSONArray("desktopFocusItems")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotBlank()) desktopFocus.add(s)
+            }
+        }
+        val profileEntriesList = ArrayList<LivingMemoryEntryUi>()
+        o.optJSONArray("profileEntries")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val parsed = parseLivingEntryJson(item, "profile")
+                if (parsed.text.isNotBlank()) profileEntriesList.add(parsed)
+            }
+        }
         return SecretaryBriefUi(
             greeting = o.optString("greeting", "你好"),
             dateLabel = o.optString("dateLabel", ""),
             headline = o.optString("headline", ""),
             profileItems = profile,
+            profileEntries = profileEntriesList,
+            desktopFocusItems = desktopFocus,
             openLoops = loops,
             nudges = nudges,
             recentChisuCount = o.optInt("recentChisuCount", 0),
@@ -3041,11 +3497,20 @@ class CockpitRuntimeCoordinator(
     private fun memoryCenterCacheFile(): File = File(appContext.filesDir, "memory_center_cache.json")
 
     private fun parseLivingEntryJson(o: JSONObject, defaultCat: String): LivingMemoryEntryUi {
+        val text = o.optString("text", "").trim()
+        val dimRaw = o.optString("dimension", "").trim()
+        val resolvedDim = MemoryDimensionUi.fromKey(dimRaw, text).key
+        val confRaw = o.optDouble("confidence", Double.NaN)
+        val resolvedConf = if (!confRaw.isNaN() && confRaw in 0.1..1.0) confRaw else 0.8
         return LivingMemoryEntryUi(
-            id = o.optString("id", "mem_${o.optString("text").hashCode()}"),
-            text = o.optString("text", "").trim(),
+            id = o.optString("id", "mem_${text.hashCode()}"),
+            text = text,
             source = o.optString("source", "manual"),
             category = o.optString("category", defaultCat),
+            dimension = resolvedDim,
+            confidence = resolvedConf,
+            pinned = o.optBoolean("pinned", false),
+            supersededFromId = o.optString("supersededFromId", ""),
             originDetail = o.optString("originDetail", ""),
             observations = o.optInt("observations", 1).coerceAtLeast(1),
             createdAtMs = o.optLong("createdAtMs", 0L),
@@ -3170,22 +3635,30 @@ class CockpitRuntimeCoordinator(
         id: String? = null,
         text: String,
         source: String = "manual",
-        originDetail: String = "手动添加"
+        originDetail: String = "手动添加",
+        dimension: String? = null,
+        pinned: Boolean? = null
     ) {
         val clean = text.trim()
         if (clean.isEmpty()) return
         val now = System.currentTimeMillis()
+        val cur = _memoryCenterFlow.value
+        val existing = if (id != null) cur.profileEntries.firstOrNull { it.id == id } else null
+        val resolvedDim = MemoryDimensionUi.fromKey(dimension ?: existing?.dimension, clean).key
+        val resolvedPinned = pinned ?: existing?.pinned ?: false
         val localEntry = LivingMemoryEntryUi(
             id = id ?: "mem_${clean.hashCode()}_$now",
             text = clean,
             source = source,
             category = "profile",
+            dimension = resolvedDim,
+            confidence = if (source == "manual" || source == "explicit_tool") 0.95 else (existing?.confidence ?: 0.7),
+            pinned = resolvedPinned,
             originDetail = originDetail,
-            observations = 1,
-            createdAtMs = now,
+            observations = existing?.observations ?: 1,
+            createdAtMs = existing?.createdAtMs ?: now,
             lastSeenAtMs = now
         )
-        val cur = _memoryCenterFlow.value
         val updatedProfile = if (id != null && cur.profileEntries.any { it.id == id }) {
             cur.profileEntries.map { if (it.id == id) localEntry else it }
         } else {
@@ -3193,15 +3666,29 @@ class CockpitRuntimeCoordinator(
         }
         _memoryCenterFlow.value = cur.copy(profileEntries = updatedProfile, updatedAtMs = now)
         _secretaryBriefFlow.value?.let { b ->
-            _secretaryBriefFlow.value = b.copy(profileItems = updatedProfile.map { it.text })
+            _secretaryBriefFlow.value = b.copy(profileItems = updatedProfile.map { it.text }, profileEntries = updatedProfile)
         }
 
-        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+            val opId = "upsert_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
+            val delta = JSONObject()
+                .put("op", if (existing != null) "update" else "add")
+                .put("id", existing?.id.orEmpty())
+                .put("text", clean)
+                .put("dimension", resolvedDim)
+                .put("pinned", resolvedPinned)
+                .put("source", source)
+                .put("originDetail", originDetail)
+            submitOrQueueMemoryDeltas(opId, listOf(delta), emptyList())
+            return
+        }
         scope.launch {
             runCatching {
                 val req = JSONObject()
                     .put("text", clean)
                     .put("source", source)
+                    .put("dimension", resolvedDim)
+                    .put("pinned", resolvedPinned)
                     .put("originDetail", originDetail)
                 if (!id.isNullOrBlank()) req.put("id", id)
                 transportClient.callHostRpc("memory.entry.upsert", req, 6_000L)
@@ -3209,6 +3696,18 @@ class CockpitRuntimeCoordinator(
                 refreshSecretaryBrief()
             }
         }
+    }
+
+    fun togglePinMemoryCenterEntry(entry: LivingMemoryEntryUi) {
+        if (entry.category != "profile") return
+        upsertMemoryCenterEntry(
+            id = entry.id,
+            text = entry.text,
+            source = entry.source,
+            originDetail = entry.originDetail.ifBlank { "手动置顶" },
+            dimension = entry.dimension,
+            pinned = !entry.pinned
+        )
     }
 
     fun deleteMemoryCenterEntry(entry: LivingMemoryEntryUi) {
@@ -3234,12 +3733,23 @@ class CockpitRuntimeCoordinator(
                     forgottenCount = cur.forgottenCount + 1
                 )
                 _secretaryBriefFlow.value?.let { b ->
-                    _secretaryBriefFlow.value = b.copy(profileItems = keptProf.map { it.text })
+                    _secretaryBriefFlow.value = b.copy(profileItems = keptProf.map { it.text }, profileEntries = keptProf)
                 }
             }
         }
 
-        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+            if (entry.category == "profile") {
+                val opId = "forget_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
+                val delta = JSONObject()
+                    .put("op", "forget")
+                    .put("id", entry.id)
+                    .put("text", entry.text)
+                    .put("source", "manual")
+                submitOrQueueMemoryDeltas(opId, listOf(delta), emptyList())
+            }
+            return
+        }
         scope.launch {
             runCatching {
                 transportClient.callHostRpc(
@@ -3636,6 +4146,274 @@ class CockpitRuntimeCoordinator(
             }
             refreshChisuArticles()
             refreshMemoryCenter()
+        }
+    }
+
+    // =========================================================================
+    // Configurable Multi-Agent Routing Policy & OMS Self-Heal Handoff
+    // =========================================================================
+
+    private fun routingPolicyCacheFile(): File = File(appContext.filesDir, "routing_policy_cache.json")
+
+    private fun loadCachedRoutingPolicy(): AgentRoutingPolicy? = runCatching {
+        val f = routingPolicyCacheFile()
+        if (!f.exists()) return@runCatching null
+        AgentRoutingPolicyJson.fromJsonString(f.readText(Charsets.UTF_8))
+    }.getOrNull()
+
+    private fun persistRoutingPolicyCache(policy: AgentRoutingPolicy) {
+        runCatching {
+            routingPolicyCacheFile().writeText(policy.toJsonString(), Charsets.UTF_8)
+        }
+    }
+
+    fun refreshRoutingPolicy() {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch {
+            runCatching {
+                val resp = transportClient.callHostRpc("agent.routing.get", JSONObject(), 6_000L)
+                val pObj = resp?.optJSONObject("policy") ?: return@runCatching
+                val remote = AgentRoutingPolicyJson.fromJsonString(pObj.toString())
+                val local = _routingPolicyFlow.value
+                if (remote.updatedAtMs >= local.updatedAtMs || local.updatedAtMs == 0L) {
+                    _routingPolicyFlow.value = remote
+                    persistRoutingPolicyCache(remote)
+                } else {
+                    transportClient.callHostRpc(
+                        "agent.routing.save",
+                        JSONObject().put("policy", JSONObject(local.toJsonString())),
+                        6_000L
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveRoutingPolicy(policy: AgentRoutingPolicy) {
+        val stamped = policy.copy(updatedAtMs = System.currentTimeMillis())
+        _routingPolicyFlow.value = stamped
+        persistRoutingPolicyCache(stamped)
+        if (transportClient.activeTierFlow.value != "DISCONNECTED") {
+            scope.launch {
+                runCatching {
+                    val resp = transportClient.callHostRpc(
+                        "agent.routing.save",
+                        JSONObject().put("policy", JSONObject(stamped.toJsonString())),
+                        6_000L
+                    )
+                    val savedObj = resp?.optJSONObject("policy")
+                    if (savedObj != null) {
+                        val synced = AgentRoutingPolicyJson.fromJsonString(savedObj.toString())
+                        _routingPolicyFlow.value = synced
+                        persistRoutingPolicyCache(synced)
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissPendingCrashDiagnostic() {
+        _pendingCrashDiagnosticFlow.value = null
+    }
+
+    fun dispatchDiagnosticToAntigravity(
+        snapshot: OmsDiagnosticSnapshot,
+        userNote: String = "",
+        onDone: ((Boolean, String) -> Unit)? = null
+    ) {
+        scope.launch {
+            val tid = chatRepo.activeThreadIdFlow.value.ifBlank {
+                chatRepo.createNewThread(incognito = false).threadId
+            }
+            val prompt = OmsDiagnosticRecorder.buildAntigravityRepairPrompt(snapshot, userNote)
+            val titleHint = "OMS 异常诊断：${snapshot.errorType.take(14)}"
+            val routed = AgentRoutingResolver.resolve(
+                input = RoutingResolutionInput(
+                    taskCategory = AgentTaskCategory.OMS_SELF_HEAL.key,
+                    projectQuery = "one_more_step",
+                    prompt = prompt
+                ),
+                policy = _routingPolicyFlow.value,
+                projects = _agentProjectsFlow.value,
+                sessions = _agentSessionsFlow.value,
+                quotas = _agentQuotasFlow.value
+            )
+            val targetBackend = routed.backend
+            val targetWs = routed.workspacePath
+            val cardMeta = MiniJson.stringify(
+                linkedMapOf(
+                    "routingReason" to routed.reason,
+                    "taskCategory" to AgentTaskCategory.OMS_SELF_HEAL.key,
+                    "prompt" to prompt.take(1200)
+                )
+            )
+            var liveCreated: RemoteAgentSessionUi? = null
+            if (transportClient.activeTierFlow.value != "DISCONNECTED") {
+                liveCreated = runCatching {
+                    startRemoteAgentSession(targetBackend, prompt, targetWs, titleHint)
+                }.getOrNull()
+            }
+            val now = System.currentTimeMillis()
+            if (liveCreated != null) {
+                assistantWatchdog.registerAgentWatch(
+                    threadId = tid,
+                    backend = liveCreated.backend,
+                    sessionId = liveCreated.sessionId,
+                    taskTitle = liveCreated.title,
+                    workspacePath = liveCreated.workspacePath,
+                    speakOnHeadset = true
+                )
+                chatRepo.upsertMessage(
+                    ChatMessageModel(
+                        messageId = "msg_${OmsFrameProtocol.generateUuidV7().takeLast(12)}",
+                        threadId = tid,
+                        role = "assistant",
+                        content = "已打包本次诊断快照并转交 **${AgentRoutingPolicy.backendDisplayLabel(liveCreated.backend)} · one_more_step** 定位根因与修复，完成后会主动汇报并附带 Diff 供验收。",
+                        richCards = listOf(
+                            AssistantRichCardModel(
+                                cardId = "rc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                                kind = "remote_agent",
+                                title = liveCreated.title,
+                                subtitle = "${routed.reason} · 完工主动通知",
+                                backend = liveCreated.backend,
+                                sessionId = liveCreated.sessionId,
+                                workspacePath = liveCreated.workspacePath,
+                                status = liveCreated.status,
+                                extra = cardMeta
+                            )
+                        ),
+                        toolBadges = listOf("🩺 已转交 ${AgentRoutingPolicy.backendDisplayLabel(liveCreated.backend)} (one_more_step)"),
+                        createdAtMs = now
+                    ),
+                    autoTitleFromFirstUserTurn = false
+                )
+                _pendingCrashDiagnosticFlow.value = null
+                onDone?.invoke(true, "已转交 ${AgentRoutingPolicy.backendDisplayLabel(liveCreated.backend)} 诊断修复")
+            } else {
+                val reqId = "mbx_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
+                val cmdPayload = JSONObject()
+                    .put("action", "start")
+                    .put("clientRequestId", reqId)
+                    .put("backend", targetBackend)
+                    .put("prompt", prompt)
+                    .put("workspacePath", targetWs)
+                    .put("titleHint", titleHint)
+                val queued = transportClient.postWanMailboxCommand("agent_cmd", "urgent", cmdPayload, reqId)
+                if (queued) {
+                    chatRepo.upsertMessage(
+                        ChatMessageModel(
+                            messageId = "msg_${OmsFrameProtocol.generateUuidV7().takeLast(12)}",
+                            threadId = tid,
+                            role = "assistant",
+                            content = "当前 Mac 离线，已将本次诊断包加密投递至云端信箱，家里 Mac 连线后会自动交由 **${AgentRoutingPolicy.backendDisplayLabel(targetBackend)} · one_more_step** 排查修复。",
+                            richCards = listOf(
+                                AssistantRichCardModel(
+                                    cardId = "rc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                                    kind = "remote_agent",
+                                    title = titleHint,
+                                    subtitle = "${routed.reason} · 已投递云端密文信箱",
+                                    backend = targetBackend,
+                                    sessionId = "mailbox_$reqId",
+                                    workspacePath = targetWs,
+                                    status = "queued_mailbox",
+                                    extra = cardMeta
+                                )
+                            ),
+                            toolBadges = listOf("🩺 已投递云端信箱 → ${AgentRoutingPolicy.backendDisplayLabel(targetBackend)}"),
+                            createdAtMs = now
+                        ),
+                        autoTitleFromFirstUserTurn = false
+                    )
+                    _pendingCrashDiagnosticFlow.value = null
+                    onDone?.invoke(true, "已加密投递云端信箱，Mac 在线后自动交 Antigravity 修复")
+                } else {
+                    onDone?.invoke(false, "Mac 未连通且云端信箱未配置，暂无法转交")
+                }
+            }
+        }
+    }
+
+    fun reassignAgentCard(
+        card: AssistantRichCardModel,
+        newBackendRaw: String,
+        onDone: ((Boolean, String) -> Unit)? = null
+    ) {
+        val newBackend = AgentRoutingPolicy.normalizeBackend(newBackendRaw, "agy")
+        if (newBackend == AgentRoutingPolicy.normalizeBackend(card.backend, "agy")) {
+            onDone?.invoke(false, "当前已在该智能体运行")
+            return
+        }
+        scope.launch {
+            val tid = chatRepo.activeThreadIdFlow.value.ifBlank {
+                chatRepo.createNewThread(incognito = false).threadId
+            }
+            val meta = runCatching { MiniJson.parseObject(card.extra) }.getOrDefault(emptyMap())
+            val originalPrompt = meta["prompt"]?.toString()?.takeIf { it.isNotBlank() } ?: card.title
+            val repoName = card.workspacePath.substringAfterLast('/').ifBlank { "Mac" }
+            val newLabel = AgentRoutingPolicy.backendDisplayLabel(newBackend)
+            val cardMeta = MiniJson.stringify(
+                linkedMapOf(
+                    "routingReason" to "手动改派 → $newLabel",
+                    "prompt" to originalPrompt.take(1200)
+                )
+            )
+            var liveCreated: RemoteAgentSessionUi? = null
+            if (transportClient.activeTierFlow.value != "DISCONNECTED") {
+                liveCreated = runCatching {
+                    startRemoteAgentSession(newBackend, originalPrompt, card.workspacePath, card.title)
+                }.getOrNull()
+            }
+            if (liveCreated != null) {
+                val behaviorText = "在 $repoName 项目任务中倾向使用 $newLabel 执行"
+                val opId = "beh_${OmsFrameProtocol.generateUuidV7().takeLast(10)}"
+                submitOrQueueMemoryDeltas(
+                    opId = opId,
+                    deltas = listOf(
+                        JSONObject()
+                            .put("op", "add")
+                            .put("text", behaviorText)
+                            .put("dimension", MemoryDimensionUi.WORKFLOW.key)
+                            .put("source", "behavior")
+                            .put("originDetail", "卡片手动改派行为沉淀")
+                    ),
+                    implicitCommitments = emptyList()
+                )
+                assistantWatchdog.registerAgentWatch(
+                    threadId = tid,
+                    backend = liveCreated.backend,
+                    sessionId = liveCreated.sessionId,
+                    taskTitle = liveCreated.title,
+                    workspacePath = liveCreated.workspacePath,
+                    speakOnHeadset = true
+                )
+                chatRepo.upsertMessage(
+                    ChatMessageModel(
+                        messageId = "msg_${OmsFrameProtocol.generateUuidV7().takeLast(12)}",
+                        threadId = tid,
+                        role = "assistant",
+                        content = "已将该任务改派给 **$newLabel ($repoName)** 执行并挂载盯办。",
+                        richCards = listOf(
+                            AssistantRichCardModel(
+                                cardId = "rc_${OmsFrameProtocol.generateUuidV7().takeLast(8)}",
+                                kind = "remote_agent",
+                                title = liveCreated.title,
+                                subtitle = "手动改派 → $newLabel · 完工主动通知",
+                                backend = liveCreated.backend,
+                                sessionId = liveCreated.sessionId,
+                                workspacePath = liveCreated.workspacePath,
+                                status = liveCreated.status,
+                                extra = cardMeta
+                            )
+                        ),
+                        toolBadges = listOf("已改派 $newLabel ($repoName)"),
+                        createdAtMs = System.currentTimeMillis()
+                    ),
+                    autoTitleFromFirstUserTurn = false
+                )
+                onDone?.invoke(true, "已改派给 $newLabel")
+            } else {
+                onDone?.invoke(false, "Mac 未在线，改派失败")
+            }
         }
     }
 }

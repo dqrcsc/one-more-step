@@ -5,7 +5,10 @@ import { Database } from "bun:sqlite";
 import type {
   AgentSessionSummary,
   LivingMemoryEntry,
+  LivingMemorySource,
   MemoryCenterSnapshot,
+  MemoryDeltaOp,
+  MemoryDimension,
   SecretaryBriefSnapshot,
   SecretaryCommitmentItem,
   SecretaryNudgeItem,
@@ -15,8 +18,12 @@ import { listImportedBooks } from "../knowledge/epub-importer.js";
 export interface ProfileMemoryEntry {
   id: string;
   text: string;
-  source: "manual" | "auto";
+  dimension: MemoryDimension;
+  confidence: number;
+  pinned: boolean;
+  source: LivingMemorySource;
   originDetail?: string;
+  supersededFromId?: string;
   observations: number;
   createdAtMs: number;
   lastSeenAtMs: number;
@@ -26,9 +33,45 @@ interface PersistedSecretaryState {
   profileItems: string[];
   profileEntries?: ProfileMemoryEntry[];
   forgottenFingerprints?: Record<string, number>;
+  appliedOpIds?: Record<string, number>;
   commitments: SecretaryCommitmentItem[];
   dismissedNudges: Record<string, number>;
   updatedAtIso: string;
+}
+
+const VALID_DIMENSIONS = new Set<MemoryDimension>([
+  "identity",
+  "style",
+  "workflow",
+  "projects",
+  "habits",
+  "people",
+]);
+
+export function normalizeMemoryDimension(raw: unknown, fallbackText = ""): MemoryDimension {
+  const s = String(raw || "").trim().toLowerCase() as MemoryDimension;
+  if (VALID_DIMENSIONS.has(s)) return s;
+  return inferMemoryDimension(fallbackText);
+}
+
+export function inferMemoryDimension(text: string): MemoryDimension {
+  const t = String(text || "").toLowerCase();
+  if (/(先给结论|简洁|少废话|语音|播报|回复|语气|风格|排版|详细|直接)/.test(t)) return "style";
+  if (/(antigravity|codex|workbuddy|opencode|agent|主力|派单|路由|工具|ide|工作流|cli|钉钉)/.test(t)) return "workflow";
+  if (/(one_more_step|青简|咫尺|oms|项目|仓库|架构|知识库|vault|本体|cad|3d)/.test(t)) return "projects";
+  if (/(作息|通勤|排会|日程|闹钟|习惯|出差|酒店|饮食|咖啡|运动|周[一二三四五六日天]|晚上|早上)/.test(t)) return "habits";
+  if (/(老婆|妈妈|爸爸|女儿|儿子|老板|同事|家人|称呼|联系人)/.test(t)) return "people";
+  return "identity";
+}
+
+function normalizeMemorySource(raw: unknown): LivingMemorySource {
+  if (raw === "auto" || raw === "explicit_tool" || raw === "behavior" || raw === "manual") return raw;
+  return "manual";
+}
+
+function defaultConfidenceForSource(src: LivingMemorySource, observations = 1): number {
+  const base = src === "manual" || src === "explicit_tool" ? 0.95 : src === "behavior" ? 0.72 : 0.6;
+  return Math.min(1, Number((base + Math.max(0, observations - 1) * 0.1).toFixed(2)));
 }
 
 export interface SecretaryBriefBuildContext {
@@ -84,25 +127,40 @@ export class SecretaryCore {
       if (fs.existsSync(this.statePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.statePath, "utf8"));
         const rawItems: string[] = Array.isArray(parsed?.profileItems)
-          ? parsed.profileItems.map((x: unknown) => String(x || "").trim()).filter(Boolean).slice(0, 48)
+          ? parsed.profileItems.map((x: unknown) => String(x || "").trim()).filter(Boolean).slice(0, 64)
           : [];
         const rawEntries: ProfileMemoryEntry[] = Array.isArray(parsed?.profileEntries)
           ? parsed.profileEntries
               .filter((e: any) => e && typeof e.text === "string" && e.text.trim())
               .map((e: any) => {
                 const cleanText = String(e.text).trim();
-                const src: "manual" | "auto" = e.source === "auto" ? "auto" : "manual";
+                const src = normalizeMemorySource(e.source);
+                const obs = Math.max(1, Number(e.observations) || 1);
+                const confNum = Number(e.confidence);
                 return {
                   id: typeof e.id === "string" && e.id.trim() ? e.id.trim() : stableMemoryId(cleanText),
                   text: cleanText,
+                  dimension: normalizeMemoryDimension(e.dimension, cleanText),
+                  confidence:
+                    Number.isFinite(confNum) && confNum > 0 && confNum <= 1
+                      ? Number(confNum.toFixed(2))
+                      : defaultConfidenceForSource(src, obs),
+                  pinned: Boolean(e.pinned),
                   source: src,
                   originDetail:
                     typeof e.originDetail === "string" && e.originDetail.trim()
                       ? e.originDetail.trim()
                       : src === "auto"
                         ? "历史对话自动提取"
-                        : "手动添加",
-                  observations: Math.max(1, Number(e.observations) || 1),
+                        : src === "explicit_tool"
+                          ? "对话显式记住"
+                          : src === "behavior"
+                            ? "交互行为自动沉淀"
+                            : "手动添加",
+                  ...(typeof e.supersededFromId === "string" && e.supersededFromId.trim()
+                    ? { supersededFromId: e.supersededFromId.trim() }
+                    : {}),
+                  observations: obs,
                   createdAtMs: Number(e.createdAtMs) || Date.now(),
                   lastSeenAtMs: Number(e.lastSeenAtMs) || Date.now(),
                 };
@@ -110,6 +168,9 @@ export class SecretaryCore {
           : rawItems.map((text) => ({
               id: stableMemoryId(text),
               text,
+              dimension: inferMemoryDimension(text),
+              confidence: 0.95,
+              pinned: false,
               source: "manual" as const,
               originDetail: "手动添加",
               observations: 1,
@@ -117,11 +178,15 @@ export class SecretaryCore {
               lastSeenAtMs: Date.now(),
             }));
         return {
-          profileItems: rawEntries.map((e) => e.text).slice(0, 48),
-          profileEntries: rawEntries.slice(0, 48),
+          profileItems: rawEntries.map((e) => e.text).slice(0, 64),
+          profileEntries: rawEntries.slice(0, 64),
           forgottenFingerprints:
             parsed?.forgottenFingerprints && typeof parsed.forgottenFingerprints === "object"
               ? parsed.forgottenFingerprints
+              : {},
+          appliedOpIds:
+            parsed?.appliedOpIds && typeof parsed.appliedOpIds === "object"
+              ? parsed.appliedOpIds
               : {},
           commitments: Array.isArray(parsed?.commitments) ? parsed.commitments.slice(0, 80) : [],
           dismissedNudges:
@@ -136,6 +201,7 @@ export class SecretaryCore {
       profileItems: [],
       profileEntries: [],
       forgottenFingerprints: {},
+      appliedOpIds: {},
       commitments: [],
       dismissedNudges: {},
       updatedAtIso: "",
@@ -145,7 +211,7 @@ export class SecretaryCore {
   private saveState(state: PersistedSecretaryState): void {
     state.updatedAtIso = new Date().toISOString();
     if (state.profileEntries) {
-      state.profileItems = state.profileEntries.map((e) => e.text).slice(0, 48);
+      state.profileItems = state.profileEntries.map((e) => e.text).slice(0, 64);
     }
     const tmp = `${this.statePath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
@@ -166,6 +232,10 @@ export class SecretaryCore {
       text: e.text,
       source: e.source,
       category: "profile",
+      dimension: e.dimension,
+      confidence: e.confidence,
+      pinned: e.pinned,
+      ...(e.supersededFromId ? { supersededFromId: e.supersededFromId } : {}),
       originDetail: e.originDetail || (e.source === "auto" ? "历史对话自动提取" : "手动添加"),
       observations: e.observations,
       createdAtMs: e.createdAtMs,
@@ -189,7 +259,10 @@ export class SecretaryCore {
   public addOrUpdateMemoryEntry(params: {
     id?: string;
     text: string;
-    source?: "manual" | "auto";
+    dimension?: MemoryDimension;
+    confidence?: number;
+    pinned?: boolean;
+    source?: LivingMemorySource;
     originDetail?: string;
   }): LivingMemoryEntry {
     const cleanText = String(params.text || "").trim().slice(0, 160);
@@ -206,7 +279,8 @@ export class SecretaryCore {
       }
     }
 
-    const src: "manual" | "auto" = params.source === "auto" ? "auto" : "manual";
+    const src = normalizeMemorySource(params.source);
+    const dim = normalizeMemoryDimension(params.dimension, cleanText);
     const existingIdx = params.id
       ? entries.findIndex((e) => e.id === params.id)
       : entries.findIndex((e) => normalizeMemoryText(e.text) === norm);
@@ -214,12 +288,22 @@ export class SecretaryCore {
     let target: ProfileMemoryEntry;
     if (existingIdx >= 0) {
       const prev = entries[existingIdx];
+      const nextObs = prev.observations + (prev.text === cleanText ? 0 : 1);
       target = {
         ...prev,
         id: prev.id || stableMemoryId(cleanText),
         text: cleanText,
-        source: src === "manual" ? "manual" : prev.source,
+        dimension: params.dimension ? dim : prev.dimension || dim,
+        confidence:
+          typeof params.confidence === "number" && Number.isFinite(params.confidence)
+            ? Math.max(0.35, Math.min(1, Number(params.confidence.toFixed(2))))
+            : src === "manual" || src === "explicit_tool"
+              ? Math.max(prev.confidence, 0.95)
+              : prev.confidence,
+        pinned: params.pinned !== undefined ? Boolean(params.pinned) : prev.pinned,
+        source: src === "manual" || src === "explicit_tool" ? src : prev.source,
         originDetail: params.originDetail || (src === "manual" ? "手动编辑" : prev.originDetail),
+        observations: Math.max(1, nextObs),
         lastSeenAtMs: now,
       };
       entries[existingIdx] = target;
@@ -227,8 +311,22 @@ export class SecretaryCore {
       target = {
         id: params.id || stableMemoryId(cleanText),
         text: cleanText,
+        dimension: dim,
+        confidence:
+          typeof params.confidence === "number" && Number.isFinite(params.confidence)
+            ? Math.max(0.35, Math.min(1, Number(params.confidence.toFixed(2))))
+            : defaultConfidenceForSource(src, 1),
+        pinned: Boolean(params.pinned),
         source: src,
-        originDetail: params.originDetail || (src === "auto" ? "历史对话自动提取" : "手动添加"),
+        originDetail:
+          params.originDetail ||
+          (src === "auto"
+            ? "历史对话自动提取"
+            : src === "explicit_tool"
+              ? "对话显式记住"
+              : src === "behavior"
+                ? "交互行为自动沉淀"
+                : "手动添加"),
         observations: 1,
         createdAtMs: now,
         lastSeenAtMs: now,
@@ -236,18 +334,39 @@ export class SecretaryCore {
       entries.unshift(target);
     }
 
-    state.profileEntries = entries.slice(0, 48);
+    state.profileEntries = this.capProfileEntries(entries);
     this.saveState(state);
     return {
       id: target.id,
       text: target.text,
       source: target.source,
       category: "profile",
+      dimension: target.dimension,
+      confidence: target.confidence,
+      pinned: target.pinned,
+      ...(target.supersededFromId ? { supersededFromId: target.supersededFromId } : {}),
       originDetail: target.originDetail,
       observations: target.observations,
       createdAtMs: target.createdAtMs,
       lastSeenAtMs: target.lastSeenAtMs,
     };
+  }
+
+  private capProfileEntries(entries: ProfileMemoryEntry[], limit = 64): ProfileMemoryEntry[] {
+    if (entries.length <= limit) return entries;
+    const protectedItems = entries.filter(
+      (e) => e.pinned || e.source === "manual" || e.source === "explicit_tool"
+    );
+    const evictable = entries
+      .filter((e) => !e.pinned && e.source !== "manual" && e.source !== "explicit_tool")
+      .sort(
+        (a, b) =>
+          b.confidence * Math.log(b.observations + 1.5) -
+            a.confidence * Math.log(a.observations + 1.5) ||
+          b.lastSeenAtMs - a.lastSeenAtMs
+      );
+    const keepSlots = Math.max(0, limit - protectedItems.length);
+    return [...protectedItems, ...evictable.slice(0, keepSlots)];
   }
 
   public deleteMemoryEntry(idOrText: string, rememberTombstone = true): boolean {
@@ -308,6 +427,9 @@ export class SecretaryCore {
         : {
             id: stableMemoryId(text),
             text,
+            dimension: inferMemoryDimension(text),
+            confidence: 0.95,
+            pinned: false,
             source: "manual",
             originDetail: "手动添加",
             observations: 1,
@@ -358,6 +480,9 @@ export class SecretaryCore {
         entries.push({
           id: stableMemoryId(text),
           text,
+          dimension: inferMemoryDimension(text),
+          confidence: 0.6,
+          pinned: false,
           source: "auto",
           originDetail: "历史对话自动提取",
           observations: 1,
@@ -368,16 +493,7 @@ export class SecretaryCore {
       }
     }
 
-    if (entries.length > 36) {
-      const manual = entries.filter((e) => e.source === "manual");
-      const auto = entries
-        .filter((e) => e.source === "auto")
-        .sort((a, b) => b.observations - a.observations || b.lastSeenAtMs - a.lastSeenAtMs);
-      const keepAuto = Math.max(0, 36 - manual.length);
-      state.profileEntries = [...manual, ...auto.slice(0, keepAuto)].slice(0, 36);
-    } else {
-      state.profileEntries = entries;
-    }
+    state.profileEntries = this.capProfileEntries(entries, 64);
     this.saveState(state);
 
     let addedCommitments = 0;
@@ -403,6 +519,251 @@ export class SecretaryCore {
       addedCommitments,
       profileItems: this.getProfileItems(),
     };
+  }
+
+  /**
+   * Living Memory V2 Delta Evolution Engine:
+   * Supports idempotent offline replay (`opId`), semantic in-place superseding (`update`),
+   * confidence reinforcement (`reinforce`), and tombstoned forgetting (`forget`).
+   */
+  public applyMemoryDeltas(params: {
+    opId?: string;
+    deltas?: MemoryDeltaOp[];
+    implicitCommitments?: Array<{ title: string; dueHint?: string }>;
+  }): {
+    deduped: boolean;
+    added: number;
+    updated: number;
+    reinforced: number;
+    forgotten: number;
+    addedCommitments: number;
+    profileEntries: LivingMemoryEntry[];
+  } {
+    const state = this.loadState();
+    const opId = String(params.opId || "").trim();
+    if (opId && state.appliedOpIds && state.appliedOpIds[opId]) {
+      return {
+        deduped: true,
+        added: 0,
+        updated: 0,
+        reinforced: 0,
+        forgotten: 0,
+        addedCommitments: 0,
+        profileEntries: this.getLivingProfileEntries(),
+      };
+    }
+
+    const now = Date.now();
+    let entries = [...(state.profileEntries || [])];
+    state.forgottenFingerprints = state.forgottenFingerprints || {};
+
+    let added = 0;
+    let updated = 0;
+    let reinforced = 0;
+    let forgotten = 0;
+
+    for (const rawOp of (params.deltas || []).slice(0, 12)) {
+      if (!rawOp || typeof rawOp !== "object") continue;
+      const op = rawOp.op;
+      const src = normalizeMemorySource(rawOp.source ?? "auto");
+      const isExplicit = src === "manual" || src === "explicit_tool";
+      const cleanText = String(rawOp.text || "").trim().slice(0, 140);
+      const norm = normalizeMemoryText(cleanText);
+
+      if (op === "forget") {
+        const targetId = String(rawOp.id || "").trim();
+        const removed: ProfileMemoryEntry[] = [];
+        entries = entries.filter((e) => {
+          const hit =
+            (targetId && e.id === targetId) ||
+            (norm &&
+              (normalizeMemoryText(e.text) === norm ||
+                (norm.length >= 6 && normalizeMemoryText(e.text).includes(norm))));
+          if (hit) removed.push(e);
+          return !hit;
+        });
+        for (const r of removed) {
+          const fp = normalizeMemoryText(r.text);
+          if (fp) state.forgottenFingerprints[fp] = now;
+          forgotten += 1;
+        }
+        continue;
+      }
+
+      if (op === "reinforce") {
+        const targetId = String(rawOp.id || "").trim();
+        const idx = entries.findIndex(
+          (e) =>
+            (targetId && e.id === targetId) ||
+            (norm && normalizeMemoryText(e.text) === norm)
+        );
+        if (idx >= 0) {
+          const prev = entries[idx];
+          entries[idx] = {
+            ...prev,
+            observations: prev.observations + 1,
+            confidence: Math.min(1, Number((prev.confidence + 0.12).toFixed(2))),
+            lastSeenAtMs: now,
+          };
+          reinforced += 1;
+        }
+        continue;
+      }
+
+      if (op === "update") {
+        if (cleanText.length < 3 || !norm) continue;
+        const targetId = String(rawOp.id || "").trim();
+        const idx = targetId
+          ? entries.findIndex((e) => e.id === targetId)
+          : entries.findIndex((e) => {
+              const en = normalizeMemoryText(e.text);
+              return en === norm || (norm.length >= 6 && (en.includes(norm) || norm.includes(en)));
+            });
+        if (idx >= 0) {
+          const prev = entries[idx];
+          if (isExplicit && state.forgottenFingerprints[norm]) {
+            delete state.forgottenFingerprints[norm];
+          }
+          entries[idx] = {
+            ...prev,
+            text: cleanText,
+            dimension: rawOp.dimension ? normalizeMemoryDimension(rawOp.dimension, cleanText) : prev.dimension,
+            confidence:
+              typeof rawOp.confidence === "number" && Number.isFinite(rawOp.confidence)
+                ? Math.max(0.35, Math.min(1, Number(rawOp.confidence.toFixed(2))))
+                : Math.min(1, Number((Math.max(prev.confidence, defaultConfidenceForSource(src)) + 0.08).toFixed(2))),
+            pinned: rawOp.pinned !== undefined ? Boolean(rawOp.pinned) : prev.pinned,
+            source: isExplicit ? src : prev.source,
+            supersededFromId: prev.id,
+            originDetail: rawOp.originDetail || (isExplicit ? "对话显式更新" : "对话演化覆盖旧偏好"),
+            observations: prev.observations + 1,
+            lastSeenAtMs: now,
+          };
+          updated += 1;
+          continue;
+        }
+        // Fallback to add if target ID wasn't found
+      }
+
+      if (op === "add" || op === "update") {
+        if (cleanText.length < 3 || !norm) continue;
+        if (!isExplicit && this.isForgottenNormalized(state, norm)) continue;
+        if (isExplicit) {
+          for (const k of Object.keys(state.forgottenFingerprints)) {
+            if (k === norm || (k.length >= 6 && norm.length >= 6 && (k.includes(norm) || norm.includes(k)))) {
+              delete state.forgottenFingerprints[k];
+            }
+          }
+        }
+        const matchIdx = entries.findIndex((e) => {
+          const en = normalizeMemoryText(e.text);
+          return en === norm || (norm.length >= 6 && (en.includes(norm) || norm.includes(en)));
+        });
+        if (matchIdx >= 0) {
+          const prev = entries[matchIdx];
+          entries[matchIdx] = {
+            ...prev,
+            text: isExplicit ? cleanText : prev.text,
+            dimension: rawOp.dimension ? normalizeMemoryDimension(rawOp.dimension, cleanText) : prev.dimension,
+            pinned: rawOp.pinned !== undefined ? Boolean(rawOp.pinned) : prev.pinned,
+            confidence: Math.min(1, Number((Math.max(prev.confidence, defaultConfidenceForSource(src)) + 0.1).toFixed(2))),
+            observations: prev.observations + 1,
+            lastSeenAtMs: now,
+          };
+          reinforced += 1;
+        } else {
+          entries.unshift({
+            id: stableMemoryId(cleanText),
+            text: cleanText,
+            dimension: normalizeMemoryDimension(rawOp.dimension, cleanText),
+            confidence:
+              typeof rawOp.confidence === "number" && Number.isFinite(rawOp.confidence)
+                ? Math.max(0.35, Math.min(1, Number(rawOp.confidence.toFixed(2))))
+                : defaultConfidenceForSource(src, 1),
+            pinned: Boolean(rawOp.pinned),
+            source: src,
+            originDetail:
+              rawOp.originDetail ||
+              (src === "explicit_tool"
+                ? "对话显式记住"
+                : src === "behavior"
+                  ? "交互行为自动沉淀"
+                  : src === "manual"
+                    ? "手动添加"
+                    : "对话增量提取"),
+            observations: 1,
+            createdAtMs: now,
+            lastSeenAtMs: now,
+          });
+          added += 1;
+        }
+      }
+    }
+
+    if (opId) {
+      state.appliedOpIds = state.appliedOpIds || {};
+      state.appliedOpIds[opId] = now;
+      const opEntries = Object.entries(state.appliedOpIds)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 200);
+      state.appliedOpIds = Object.fromEntries(opEntries);
+    }
+
+    const fpEntries = Object.entries(state.forgottenFingerprints)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 200);
+    state.forgottenFingerprints = Object.fromEntries(fpEntries);
+    state.profileEntries = this.capProfileEntries(entries, 64);
+    this.saveState(state);
+
+    let addedCommitments = 0;
+    for (const c of (params.implicitCommitments || []).slice(0, 3)) {
+      const title = String(c?.title || "").trim();
+      if (title.length < 3) continue;
+      const alreadyOpen = this.listCommitments(false).some(
+        (o) => normalizeMemoryText(o.title) === normalizeMemoryText(title)
+      );
+      if (!alreadyOpen) {
+        this.upsertCommitment({ title, dueHint: c.dueHint, source: "auto_distill" });
+        addedCommitments += 1;
+      }
+    }
+
+    return {
+      deduped: false,
+      added,
+      updated,
+      reinforced,
+      forgotten,
+      addedCommitments,
+      profileEntries: this.getLivingProfileEntries(),
+    };
+  }
+
+  /**
+   * Read-only 72h summary of Mac desktop/mobile Agent activity (titles + projects only; zero Vault writes).
+   */
+  public extractDesktopSessionFocus(agentSessions: AgentSessionSummary[], nowMs = Date.now()): string[] {
+    const cutoff = nowMs - 72 * 3600_000;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const sorted = [...(agentSessions || [])]
+      .filter((s) => s && s.updatedAtMs >= cutoff && String(s.title || "").trim().length >= 2)
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+
+    for (const s of sorted) {
+      const repo =
+        String(s.projectDisplayName || "").trim() ||
+        (s.workspacePath ? path.basename(s.workspacePath) : "") ||
+        "Mac";
+      const cleanTitle = String(s.title || "").replace(/\s+/g, " ").trim().slice(0, 44);
+      const dedupeKey = `${repo.toLowerCase()}::${cleanTitle.toLowerCase().slice(0, 20)}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push(`[${agentDisplayLabel(s.backend)} · ${repo}] ${cleanTitle}`);
+      if (out.length >= 5) break;
+    }
+    return out;
   }
 
   public buildMemoryCenterSnapshot(params: {
@@ -732,12 +1093,15 @@ export class SecretaryCore {
     const headline =
       parts.length > 0 ? `今日状态：${parts.join(" · ")}` : "今日日程与待办清爽，随时告诉我你想推进的事";
 
+    const desktopFocusItems = this.extractDesktopSessionFocus(ctx.agentSessions || [], nowMs);
+
     return {
       greeting,
       dateLabel,
       headline,
       profileItems: state.profileItems,
       profileEntries: this.getLivingProfileEntries(),
+      desktopFocusItems,
       openLoops,
       nudges: nudges.slice(0, 4),
       recentChisuCount,

@@ -496,7 +496,7 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
     }
   });
 
-  test("Codex response_item history, step compaction, active-writer auto-fork, and Antigravity Desktop<->CLI sync", async () => {
+  test("Codex response_item history, step compaction, active-writer in-place queue handoff (no fork), and Antigravity Desktop<->CLI sync", async () => {
     const { Database } = await import("bun:sqlite");
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oms-hub-v32-"));
     const omsHome = path.join(tmpDir, "oms");
@@ -513,6 +513,7 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
     }
 
     // 1. Seed Codex rollout using `response_item` user/assistant messages + 30 tool calls (verifying history isn't evicted!)
+    const rolloutFile = path.join(codexSessDir, "rollout-019e-codex-locked.jsonl");
     const rolloutLines: string[] = [
       JSON.stringify({ type: "session_meta", payload: { id: "019e-codex-locked", cwd: projDir } }),
       JSON.stringify({
@@ -542,7 +543,7 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
         payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "第二轮回复：共检查 35 个文件。" }] },
       })
     );
-    fs.writeFileSync(path.join(codexSessDir, "rollout-019e-codex-locked.jsonl"), rolloutLines.join("\n") + "\n");
+    fs.writeFileSync(rolloutFile, rolloutLines.join("\n") + "\n");
 
     // Seed Codex state_5.sqlite + .codex-global-state.json so Desktop metadata & sidebar project sync can be verified
     const cdb = new Database(path.join(codexRoot, "state_5.sqlite"));
@@ -553,7 +554,7 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
     `);
     cdb.run("INSERT INTO projects VALUES ('proj_work', '核心业务库')");
     cdb.run("INSERT INTO project_roots VALUES ('proj_work', ?)", [projDir]);
-    cdb.run("INSERT INTO threads VALUES ('019e-codex-forked', '订单模块分析', '', ?, 'exec', NULL, NULL, NULL, '', 1795180000, 0, NULL)", [projDir]);
+    cdb.run("INSERT INTO threads VALUES ('019e-codex-locked', '订单模块分析', '', ?, 'exec', NULL, NULL, NULL, '', 1795180000, 0, NULL)", [projDir]);
     cdb.close();
 
     fs.writeFileSync(
@@ -608,7 +609,6 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
           return true;
         };
 
-        const rl = (awaitImportReadline => awaitImportReadline)(stdin);
         let buf = "";
         stdin.on("data", (chunk: Buffer) => {
           buf += chunk.toString("utf8");
@@ -629,29 +629,31 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
                   error: { code: -32600, message: "thread 019e-codex-locked already has an active writer" },
                 }) + "\n"
               );
-            } else if (req.method === "thread/fork") {
-              stdout.write(JSON.stringify({ id: req.id, result: { thread: { id: "019e-codex-forked", source: "vscode" } } }) + "\n");
-            } else if (req.method === "turn/start") {
-              stdout.write(JSON.stringify({ id: req.id, result: {} }) + "\n");
+            } else if (req.method === "thread/queue/add") {
               stdout.write(
                 JSON.stringify({
-                  method: "item/completed",
-                  params: {
-                    threadId: "019e-codex-forked",
-                    item: { type: "agentMessage", id: "item_1", text: "已通过自动派生会话完成接续修改！" },
-                  },
+                  id: req.id,
+                  result: { queuedSubmission: { id: "queued-sub-001" } },
                 }) + "\n"
               );
-              stdout.write(
-                JSON.stringify({
-                  method: "turn/completed",
-                  params: { threadId: "019e-codex-forked", turn: { id: "turn_1", status: "completed", error: null } },
-                }) + "\n"
-              );
+              setTimeout(() => {
+                fs.appendFileSync(
+                  rolloutFile,
+                  [
+                    JSON.stringify({
+                      type: "event_msg",
+                      payload: { type: "agent_message", message: "已在原会话队列无缝接续完成修改！" },
+                    }),
+                    JSON.stringify({
+                      type: "event_msg",
+                      payload: { type: "task_complete", last_agent_message: "已在原会话队列无缝接续完成修改！" },
+                    }),
+                  ].join("\n") + "\n"
+                );
+              }, 120);
             }
           }
         });
-        void rl;
         return emitter;
       },
     });
@@ -664,7 +666,7 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
       expect(codexDetail.steps.some((s) => s.kind === "assistant" && s.detail.includes("第二轮回复"))).toBe(true);
       expect(codexDetail.steps.some((s) => s.title === "已折叠早期步骤")).toBe(true);
 
-      // Verify 3b & 3c (Codex): Resume locked desktop thread -> auto-forks & links to project with source = 'vscode'
+      // Verify 3b & 3c (Codex): Resume locked desktop thread -> queues onto same thread WITHOUT `thread/fork`!
       const streamEvents: any[] = [];
       hub.on("session_event", (ev) => streamEvents.push(ev));
 
@@ -676,32 +678,35 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
         workspacePath: projDir,
       });
 
-      await new Promise((r) => setTimeout(r, 260));
-      expect(rpcMethodsReceived).toEqual(["initialize", "initialized", "thread/resume", "thread/fork", "turn/start"]);
-      expect(streamEvents.some((e) => e.sessionId === "019e-codex-forked" && e.status === "completed")).toBe(true);
+      await new Promise((r) => setTimeout(r, 650));
+      expect(rpcMethodsReceived).toContain("thread/resume");
+      expect(rpcMethodsReceived).toContain("thread/queue/add");
+      expect(rpcMethodsReceived).not.toContain("thread/fork");
+      expect(streamEvents.some((e) => e.sessionId === "019e-codex-locked" && e.status === "completed")).toBe(true);
 
-      // Alias lookup: querying the old sessionId resolves seamlessly to the forked thread!
-      const aliasedDetail = hub.getSessionDetail("codex", "019e-codex-locked");
-      expect(aliasedDetail.session.sessionId).toBe("019e-codex-forked");
-      expect(aliasedDetail.steps.some((s) => s.detail.includes("已通过自动派生会话完成接续修改"))).toBe(true);
+      const sameSessionDetail = hub.getSessionDetail("codex", "019e-codex-locked");
+      expect(sameSessionDetail.session.sessionId).toBe("019e-codex-locked");
+      expect(sameSessionDetail.session.title).toBe("订单模块分析");
+      expect(sameSessionDetail.session.title).not.toContain("手机接续");
+      expect(sameSessionDetail.steps.some((s) => s.detail.includes("已在原会话队列无缝接续完成修改"))).toBe(true);
 
       const checkDb = new Database(path.join(codexRoot, "state_5.sqlite"), { readonly: true });
       const row = checkDb
-        .query("SELECT source, thread_source, originator, name, project_id FROM threads WHERE id = '019e-codex-forked'")
+        .query("SELECT source, thread_source, originator, name, project_id FROM threads WHERE id = '019e-codex-locked'")
         .get() as any;
       checkDb.close();
       expect(row?.source).toBe("vscode");
       expect(row?.thread_source).toBe("user");
       expect(row?.originator).toBe("Codex Desktop");
-      expect(row?.name).toContain("（手机接续）");
+      expect(row?.name).toBe("订单模块分析");
       expect(row?.project_id).toBe("proj_work");
 
       const globalState = JSON.parse(fs.readFileSync(path.join(codexRoot, ".codex-global-state.json"), "utf8"));
-      expect(globalState["thread-project-assignments"]?.["019e-codex-forked"]).toEqual({
+      expect(globalState["thread-project-assignments"]?.["019e-codex-locked"]).toEqual({
         projectKind: "local",
         projectId: "local-proj-work-001",
       });
-      expect(globalState["thread-project-membership-host-ids"]?.["019e-codex-forked"]).toBe("local");
+      expect(globalState["thread-project-membership-host-ids"]?.["019e-codex-locked"]).toBe("local");
 
       // Verify 3b & 3c (Antigravity): Desktop -> CLI snapshot before resume, and CLI -> Desktop sync after new conversation!
       hub.prepareAgySessionForCliResume("conv-desktop-99");
@@ -877,13 +882,14 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
       const pbtxt = fs.readFileSync(path.join(agyDesktopAnn, `${newConvId}.pbtxt`), "utf8");
       expect(pbtxt).toContain('title:"移动端布局升级方案"');
 
-      // Test C: Antigravity locked Desktop conversation forks cleanly without overwriting original Desktop DB or losing original title
+      // Test C: Antigravity idle Desktop conversation held open by language_server merges IN-PLACE on same inode without UUID fork!
       const lockedConvId = "80c08884-6fc4-4b73-8547-b51e68ca1d1d";
       fs.writeFileSync(path.join(agyDesktopAnn, `${lockedConvId}.pbtxt`), 'title:"OMS App Redesign Proposal" last_user_view_time:{seconds:1795000000 nanos:0}', "utf8");
       const origDesktopDbPath = path.join(agyDesktopConv, `${lockedConvId}.db`);
       const origDb = new Database(origDesktopDbPath);
-      origDb.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (1);");
+      origDb.exec("PRAGMA journal_mode = WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (1);");
       origDb.close();
+      const origInode = fs.statSync(origDesktopDbPath).ino;
 
       const resumedCliDbPath = path.join(agyCliRoot, "conversations", `${lockedConvId}.db`);
       const resDb = new Database(resumedCliDbPath);
@@ -897,18 +903,33 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
       `);
       resDb.close();
 
-      const forkedAgyId = hub.syncAgyCliSessionToDesktop(lockedConvId, Date.now(), unregisteredRepo, "继续追问", true);
-      expect(forkedAgyId).not.toBe(lockedConvId);
-      expect(fs.existsSync(resumedCliDbPath)).toBe(false);
-      const forkedPbtxt = fs.readFileSync(path.join(agyDesktopAnn, `${forkedAgyId}.pbtxt`), "utf8");
-      expect(forkedPbtxt).toContain("OMS App Redesign Proposal（手机接续）");
-      const forkedDb = new Database(path.join(agyDesktopConv, `${forkedAgyId}.db`), { readonly: true });
-      expect((forkedDb.query("SELECT count(*) AS c FROM steps").get() as any)?.c).toBe(4);
-      expect((forkedDb.query("SELECT cascade_id, source FROM trajectory_meta").get() as any)).toEqual({
-        cascade_id: forkedAgyId,
-        source: 1,
+      const heldOpenHub = new AgentSessionHub({
+        omsHomeDir: omsHome,
+        codexSessionsDir: path.join(codexRoot, "sessions"),
+        agyBrainDir: agyDesktopBrain,
+        agyCliDir: agyCliRoot,
+        defaultWorkspacePath: unregisteredRepo,
+        isFileHeldOpenOverride: (p) => p === origDesktopDbPath,
       });
-      forkedDb.close();
+
+      try {
+        const mergedAgyId = heldOpenHub.syncAgyCliSessionToDesktop(lockedConvId, Date.now(), unregisteredRepo, "继续追问");
+        expect(mergedAgyId).toBe(lockedConvId);
+        expect(fs.statSync(origDesktopDbPath).ino).toBe(origInode);
+        expect(fs.existsSync(resumedCliDbPath)).toBe(false);
+        const preservedPbtxt = fs.readFileSync(path.join(agyDesktopAnn, `${lockedConvId}.pbtxt`), "utf8");
+        expect(preservedPbtxt).toContain('title:"OMS App Redesign Proposal"');
+        expect(preservedPbtxt).not.toContain("手机接续");
+        const mergedDb = new Database(origDesktopDbPath, { readonly: true });
+        expect((mergedDb.query("SELECT count(*) AS c FROM steps").get() as any)?.c).toBe(4);
+        expect((mergedDb.query("SELECT cascade_id, source FROM trajectory_meta").get() as any)).toEqual({
+          cascade_id: lockedConvId,
+          source: 1,
+        });
+        mergedDb.close();
+      } finally {
+        heldOpenHub.stopAll();
+      }
 
       // Test D: Structured stream-json content extracts clean text (never `[object Object]`)
       hub.startSession({
@@ -920,6 +941,334 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
       const detail = hub.getSessionDetail("agy", newConvId);
       expect(detail.session.lastSummary).toContain("结构化数组消息已正确提取");
       expect(detail.session.lastSummary).not.toContain("[object Object]");
+    } finally {
+      hub.stopAll();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Four-backend desktop visibility & anti-fork suite: Codex global-state.sqlite, Antigravity RUNNING guard & orphan reconcile, WorkBuddy workbuddy.db bridge & cloud guard, and OpenCode slash-dir & global.dat sync", async () => {
+    const { Database } = await import("bun:sqlite");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oms-four-agent-sync-"));
+    const omsHome = path.join(tmpDir, "oms");
+    const codexRoot = path.join(tmpDir, "codex");
+    const codexSessDir = path.join(codexRoot, "sessions", "2026", "11", "29");
+    const geminiRoot = path.join(tmpDir, "gemini");
+    const agyDesktopRoot = path.join(geminiRoot, "antigravity");
+    const agyDesktopBrain = path.join(agyDesktopRoot, "brain");
+    const agyDesktopConv = path.join(agyDesktopRoot, "conversations");
+    const agyCliRoot = path.join(geminiRoot, "antigravity-cli");
+    const wbDir = path.join(tmpDir, "workbuddy");
+    const ocDataDir = path.join(tmpDir, "opencode_data");
+    const ocDesktopDir = path.join(tmpDir, "opencode_desktop");
+    const wbOrigProject = path.join(tmpDir, "wb_orig_proj");
+    const wbNewProject = path.join(tmpDir, "wb_new_proj");
+    const ocNewProject = path.join(tmpDir, "oc_new_proj");
+
+    for (const d of [
+      omsHome,
+      codexSessDir,
+      agyDesktopBrain,
+      agyDesktopConv,
+      path.join(agyCliRoot, "conversations"),
+      wbDir,
+      ocDataDir,
+      ocDesktopDir,
+      wbOrigProject,
+      wbNewProject,
+      ocNewProject,
+    ]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    // 1. Seed Codex `.codex-global-state.sqlite` + `state_5.sqlite`
+    const cStateDb = new Database(path.join(codexRoot, "state_5.sqlite"));
+    cStateDb.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', position INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+      CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL);
+      CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, source TEXT, thread_source TEXT, originator TEXT, project_id TEXT, updated_at INTEGER, archived INTEGER DEFAULT 0, agent_role TEXT);
+      INSERT INTO threads VALUES ('01a2-sqlite-thread', '', '移动端创建会话', '${ocNewProject}', 'exec', NULL, 'exec', NULL, 1795900000, 0, NULL);
+    `);
+    cStateDb.close();
+
+    const cGlobalSqlite = new Database(path.join(codexRoot, ".codex-global-state.sqlite"));
+    cGlobalSqlite.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE settings (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)) WITHOUT ROWID;
+      INSERT INTO settings VALUES ('global', 'local-projects', '{}');
+      INSERT INTO settings VALUES ('global', 'thread-project-assignments', '{}');
+      INSERT INTO settings VALUES ('global', 'thread-project-membership-host-ids', '{}');
+      INSERT INTO settings VALUES ('global', 'electron-owner-value:electron-saved-workspace-roots:owner_abc', '[]');
+    `);
+    cGlobalSqlite.close();
+
+    // 2. Seed Antigravity `conversation_summaries.db` with an actively RUNNING desktop conversation + an orphaned mobile task in CLI
+    const agySumDb = new Database(path.join(agyDesktopRoot, "conversation_summaries.db"));
+    agySumDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT '',
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        killed NUMERIC NOT NULL DEFAULT 0,
+        last_modified_time DATETIME NOT NULL
+      );
+      INSERT INTO conversation_summaries VALUES (
+        'conv-agy-running',
+        '正在桌面端推理的会话',
+        'thinking...',
+        '["file://${ocNewProject}"]',
+        'CASCADE_RUN_STATUS_RUNNING',
+        0,
+        0,
+        '${new Date().toISOString().replace("T", " ").replace("Z", "+00:00")}'
+      );
+    `);
+    agySumDb.close();
+
+    const orphanConvId = "conv-orphan-mobile-1";
+    const orphanCliDb = new Database(path.join(agyCliRoot, "conversations", `${orphanConvId}.db`));
+    orphanCliDb.exec(`
+      CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY);
+      INSERT INTO trajectory_meta VALUES ('t-orphan', '${orphanConvId}', 0, 0);
+      INSERT INTO steps VALUES (1), (2);
+    `);
+    orphanCliDb.close();
+    fs.mkdirSync(path.join(omsHome, "agent_hub"), { recursive: true });
+    fs.writeFileSync(
+      path.join(omsHome, "agent_hub", "mobile_sessions.json"),
+      JSON.stringify({
+        tasks: [
+          {
+            summary: {
+              sessionId: orphanConvId,
+              backend: "agy",
+              origin: "mobile",
+              title: "孤儿会话自愈验证",
+              workspacePath: ocNewProject,
+              status: "completed",
+              lastSummary: "已完成",
+              updatedAtMs: Date.now() - 5000,
+              canContinue: true,
+            },
+            steps: [],
+          },
+        ],
+      }),
+      "utf8"
+    );
+
+    // 3. Seed WorkBuddy `workbuddy.db` with 1 local craft session + 1 cloud session
+    const wbDb = new Database(path.join(wbDir, "workbuddy.db"));
+    wbDb.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE workspaces (path TEXT PRIMARY KEY, last_opened_at INTEGER NOT NULL);
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        cwd TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        title TEXT,
+        custom_title TEXT,
+        status TEXT NOT NULL DEFAULT 'Pending',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_activity_at INTEGER,
+        deleted_at INTEGER,
+        source_mode TEXT,
+        mode TEXT,
+        model TEXT,
+        permission_mode TEXT,
+        use_sandbox_cli INTEGER,
+        transport TEXT NOT NULL DEFAULT 'local',
+        conversation_origin TEXT,
+        unread INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO sessions (id, cwd, user_id, title, status, created_at, updated_at, last_activity_at, source_mode, mode, model, transport)
+      VALUES ('wb-local-001', '${wbOrigProject}', 'user-wb-99', '本地架构评审', 'completed', 1795800000000, 1795800050000, 1795800050000, 'craft', 'craft', 'auto', 'local');
+      INSERT INTO sessions (id, cwd, user_id, title, status, created_at, updated_at, last_activity_at, transport, conversation_origin)
+      VALUES ('2111310138950877184', '', 'user-wb-99', '云端闲聊歌曲', 'completed', 1795700000000, 1795700050000, 1795700050000, 'cloud', 'workbuddy-app');
+    `);
+    wbDb.close();
+
+    // 4. Seed OpenCode `opencode.db` (global session with `directory = '/'`) + `opencode.global.dat`
+    const ocDb = new Database(path.join(ocDataDir, "opencode.db"));
+    ocDb.exec(`
+      CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT);
+      CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL, title TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER, model TEXT);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+      INSERT INTO project VALUES ('global', '/', NULL);
+      INSERT INTO session VALUES ('ses_global_root', 'global', '/', '全局问候会话', 1795800000000, 1795800010000, NULL, '{"modelID":"glm-5.3"}');
+    `);
+    ocDb.close();
+
+    fs.writeFileSync(
+      path.join(ocDesktopDir, "opencode.global.dat"),
+      JSON.stringify({
+        server: JSON.stringify({
+          list: [],
+          projects: { local: [{ worktree: "/", expanded: true }] },
+          lastProject: { local: "/" },
+          recentlyClosed: {},
+        }),
+      }),
+      "utf8"
+    );
+
+    const spawnedSpecs: SpawnedCliSpec[] = [];
+    let codexDesktopRunning = true;
+    let opencodeDesktopRunning = false;
+
+    const hub = new AgentSessionHub({
+      omsHomeDir: omsHome,
+      codexSessionsDir: path.join(codexRoot, "sessions"),
+      agyBrainDir: agyDesktopBrain,
+      agyCliDir: agyCliRoot,
+      workbuddyDir: wbDir,
+      opencodeDataDir: ocDataDir,
+      opencodeDesktopDir: ocDesktopDir,
+      defaultWorkspacePath: wbNewProject,
+      isDesktopProcessRunningOverride: (backend) => {
+        if (backend === "codex") return codexDesktopRunning;
+        if (backend === "opencode") return opencodeDesktopRunning;
+        return false;
+      },
+      cliSpawner: (spec) => {
+        spawnedSpecs.push(spec);
+        const emitter = new EventEmitter() as ChildProcess;
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        (emitter as any).stdout = stdout;
+        (emitter as any).stderr = stderr;
+        (emitter as any).kill = () => true;
+        queueMicrotask(() => {
+          stdout.write(JSON.stringify({ type: "assistant", content: "CLI 执行完成" }) + "\n");
+          stdout.end();
+          emitter.emit("close", 0);
+        });
+        return emitter;
+      },
+    });
+
+    try {
+      // A. Orphaned Antigravity CLI session promoted to Desktop even when desktop file didn't exist beforehand
+      const reconcileRes = hub.reconcileDesktopVisibility();
+      expect(reconcileRes.repairedAgy).toBeGreaterThanOrEqual(1);
+      expect(fs.existsSync(path.join(agyDesktopConv, `${orphanConvId}.db`))).toBe(true);
+      expect(fs.existsSync(path.join(agyCliRoot, "conversations", `${orphanConvId}.db`))).toBe(false);
+
+      // B. Antigravity RUNNING desktop session rejects continuation instead of silently forking
+      expect(() =>
+        hub.continueSession({
+          clientRequestId: "req_agy_busy",
+          backend: "agy",
+          sessionId: "conv-agy-running",
+          prompt: "测试运行中冲突拦截",
+        })
+      ).toThrow(/正在 Mac 桌面端.*执行|运行中/);
+
+      // C. Codex `.codex-global-state.sqlite` updated even while Codex Desktop is running
+      codexDesktopRunning = true;
+      hub.linkCodexThreadToWorkspaceProject("01a2-sqlite-thread", ocNewProject, "SQLite状态同步验证");
+      const verifyGsDb = new Database(path.join(codexRoot, ".codex-global-state.sqlite"), { readonly: true });
+      const getSetting = (k: string) =>
+        JSON.parse(
+          (verifyGsDb.query("SELECT value FROM settings WHERE scope = 'global' AND key = ?").get(k) as any)?.value || "{}"
+        );
+      const localProjs = getSetting("local-projects");
+      const savedRoots = getSetting("electron-owner-value:electron-saved-workspace-roots:owner_abc");
+      const assignments = getSetting("thread-project-assignments");
+      const memberships = getSetting("thread-project-membership-host-ids");
+      verifyGsDb.close();
+
+      expect(Object.values(localProjs).some((lp: any) => lp.rootPaths?.includes(ocNewProject))).toBe(true);
+      expect(savedRoots).toContain(ocNewProject);
+      expect(assignments["01a2-sqlite-thread"]?.projectKind).toBe("local");
+      expect(memberships["01a2-sqlite-thread"]).toBe("local");
+
+      // D. WorkBuddy cloud session marked read-only (`canContinue = false`) & blocked from CLI continuation
+      const allSessions = hub.listSessions(50);
+      const wbCloud = allSessions.find((s) => s.backend === "workbuddy" && s.sessionId === "2111310138950877184");
+      expect(wbCloud).toBeDefined();
+      expect(wbCloud?.canContinue).toBe(false);
+      expect(() =>
+        hub.continueSession({
+          clientRequestId: "req_wb_cloud",
+          backend: "workbuddy",
+          sessionId: "2111310138950877184",
+          prompt: "尝试接续云端会话",
+        })
+      ).toThrow(/云端对话/);
+
+      // E. WorkBuddy local session start pre-allocates `--session-id` & writes `workbuddy.db` (`sessions` + `workspaces`)
+      const startedWb = hub.startSession({
+        clientRequestId: "req_wb_new",
+        backend: "workbuddy",
+        workspacePath: wbNewProject,
+        titleHint: "WB 跨端新建会话",
+        prompt: "帮我检查项目依赖",
+      });
+      expect(startedWb.sessionId).not.toStartWith("pending_");
+      await new Promise((r) => setTimeout(r, 40));
+
+      const wbStartSpec = spawnedSpecs.find((s) => s.command.includes("codebuddy") && s.args.includes("--session-id"));
+      expect(wbStartSpec).toBeDefined();
+      expect(wbStartSpec?.args).toContain(startedWb.sessionId);
+
+      const checkWbDb = new Database(path.join(wbDir, "workbuddy.db"), { readonly: true });
+      const wbRow = checkWbDb.query("SELECT * FROM sessions WHERE id = ?").get(startedWb.sessionId) as any;
+      const wbWsRow = checkWbDb.query("SELECT * FROM workspaces WHERE path = ?").get(wbNewProject) as any;
+      checkWbDb.close();
+      expect(wbRow?.title).toBe("WB 跨端新建会话");
+      expect(wbRow?.cwd).toBe(wbNewProject);
+      expect(wbRow?.status).toBe("completed");
+      expect(wbRow?.transport).toBe("local");
+      expect(wbRow?.user_id).toBe("user-wb-99");
+      expect(wbWsRow?.path).toBe(wbNewProject);
+
+      // WorkBuddy local continuation strictly locks to original `wbOrigProject` even if caller sends `wbNewProject`
+      hub.continueSession({
+        clientRequestId: "req_wb_cont",
+        backend: "workbuddy",
+        sessionId: "wb-local-001",
+        workspacePath: wbNewProject,
+        prompt: "继续评审本地架构",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const wbResumeSpec = spawnedSpecs.find((s) => s.command.includes("codebuddy") && s.args.includes("-r"));
+      expect(wbResumeSpec?.cwd).toBe(wbOrigProject);
+
+      // F. OpenCode preserves `directory === "/"` on continuation & registers new workspace in `opencode.global.dat`
+      const ocRootSess = hub.listSessions(50).find((s) => s.backend === "opencode" && s.sessionId === "ses_global_root");
+      expect(ocRootSess?.workspacePath).toBe("/");
+      hub.continueSession({
+        clientRequestId: "req_oc_cont",
+        backend: "opencode",
+        sessionId: "ses_global_root",
+        workspacePath: wbNewProject,
+        prompt: "继续全局会话追问",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const ocResumeSpec = spawnedSpecs.find((s) => s.command.includes("opencode") && s.args.includes("--session"));
+      expect(ocResumeSpec?.args).toContain("/");
+      expect(ocResumeSpec?.args[ocResumeSpec.args.indexOf("--dir") + 1]).toBe("/");
+
+      opencodeDesktopRunning = false;
+      hub.startSession({
+        clientRequestId: "req_oc_new",
+        backend: "opencode",
+        workspacePath: ocNewProject,
+        titleHint: "OC 新项目任务",
+        prompt: "初始化配置",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const ocGlobalRaw = JSON.parse(fs.readFileSync(path.join(ocDesktopDir, "opencode.global.dat"), "utf8"));
+      const ocServerParsed = JSON.parse(ocGlobalRaw.server);
+      expect(ocServerParsed.projects.local.some((p: any) => p.worktree === ocNewProject && p.expanded === true)).toBe(true);
     } finally {
       hub.stopAll();
       fs.rmSync(tmpDir, { recursive: true, force: true });

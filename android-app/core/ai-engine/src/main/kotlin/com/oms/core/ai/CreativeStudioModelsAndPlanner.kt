@@ -232,13 +232,23 @@ class CreativeStudioPlanner(
             {"title":"...","aspectRatio":"9:16","visualStylePrompt":"...","characterBible":"...","transitionStyle":"crossfade","burnSubtitles":true,"shots":[{"shotIndex":1,"durationSec":6,"cameraMovement":"...","actionPrompt":"...","subtitleLine":"...","continuityMode":"reference_anchored"}]}
         """.trimIndent()
 
-        val completed = llmEngine.completeSync(
-            intent = RouteIntent.AUTO,
-            developerPrompt = sysPrompt,
-            turns = listOf(LlmTurnMessage("user", userIdea)),
-            jsonMode = true
-        )
-        return VideoProjectSpec.fromJson(completed.fullText)?.copy(
+        val completedText = runCatching {
+            llmEngine.completeSync(
+                intent = RouteIntent.AUTO,
+                developerPrompt = sysPrompt,
+                turns = listOf(LlmTurnMessage("user", userIdea)),
+                jsonMode = true
+            ).fullText
+        }.recoverCatching {
+            llmEngine.completeSync(
+                intent = RouteIntent.AUTO,
+                developerPrompt = sysPrompt,
+                turns = listOf(LlmTurnMessage("user", userIdea)),
+                jsonMode = false
+            ).fullText
+        }.getOrDefault("")
+
+        return VideoProjectSpec.fromJson(completedText)?.copy(
             projectId = "vid_${UUID.randomUUID().toString().take(8)}",
             overallStatus = "BLUEPRINT"
         ) ?: VideoProjectSpec(
@@ -269,13 +279,22 @@ class CreativeStudioPlanner(
             {"title":"歌名","genreStyle":"...","bpm":106,"vocalProfile":"清澈松弛女声","moodSummary":"松弛海风与自由傍晚","coverPrompt":"...","sections":[{"sectionTag":"[Verse 1]","lyrics":"第一句\n第二句"},{"sectionTag":"[Chorus]","lyrics":"副歌第一句\n副歌第二句"}]}
         """.trimIndent()
 
-        val completed = llmEngine.completeSync(
-            intent = RouteIntent.AUTO,
-            developerPrompt = sysPrompt,
-            turns = listOf(LlmTurnMessage("user", userIdea)),
-            jsonMode = true
-        )
-        return SongProjectSpec.fromJson(completed.fullText)?.copy(
+        val completedText = runCatching {
+            llmEngine.completeSync(
+                intent = RouteIntent.AUTO,
+                developerPrompt = sysPrompt,
+                turns = listOf(LlmTurnMessage("user", userIdea)),
+                jsonMode = true
+            ).fullText
+        }.recoverCatching {
+            llmEngine.completeSync(
+                intent = RouteIntent.AUTO,
+                developerPrompt = sysPrompt,
+                turns = listOf(LlmTurnMessage("user", userIdea)),
+                jsonMode = false
+            ).fullText
+        }.getOrDefault("")
+        return SongProjectSpec.fromJson(completedText)?.copy(
             projectId = "song_${UUID.randomUUID().toString().take(8)}",
             overallStatus = "BLUEPRINT"
         ) ?: SongProjectSpec(

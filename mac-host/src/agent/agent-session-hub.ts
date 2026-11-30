@@ -38,9 +38,12 @@ export interface AgentSessionHubOptions {
   agyCliDir?: string;
   workbuddyDir?: string;
   opencodeDataDir?: string;
+  opencodeDesktopDir?: string;
   defaultWorkspacePath?: string;
   cliSpawner?: CliSpawnerFn;
   appServerSpawner?: () => ChildProcess;
+  isDesktopProcessRunningOverride?: (backend: AgentBackendType) => boolean;
+  isFileHeldOpenOverride?: (filePath: string) => boolean;
 }
 
 interface ManagedTaskState {
@@ -48,6 +51,71 @@ interface ManagedTaskState {
   steps: AgentStepItem[];
   child: ChildProcess | null;
   cancelHook?: (() => void) | null;
+}
+
+/**
+ * Parses `scutil --proxy` output on macOS into standard HTTP/HTTPS/SOCKS/NO_PROXY env vars.
+ * Ensures child agents (especially `codex app-server` launched under `launchd`, where
+ * `feature.respect_system_proxy` may be false and no shell proxy env vars are inherited)
+ * can reach OpenAI/ChatGPT/Google endpoints reliably without failing workspace routing discovery.
+ */
+export function parseScutilProxyOutput(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || !raw.trim()) return out;
+
+  const getField = (key: string): string => {
+    const m = raw.match(new RegExp(`^\\s*${key}\\s*:\\s*(.+)\\s*$`, "m"));
+    return m ? m[1].trim() : "";
+  };
+
+  const httpEnabled = getField("HTTPEnable") === "1";
+  const httpHost = getField("HTTPProxy");
+  const httpPort = getField("HTTPPort");
+  if (httpEnabled && httpHost && httpPort && /^\d+$/.test(httpPort)) {
+    const url = `http://${httpHost}:${httpPort}`;
+    out.HTTP_PROXY = url;
+    out.http_proxy = url;
+  }
+
+  const httpsEnabled = getField("HTTPSEnable") === "1";
+  const httpsHost = getField("HTTPSProxy");
+  const httpsPort = getField("HTTPSPort");
+  if (httpsEnabled && httpsHost && httpsPort && /^\d+$/.test(httpsPort)) {
+    const url = `http://${httpsHost}:${httpsPort}`;
+    out.HTTPS_PROXY = url;
+    out.https_proxy = url;
+  } else if (out.HTTP_PROXY) {
+    out.HTTPS_PROXY = out.HTTP_PROXY;
+    out.https_proxy = out.HTTP_PROXY;
+  }
+
+  const socksEnabled = getField("SOCKSEnable") === "1";
+  const socksHost = getField("SOCKSProxy");
+  const socksPort = getField("SOCKSPort");
+  if (socksEnabled && socksHost && socksPort && /^\d+$/.test(socksPort)) {
+    const socksUrl = `socks5h://${socksHost}:${socksPort}`;
+    if (!out.HTTP_PROXY && !out.HTTPS_PROXY) {
+      out.ALL_PROXY = socksUrl;
+      out.all_proxy = socksUrl;
+    }
+  }
+
+  if (out.HTTP_PROXY || out.HTTPS_PROXY || out.ALL_PROXY) {
+    const noProxyItems = new Set<string>(["127.0.0.1", "localhost", "::1"]);
+    const exMatch = raw.match(/ExceptionsList\s*:\s*<array>\s*\{([\s\S]*?)\}/);
+    if (exMatch) {
+      for (const line of exMatch[1].split("\n")) {
+        const entry = line.replace(/^\s*\d+\s*:\s*/, "").trim();
+        if (!entry || entry === "<local>") continue;
+        noProxyItems.add(entry.startsWith("*.") ? entry.slice(1) : entry);
+      }
+    }
+    const noProxy = Array.from(noProxyItems).join(",");
+    out.NO_PROXY = noProxy;
+    out.no_proxy = noProxy;
+  }
+
+  return out;
 }
 
 /**
@@ -64,6 +132,7 @@ interface ManagedTaskState {
  *      mobile-created & mobile-continued sessions appear natively in `Antigravity.app`.
  */
 export class AgentSessionHub extends EventEmitter {
+  private readonly omsHomeDir: string;
   private readonly hubDir: string;
   private readonly statePath: string;
   private readonly codexSessionsDir: string;
@@ -71,10 +140,13 @@ export class AgentSessionHub extends EventEmitter {
   private readonly agyCliDir: string;
   private readonly workbuddyDir: string;
   private readonly opencodeDataDir: string;
+  private readonly opencodeDesktopDir: string;
   private readonly defaultWorkspacePath: string;
   private readonly hasCustomCliSpawner: boolean;
   private readonly cliSpawner: CliSpawnerFn;
   private readonly appServerSpawner?: () => ChildProcess;
+  private readonly isDesktopProcessRunningOverride?: (backend: AgentBackendType) => boolean;
+  private readonly isFileHeldOpenOverride?: (filePath: string) => boolean;
   private readonly managedTasks = new Map<string, ManagedTaskState>();
   private readonly sessionAliases = new Map<string, string>();
   private readonly fileSummaryCache = new Map<
@@ -86,6 +158,7 @@ export class AgentSessionHub extends EventEmitter {
 
   constructor(opts: AgentSessionHubOptions) {
     super();
+    this.omsHomeDir = opts.omsHomeDir;
     this.hubDir = path.join(opts.omsHomeDir, "agent_hub");
     fs.mkdirSync(this.hubDir, { recursive: true, mode: 0o700 });
     this.statePath = path.join(this.hubDir, "mobile_sessions.json");
@@ -114,9 +187,16 @@ export class AgentSessionHub extends EventEmitter {
       (process.env.OMS_TEST_ISOLATION === "1"
         ? path.join(opts.omsHomeDir, "mock_opencode")
         : path.join(os.homedir(), ".local", "share", "opencode"));
+    this.opencodeDesktopDir =
+      opts.opencodeDesktopDir ||
+      (process.env.OMS_TEST_ISOLATION === "1" || opts.opencodeDataDir
+        ? path.join(opts.omsHomeDir, "mock_opencode_desktop")
+        : path.join(os.homedir(), "Library", "Application Support", "ai.opencode.desktop"));
     this.defaultWorkspacePath = opts.defaultWorkspacePath || process.cwd();
     this.hasCustomCliSpawner = Boolean(opts.cliSpawner);
     this.appServerSpawner = opts.appServerSpawner;
+    this.isDesktopProcessRunningOverride = opts.isDesktopProcessRunningOverride;
+    this.isFileHeldOpenOverride = opts.isFileHeldOpenOverride;
     this.cliSpawner =
       opts.cliSpawner ||
       ((spec) =>
@@ -139,6 +219,44 @@ export class AgentSessionHub extends EventEmitter {
     }
   }
 
+  private cachedProxyEnv: Record<string, string> | null = null;
+  private cachedProxyEnvAtMs = 0;
+
+  private resolveSystemProxyEnv(): Record<string, string> {
+    if (process.platform !== "darwin" || process.env.OMS_TEST_ISOLATION === "1") {
+      return {};
+    }
+    const hasExplicitProxy = Boolean(
+      process.env.HTTP_PROXY ||
+        process.env.http_proxy ||
+        process.env.HTTPS_PROXY ||
+        process.env.https_proxy ||
+        process.env.ALL_PROXY ||
+        process.env.all_proxy
+    );
+    if (hasExplicitProxy) return {};
+
+    const now = Date.now();
+    if (this.cachedProxyEnv && now - this.cachedProxyEnvAtMs < 15_000) {
+      return this.cachedProxyEnv;
+    }
+
+    try {
+      const r = spawnSync("/usr/sbin/scutil", ["--proxy"], {
+        encoding: "utf8",
+        timeout: 800,
+      });
+      const parsed = r.status === 0 && r.stdout ? parseScutilProxyOutput(r.stdout) : {};
+      this.cachedProxyEnv = parsed;
+      this.cachedProxyEnvAtMs = now;
+      return parsed;
+    } catch {
+      this.cachedProxyEnv = {};
+      this.cachedProxyEnvAtMs = now;
+      return {};
+    }
+  }
+
   private buildSpawnEnv(): NodeJS.ProcessEnv {
     const home = os.homedir();
     const extraPaths = [
@@ -153,6 +271,7 @@ export class AgentSessionHub extends EventEmitter {
       "/bin",
     ];
     return {
+      ...this.resolveSystemProxyEnv(),
       ...process.env,
       PATH: `${extraPaths.join(":")}:${process.env.PATH || ""}`,
     };
@@ -205,9 +324,17 @@ export class AgentSessionHub extends EventEmitter {
 
     const sorted = Array.from(byKey.values())
       .map((s) => {
-        const normWs = (s.workspacePath || "").trim().replace(/\/+$/, "");
+        const rawWs = (s.workspacePath || "").trim();
+        const normWs = rawWs === "/" ? "/" : rawWs.replace(/\/+$/, "");
         const customName = codexMeta.projectNamesByPath.get(normWs);
-        const fallbackName = normWs ? path.basename(normWs) || normWs : "工作区";
+        const fallbackName =
+          normWs === "/"
+            ? "全局会话"
+            : normWs
+              ? path.basename(normWs) || normWs
+              : s.backend === "workbuddy"
+                ? "WorkBuddy 云端"
+                : "工作区";
         return {
           ...s,
           projectDisplayName: s.projectDisplayName || customName || fallbackName,
@@ -495,7 +622,10 @@ export class AgentSessionHub extends EventEmitter {
 
   public startSession(params: AgentSessionStartParams): AgentSessionSummary {
     const workspace = this.resolveWorkspace(params.workspacePath);
-    const provisionalId = `pending_${params.clientRequestId.replace(/[^a-zA-Z0-9_-]/g, "").slice(-16) || Date.now()}`;
+    const provisionalId =
+      params.backend === "workbuddy"
+        ? crypto.randomUUID()
+        : `pending_${params.clientRequestId.replace(/[^a-zA-Z0-9_-]/g, "").slice(-16) || Date.now()}`;
     const now = Date.now();
     const summary: AgentSessionSummary = {
       sessionId: provisionalId,
@@ -524,6 +654,18 @@ export class AgentSessionHub extends EventEmitter {
       });
     }
 
+    if (params.backend === "workbuddy") {
+      this.upsertWorkBuddySessionDb({
+        sessionId: provisionalId,
+        cwd: workspace,
+        title: summary.title,
+        status: "running",
+        updatedAtMs: now,
+      });
+    } else if (params.backend === "opencode") {
+      this.ensureOpenCodeWorkspaceRegisteredInDesktop(workspace);
+    }
+
     const agyProjectId =
       params.backend === "agy" && !this.hasCustomCliSpawner
         ? this.resolveOrCreateAgyProjectForWorkspace(workspace)
@@ -548,7 +690,15 @@ export class AgentSessionHub extends EventEmitter {
         : params.backend === "workbuddy"
           ? {
               command: this.resolveWorkBuddyCliCommand(),
-              args: ["-p", "--output-format", "stream-json", "-y", params.prompt],
+              args: [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "-y",
+                "--session-id",
+                provisionalId,
+                params.prompt,
+              ],
               cwd: workspace,
               env: {
                 CODEBUDDY_FORCE_LITE_WB_BUNDLE: "1",
@@ -564,13 +714,14 @@ export class AgentSessionHub extends EventEmitter {
                   "--format",
                   "json",
                   "--auto",
+                  ...this.resolveOpenCodeAttachArgs(),
                   "--dir",
                   workspace,
                   "--title",
                   summary.title,
                   params.prompt,
                 ],
-                cwd: workspace,
+                cwd: workspace === "/" ? this.defaultWorkspacePath : workspace,
               }
             : {
                 command: "agy",
@@ -594,6 +745,9 @@ export class AgentSessionHub extends EventEmitter {
 
   public continueSession(params: AgentSessionContinueParams): AgentSessionSummary {
     const targetSessionId = this.resolveAliasedSessionId(params.backend, params.sessionId);
+    if (params.backend === "agy" && this.isAgyConversationRunningOnDesktop(targetSessionId)) {
+      throw new Error("该 Antigravity 会话正在 Mac 桌面端执行中，请等待当前轮次完成后再接续");
+    }
     const existingDetail = (() => {
       try {
         return this.getSessionDetail(params.backend, targetSessionId);
@@ -602,9 +756,26 @@ export class AgentSessionHub extends EventEmitter {
       }
     })();
 
-    const workspace = this.resolveWorkspace(
-      params.workspacePath || existingDetail?.session.workspacePath
-    );
+    let wbOriginalCwd = "";
+    if (params.backend === "workbuddy") {
+      const wbCheck = this.inspectWorkBuddySessionForContinue(targetSessionId);
+      if (wbCheck.isCloudOnly) {
+        throw new Error("该 WorkBuddy 会话属于纯云端对话，不支持本地 CLI 原位接续，请新建本地会话");
+      }
+      if (wbCheck.isRunningOnDesktop && !this.managedTasks.get(`workbuddy:${targetSessionId}`)?.child) {
+        throw new Error("该 WorkBuddy 会话正在 Mac 桌面端执行中，请等待当前轮次完成后再接续");
+      }
+      wbOriginalCwd = wbCheck.originalCwd;
+    }
+
+    const preferredWorkspace =
+      params.backend === "workbuddy" && wbOriginalCwd
+        ? wbOriginalCwd
+        : params.backend === "opencode" && existingDetail?.session.workspacePath
+          ? existingDetail.session.workspacePath
+          : params.workspacePath || existingDetail?.session.workspacePath;
+
+    const workspace = this.resolveWorkspace(preferredWorkspace);
     const now = Date.now();
     const priorSteps = existingDetail ? [...existingDetail.steps] : [];
     const userStep: AgentStepItem = {
@@ -635,6 +806,18 @@ export class AgentSessionHub extends EventEmitter {
         workspace,
         prompt: params.prompt,
       });
+    }
+
+    if (params.backend === "workbuddy") {
+      this.upsertWorkBuddySessionDb({
+        sessionId: targetSessionId,
+        cwd: workspace,
+        title: summary.title,
+        status: "running",
+        updatedAtMs: now,
+      });
+    } else if (params.backend === "opencode") {
+      this.ensureOpenCodeWorkspaceRegisteredInDesktop(workspace);
     }
 
     let agyProjectId = "";
@@ -669,13 +852,14 @@ export class AgentSessionHub extends EventEmitter {
                   "--format",
                   "json",
                   "--auto",
+                  ...this.resolveOpenCodeAttachArgs(),
                   "--dir",
                   workspace,
                   "--session",
                   targetSessionId,
                   params.prompt,
                 ],
-                cwd: workspace,
+                cwd: workspace === "/" ? this.defaultWorkspacePath : workspace,
               }
             : {
                 command: "agy",
@@ -806,6 +990,9 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   private isCodexDesktopAppRunning(): boolean {
+    if (this.isDesktopProcessRunningOverride) {
+      return this.isDesktopProcessRunningOverride("codex");
+    }
     if (
       process.platform !== "darwin" ||
       process.env.OMS_TEST_ISOLATION === "1" ||
@@ -818,7 +1005,9 @@ export class AgentSessionHub extends EventEmitter {
       const r = spawnSync("pgrep", ["-x", "ChatGPT"], { encoding: "utf8", timeout: 800 });
       if (r.status === 0 && (r.stdout || "").trim().length > 0) return true;
       const r2 = spawnSync("pgrep", ["-x", "Codex"], { encoding: "utf8", timeout: 800 });
-      return r2.status === 0 && (r2.stdout || "").trim().length > 0;
+      if (r2.status === 0 && (r2.stdout || "").trim().length > 0) return true;
+      const r3 = spawnSync("pgrep", ["-f", "Codex (Aperitif)"], { encoding: "utf8", timeout: 800 });
+      return r3.status === 0 && (r3.stdout || "").trim().length > 0;
     } catch {
       return false;
     }
@@ -842,10 +1031,31 @@ export class AgentSessionHub extends EventEmitter {
     const normWs = workspacePath.trim().replace(/\/+$/, "");
     if (!normWs || !fs.existsSync(normWs)) return;
     const codexRoot = path.dirname(this.codexSessionsDir);
+    const gsSqlitePath = path.join(codexRoot, ".codex-global-state.sqlite");
     const gsPath = path.join(codexRoot, ".codex-global-state.json");
     let alreadyRegistered = false;
     try {
-      if (fs.existsSync(gsPath)) {
+      if (fs.existsSync(gsSqlitePath)) {
+        const db = this.openSqliteReadonlyWithWal(gsSqlitePath);
+        try {
+          const row = db
+            .query("SELECT value FROM settings WHERE scope = 'global' AND key = 'local-projects' LIMIT 1")
+            .get() as { value?: string } | null;
+          if (row?.value) {
+            const localProjects = JSON.parse(row.value) as Record<string, any>;
+            for (const lpVal of Object.values(localProjects || {})) {
+              const roots = Array.isArray((lpVal as any)?.rootPaths) ? (lpVal as any).rootPaths : [];
+              if (roots.some((r: unknown) => typeof r === "string" && r.trim().replace(/\/+$/, "") === normWs)) {
+                alreadyRegistered = true;
+                break;
+              }
+            }
+          }
+        } finally {
+          db.close();
+        }
+      }
+      if (!alreadyRegistered && fs.existsSync(gsPath)) {
         const gs = JSON.parse(fs.readFileSync(gsPath, "utf8")) as Record<string, any>;
         const localProjects = gs["local-projects"];
         if (localProjects && typeof localProjects === "object") {
@@ -928,6 +1138,7 @@ export class AgentSessionHub extends EventEmitter {
       mode: "start" | "resume";
       workspace: string;
       prompt: string;
+      allowFallbackToDirectResume?: boolean;
     },
     pushAndEmitStep: (step: AgentStepItem) => void
   ): void {
@@ -935,6 +1146,7 @@ export class AgentSessionHub extends EventEmitter {
     let rolloutPath = this.findCodexRolloutFilePath(threadId);
     let readOffset = initialRolloutOffset;
     let wokenConfirmed = false;
+    let retriedWakePulse = false;
     let finished = false;
     let lastEmittedAssistant = "";
 
@@ -1095,10 +1307,14 @@ export class AgentSessionHub extends EventEmitter {
 
         if (!wokenConfirmed) {
           const stillQueued = this.isCodexQueuedItemPending(threadId, queuedSubmissionId);
+          const elapsed = Date.now() - watchStartedAt;
           if (!stillQueued) {
             wokenConfirmed = true;
-          } else if (Date.now() - watchStartedAt >= 4500) {
-            // Desktop app did not dequeue within 4.5s — seamlessly fall back to direct app-server execution
+          } else if (!retriedWakePulse && elapsed >= 3500) {
+            retriedWakePulse = true;
+            this.wakeCodexDesktopThread(threadId);
+          } else if (opts.allowFallbackToDirectResume !== false && elapsed >= 8000) {
+            // Desktop app did not dequeue within 8s — fall back to direct app-server resume (without forking!)
             finished = true;
             cleanup();
             this.launchCodexAppServerSession(state.summary, state.steps, {
@@ -1225,10 +1441,12 @@ export class AgentSessionHub extends EventEmitter {
 
     let turnCompletedHandled = false;
     let handedOffToDesktopWake = false;
+    let handedOffFromActiveWriter = false;
+    let triedActiveWriterQueue = false;
     let queuedWakeSubmissionId = "";
     let wakeStartRolloutOffset = preWakeRolloutOffset;
     let activeThreadId = opts.resumeThreadId || "";
-    let forkedFromLockedDesktop = false;
+    const forkedFromLockedDesktop = false;
     let resolvedProjectId: string | null = null;
     const normWs = opts.workspace.trim().replace(/\/+$/, "");
 
@@ -1474,62 +1692,77 @@ export class AgentSessionHub extends EventEmitter {
             return;
           }
 
+          if (msg.id === 21) {
+            if (msg.error || !msg.result?.queuedSubmission?.id) {
+              state.summary.status = "failed";
+              state.summary.lastSummary = "该 Codex 会话正在 Mac 桌面端执行或占用中，请等待当前轮次完成后再接续";
+              try { child.kill("SIGTERM"); } catch {}
+              return;
+            }
+            queuedWakeSubmissionId = String(msg.result.queuedSubmission.id);
+            handedOffToDesktopWake = true;
+            handedOffFromActiveWriter = true;
+            this.ensureCodexWorkspaceRegisteredWithDesktop(opts.workspace);
+            this.linkCodexThreadToWorkspaceProject(
+              activeThreadId,
+              opts.workspace,
+              state.summary.title,
+              false
+            );
+            try { child.stdin?.end(); } catch {}
+            setTimeout(() => {
+              try { child.kill("SIGTERM"); } catch {}
+            }, 60);
+            return;
+          }
+
           if (msg.id === 2) {
             if (msg.error) {
               const errMsg = String(msg.error.message || "");
-              // If the session is currently held open by another non-Desktop writer (`already has an active writer`),
-              // automatically fork with full conversation history into a new `source = 'vscode'` Desktop thread!
-              if (opts.mode === "resume" && opts.resumeThreadId) {
+              // Never silently `thread/fork` a duplicate session! When the target thread already has an active writer
+              // (e.g. live Codex Desktop), enqueue onto the existing thread in-place and tail its rollout stream.
+              if (
+                opts.mode === "resume" &&
+                opts.resumeThreadId &&
+                !triedActiveWriterQueue &&
+                /active writer/i.test(errMsg)
+              ) {
+                triedActiveWriterQueue = true;
+                activeThreadId = opts.resumeThreadId;
+                rekeySessionId(opts.resumeThreadId);
+                const curRollout = this.findCodexRolloutFilePath(opts.resumeThreadId);
+                if (curRollout && fs.existsSync(curRollout)) {
+                  try {
+                    wakeStartRolloutOffset = fs.statSync(curRollout).size;
+                  } catch {}
+                }
                 pushAndEmitStep({
                   stepIndex: state.steps.length + 1,
                   kind: "status",
-                  title: "活跃会话派生接续",
-                  detail: "原会话正在其他终端占用写入锁，已自动携带完整上下文派生接续会话",
+                  title: "排入原会话队列",
+                  detail: "原会话正在桌面端活跃，已排入原会话队列等待原位接续执行",
                   timestampMs: Date.now(),
                 });
                 sendRpc({
-                  id: 3,
-                  method: "thread/fork",
+                  id: 21,
+                  method: "thread/queue/add",
                   params: {
                     threadId: opts.resumeThreadId,
-                    cwd: opts.workspace,
-                    approvalPolicy: "never",
-                    sandbox: "workspace-write",
-                    ...(this.appServerSpawner ? {} : { threadSource: "user", excludeTurns: true }),
+                    input: [{ type: "text", text: opts.prompt, text_elements: [] }],
+                    clientUserMessageId: crypto.randomUUID(),
                   },
                 });
                 return;
               }
               state.summary.status = "failed";
-              state.summary.lastSummary = `Codex 启动会话失败: ${errMsg}`;
+              state.summary.lastSummary = /active writer/i.test(errMsg)
+                ? "该 Codex 会话正在 Mac 桌面端执行中，请等待当前轮次完成后再接续"
+                : `Codex 启动会话失败: ${errMsg}`;
               try { child.kill("SIGTERM"); } catch {}
               return;
             }
             const tId = String(msg.result?.thread?.id || opts.resumeThreadId || "");
             if (tId) startTurnOnThread(tId);
-            return;
-          }
-
-          if (msg.id === 3) {
-            if (msg.error) {
-              state.summary.status = "failed";
-              state.summary.lastSummary = `Codex 派生会话失败: ${msg.error.message || "unknown"}`;
-              try { child.kill("SIGTERM"); } catch {}
-              return;
-            }
-            const forkedId = String(msg.result?.thread?.id || "");
-            if (forkedId) {
-              forkedFromLockedDesktop = true;
-              state.summary.title = this.formatMobileForkTitle(state.summary.title, "Codex 会话");
-              pushAndEmitStep({
-                stepIndex: state.steps.length + 1,
-                kind: "status",
-                title: "已创建手机接续会话",
-                detail: `「${state.summary.title}」已在桌面库建立；打开 codex://threads/${forkedId} 即可同步查看`,
-                timestampMs: Date.now(),
-              });
-              startTurnOnThread(forkedId);
-            }
             return;
           }
 
@@ -1620,7 +1853,10 @@ export class AgentSessionHub extends EventEmitter {
           const turnErr = p.turn?.error;
           if (turnErr) {
             state.summary.status = "failed";
-            state.summary.lastSummary = `Codex 执行中止: ${turnErr.message || JSON.stringify(turnErr).slice(0, 120)}`;
+            const rawTurnMsg = String(turnErr.message || JSON.stringify(turnErr).slice(0, 120));
+            state.summary.lastSummary = /workspace routing discovery failed|connection failed/i.test(rawTurnMsg)
+              ? `Codex 网络/代理连接异常 (${rawTurnMsg})，请确认 Mac 代理可达后重试或改派 Antigravity`
+              : `Codex 执行中止: ${rawTurnMsg}`;
           } else {
             state.summary.status = "completed";
             const lastAssistant = [...state.steps].reverse().find((s) => s.kind === "assistant");
@@ -1677,7 +1913,12 @@ export class AgentSessionHub extends EventEmitter {
           queuedWakeSubmissionId,
           wakeStartRolloutOffset,
           lastPreviousSessionId,
-          { mode: opts.mode, workspace: opts.workspace, prompt: opts.prompt },
+          {
+            mode: opts.mode,
+            workspace: opts.workspace,
+            prompt: opts.prompt,
+            allowFallbackToDirectResume: !handedOffFromActiveWriter,
+          },
           pushAndEmitStep
         );
         this.persistTasks();
@@ -1843,11 +2084,110 @@ export class AgentSessionHub extends EventEmitter {
       // ignore if locked
     }
 
-    // 2. Register project & thread membership in `~/.codex/.codex-global-state.json` when Codex Desktop is not actively owning it in RAM
+    // 2. Register project & thread membership in `~/.codex/.codex-global-state.sqlite` (v158+ Aperitif Desktop) via WAL transaction
+    if (!normWs) return;
+    const gsSqlitePath = path.join(codexRoot, ".codex-global-state.sqlite");
+    if (fs.existsSync(gsSqlitePath)) {
+      try {
+        const gsDb = new Database(gsSqlitePath);
+        try {
+          gsDb.exec("PRAGMA busy_timeout = 2000;");
+          gsDb.exec("BEGIN IMMEDIATE;");
+          const readGlobalJson = (key: string, fallback: any) => {
+            const r = gsDb
+              .query("SELECT value FROM settings WHERE scope = 'global' AND key = ? LIMIT 1")
+              .get(key) as { value?: string } | null;
+            if (!r?.value) return fallback;
+            try {
+              return JSON.parse(r.value);
+            } catch {
+              return fallback;
+            }
+          };
+          const writeGlobalJson = (key: string, val: any) => {
+            gsDb
+              .query("INSERT OR REPLACE INTO settings (scope, key, value) VALUES ('global', ?, ?)")
+              .run(key, JSON.stringify(val));
+          };
+
+          const localProjects = readGlobalJson("local-projects", {});
+          let matchedLocalProjId: string | null = null;
+          for (const [lpId, lpVal] of Object.entries(localProjects || {})) {
+            const roots = Array.isArray((lpVal as any)?.rootPaths) ? (lpVal as any).rootPaths : [];
+            if (roots.some((r: unknown) => typeof r === "string" && r.trim().replace(/\/+$/, "") === normWs)) {
+              matchedLocalProjId = lpId;
+              break;
+            }
+          }
+          if (!matchedLocalProjId) {
+            const hashHex = crypto.createHash("md5").update(normWs).digest("hex");
+            matchedLocalProjId = `local-${hashHex}`;
+            const nowMs = Date.now();
+            localProjects[matchedLocalProjId] = {
+              id: matchedLocalProjId,
+              name: projDisplayName,
+              rootPaths: [normWs],
+              createdAt: nowMs,
+              updatedAt: nowMs,
+            };
+            writeGlobalJson("local-projects", localProjects);
+
+            const projOrder = readGlobalJson("project-order", null);
+            if (Array.isArray(projOrder) && !projOrder.includes(matchedLocalProjId)) {
+              writeGlobalJson("project-order", [matchedLocalProjId, ...projOrder]);
+            }
+            if (sqliteProjId) {
+              const mapByHost = readGlobalJson("app-server-project-id-by-legacy-project-id-by-host", {});
+              const hostKey = `local:${codexRoot}`;
+              mapByHost[hostKey] = { ...(mapByHost[hostKey] || {}), [matchedLocalProjId]: sqliteProjId };
+              writeGlobalJson("app-server-project-id-by-legacy-project-id-by-host", mapByHost);
+            }
+          }
+
+          const savedRootRows = gsDb
+            .query(
+              "SELECT key, value FROM settings WHERE scope = 'global' AND key LIKE 'electron-owner-value:electron-saved-workspace-roots:%'"
+            )
+            .all() as Array<{ key: string; value: string }>;
+          for (const sr of savedRootRows) {
+            try {
+              const arr = JSON.parse(sr.value);
+              if (Array.isArray(arr) && !arr.includes(normWs)) {
+                writeGlobalJson(sr.key, [...arr, normWs]);
+              }
+            } catch {}
+          }
+
+          const assignments = readGlobalJson("thread-project-assignments", {});
+          if (!assignments[threadId]) {
+            assignments[threadId] = { projectKind: "local", projectId: matchedLocalProjId };
+            writeGlobalJson("thread-project-assignments", assignments);
+          }
+
+          const memberships = readGlobalJson("thread-project-membership-host-ids", {});
+          if (!memberships[threadId]) {
+            memberships[threadId] = "local";
+            writeGlobalJson("thread-project-membership-host-ids", memberships);
+          }
+
+          gsDb.exec("COMMIT;");
+        } catch {
+          try {
+            gsDb.exec("ROLLBACK;");
+          } catch {}
+        } finally {
+          gsDb.close();
+        }
+      } catch {
+        // ignore sqlite global state lock race
+      }
+    }
+
+    // 3. Backward-compatible fallback: also update legacy `~/.codex/.codex-global-state.json` when Codex Desktop is offline
     if (this.isCodexDesktopAppRunning()) return;
     try {
       const globalStatePath = path.join(codexRoot, ".codex-global-state.json");
-      if (!fs.existsSync(globalStatePath) || !normWs) return;
+      if (!fs.existsSync(globalStatePath)) return;
       const raw = fs.readFileSync(globalStatePath, "utf8");
       const stateObj = JSON.parse(raw) as Record<string, any>;
       const localProjects =
@@ -2219,7 +2559,11 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   private isFileHeldOpenByProcess(filePath: string): boolean {
-    if (!fs.existsSync(filePath) || process.env.OMS_TEST_ISOLATION === "1") return false;
+    if (!fs.existsSync(filePath)) return false;
+    if (this.isFileHeldOpenOverride) {
+      return this.isFileHeldOpenOverride(filePath);
+    }
+    if (process.env.OMS_TEST_ISOLATION === "1") return false;
     try {
       const candidates = [filePath];
       if (fs.existsSync(filePath + "-wal")) candidates.push(filePath + "-wal");
@@ -2227,6 +2571,102 @@ export class AgentSessionHub extends EventEmitter {
       return r.status === 0 && (r.stdout || "").trim().length > 0;
     } catch {
       return false;
+    }
+  }
+
+  private isAgyConversationRunningOnDesktop(conversationId: string): boolean {
+    if (!conversationId) return false;
+    const summaryDbPath = path.join(path.dirname(this.agyBrainDir), "conversation_summaries.db");
+    if (!fs.existsSync(summaryDbPath)) return false;
+    try {
+      const db = this.openSqliteReadonlyWithWal(summaryDbPath);
+      try {
+        const row = db
+          .query(
+            "SELECT status, last_modified_time FROM conversation_summaries WHERE conversation_id = ? LIMIT 1"
+          )
+          .get(conversationId) as { status?: string; last_modified_time?: string } | null;
+        if (!row) return false;
+        const rawStatus = String(row.status || "");
+        if (!rawStatus.includes("RUNNING")) return false;
+        const modStr = String(row.last_modified_time || "").trim();
+        const parsedMs = modStr ? Date.parse(modStr.replace(" ", "T")) || 0 : 0;
+        return parsedMs > 0 ? Date.now() - parsedMs < 300_000 : true;
+      } finally {
+        db.close();
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Merges all trajectory tables from `srcCliDbPath` into an already-open `dstDesktopDbPath` IN-PLACE
+   * on the exact same filesystem inode using a SQLite WAL transaction (`ATTACH DATABASE`), avoiding
+   * inode replacement or `-wal`/`-shm` unlinking while `Antigravity.app`'s language_server holds `<id>.db` open.
+   */
+  private mergeAgySqliteDatabaseInPlace(srcCliDbPath: string, dstDesktopDbPath: string): boolean {
+    if (!fs.existsSync(srcCliDbPath)) return false;
+    if (!fs.existsSync(dstDesktopDbPath)) {
+      return this.snapshotSqliteDatabaseSafely(srcCliDbPath, dstDesktopDbPath);
+    }
+    const escapedSrc = srcCliDbPath.replace(/'/g, "''");
+    const dstDb = new Database(dstDesktopDbPath);
+    let attached = false;
+    try {
+      dstDb.exec("PRAGMA busy_timeout = 3000;");
+      dstDb.exec(`ATTACH DATABASE '${escapedSrc}' AS cli_src;`);
+      attached = true;
+      const srcTables = dstDb
+        .query("SELECT name, sql FROM cli_src.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name?: string; sql?: string }>;
+
+      dstDb.exec("BEGIN IMMEDIATE;");
+      try {
+        for (const tbl of srcTables) {
+          const tName = String(tbl.name || "").trim();
+          if (!tName) continue;
+          const qName = `"${tName.replace(/"/g, '""')}"`;
+          const existsInMain = dstDb
+            .query("SELECT 1 AS ok FROM main.sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+            .get(tName);
+          if (!existsInMain && tbl.sql) {
+            dstDb.exec(tbl.sql);
+          }
+          const mainCols = new Set(
+            (dstDb.query(`PRAGMA main.table_info(${qName})`).all() as Array<{ name?: string }>).map((c) =>
+              String(c.name || "")
+            )
+          );
+          const sharedCols = (dstDb.query(`PRAGMA cli_src.table_info(${qName})`).all() as Array<{ name?: string }>)
+            .map((c) => String(c.name || ""))
+            .filter((c) => c && mainCols.has(c));
+          if (sharedCols.length === 0) continue;
+          const colList = sharedCols.map((c) => `"${c.replace(/"/g, '""')}"`).join(", ");
+          if (tName === "trajectory_meta") {
+            dstDb.exec(`DELETE FROM main.${qName};`);
+          }
+          dstDb.exec(`INSERT OR REPLACE INTO main.${qName} (${colList}) SELECT ${colList} FROM cli_src.${qName};`);
+        }
+        dstDb.exec("COMMIT;");
+      } catch (innerErr) {
+        try {
+          dstDb.exec("ROLLBACK;");
+        } catch {}
+        throw innerErr;
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (attached) {
+        try {
+          dstDb.exec("DETACH DATABASE cli_src;");
+        } catch {}
+      }
+      try {
+        dstDb.close();
+      } catch {}
     }
   }
 
@@ -2265,7 +2705,7 @@ export class AgentSessionHub extends EventEmitter {
    * from `~/.gemini/antigravity-cli/` into `~/.gemini/antigravity/`:
    * - Binds valid `projectId` + `workspaceUris` + Desktop `trajectory_meta` (`trajectory_type = 4, source = 1`)
    * - Preserves or creates `annotations/<id>.pbtxt` so `Antigravity.app` displays the human title
-   * - Forks cleanly to a fresh Desktop UUID if `<id>.db` is currently held open in an active `Antigravity.app` pane
+   * - Merges in-place via SQLite WAL transaction on the exact same inode if `<id>.db` is held open in an idle `Antigravity.app` pane (zero UUID forks!)
    * - Removes the duplicate `<id>.db` from `antigravity-cli/conversations/` so `Antigravity.app`'s CLI directory watcher
    *   never overrides `source` back to `CORTEX_TRAJECTORY_SOURCE_CLI`!
    */
@@ -2273,8 +2713,7 @@ export class AgentSessionHub extends EventEmitter {
     knownSessionId: string,
     startedAtMs: number,
     workspacePath: string,
-    titleHint: string,
-    forceDesktopFork = false
+    titleHint: string
   ): string {
     let realId = knownSessionId;
     const cliConvDir = path.join(this.agyCliDir, "conversations");
@@ -2302,19 +2741,11 @@ export class AgentSessionHub extends EventEmitter {
     const agyProjectId = this.resolveOrCreateAgyProjectForWorkspace(normWs);
     const desktopRoot = path.dirname(this.agyBrainDir);
     const cliBrain = path.join(this.agyCliDir, "brain", realId);
-    const origDesktopBrain = path.join(this.agyBrainDir, realId);
     const cliDb = path.join(cliConvDir, `${realId}.db`);
     const desktopConvDir = path.join(desktopRoot, "conversations");
-    const origDesktopDb = path.join(desktopConvDir, `${realId}.db`);
+    const targetDesktopDb = path.join(desktopConvDir, `${realId}.db`);
+    const targetDesktopBrain = path.join(this.agyBrainDir, realId);
 
-    const lockedByDesktop = forceDesktopFork || this.isFileHeldOpenByProcess(origDesktopDb);
-    const finalId = lockedByDesktop && fs.existsSync(origDesktopDb) ? crypto.randomUUID() : realId;
-    const targetDesktopDb = path.join(desktopConvDir, `${finalId}.db`);
-    const targetDesktopBrain = path.join(this.agyBrainDir, finalId);
-
-    if (finalId !== realId && fs.existsSync(origDesktopBrain)) {
-      this.copyDirRecursiveNewest(origDesktopBrain, targetDesktopBrain);
-    }
     if (fs.existsSync(cliBrain)) {
       this.copyDirRecursiveNewest(cliBrain, targetDesktopBrain);
     }
@@ -2327,26 +2758,20 @@ export class AgentSessionHub extends EventEmitter {
 
     if (fs.existsSync(cliDb)) {
       try {
-        this.normalizeAgyTrajectoryDatabase(cliDb, realId, finalId, normWs, agyProjectId);
+        this.normalizeAgyTrajectoryDatabase(cliDb, realId, realId, normWs, agyProjectId);
       } catch {
         // ignore schema edge cases on minimal mock DBs
       }
-      const snapOk = this.snapshotSqliteDatabaseSafely(cliDb, targetDesktopDb);
-      if (snapOk) {
+      const heldOpenByDesktop = fs.existsSync(targetDesktopDb) && this.isFileHeldOpenByProcess(targetDesktopDb);
+      const syncOk = heldOpenByDesktop
+        ? this.mergeAgySqliteDatabaseInPlace(cliDb, targetDesktopDb)
+        : this.snapshotSqliteDatabaseSafely(cliDb, targetDesktopDb);
+      if (syncOk) {
         this.removeAgyCliDuplicateDb(cliDb);
       }
     }
 
-    if (finalId !== realId) {
-      this.ensureAgyAnnotationPbtxt(
-        desktopRoot,
-        finalId,
-        this.formatMobileForkTitle(baseTitle, "Antigravity 会话"),
-        true
-      );
-    } else {
-      this.ensureAgyAnnotationPbtxt(desktopRoot, finalId, baseTitle, false);
-    }
+    this.ensureAgyAnnotationPbtxt(desktopRoot, realId, baseTitle, false);
 
     // Also update conversation_summaries.db when unlocked so offline/test metadata is immediate
     const summaryDbPath = path.join(desktopRoot, "conversation_summaries.db");
@@ -2376,7 +2801,7 @@ export class AgentSessionHub extends EventEmitter {
              WHERE conversation_id = ?`;
           const runArgs: any[] = [nowIso, wsUri, baseTitle.slice(0, 80)];
           if (sumCols.has("project_id")) runArgs.push(agyProjectId);
-          runArgs.push(finalId);
+          runArgs.push(realId);
           db.query(sql).run(...runArgs);
         } finally {
           db.close();
@@ -2386,7 +2811,7 @@ export class AgentSessionHub extends EventEmitter {
       }
     }
 
-    return finalId;
+    return realId;
   }
 
   /**
@@ -2452,6 +2877,16 @@ export class AgentSessionHub extends EventEmitter {
           }
         }
         repairedAgy += 1;
+      } else if (s.backend === "workbuddy") {
+        this.upsertWorkBuddySessionDb({
+          sessionId: s.sessionId,
+          cwd: s.workspacePath,
+          title: s.title,
+          status: s.status === "failed" ? "failed" : "completed",
+          updatedAtMs: s.updatedAtMs || Date.now(),
+        });
+      } else if (s.backend === "opencode") {
+        this.ensureOpenCodeWorkspaceRegisteredInDesktop(s.workspacePath);
       }
     }
 
@@ -2521,6 +2956,9 @@ export class AgentSessionHub extends EventEmitter {
       state.summary.sessionId = trimmed;
       currentKey = `${state.summary.backend}:${trimmed}`;
       this.managedTasks.set(currentKey, state);
+      if (state.summary.backend === "agy" && !this.hasCustomCliSpawner) {
+        this.ensureAgyAnnotationPbtxt(path.dirname(this.agyBrainDir), trimmed, state.summary.title, false);
+      }
     };
 
     if (child.stdout) {
@@ -2583,9 +3021,6 @@ export class AgentSessionHub extends EventEmitter {
           state.summary.title
         );
         if (syncedId && syncedId !== beforeSyncId) {
-          if (!beforeSyncId.startsWith("pending_")) {
-            state.summary.title = this.formatMobileForkTitle(state.summary.title, "Antigravity 会话");
-          }
           rekeySessionId(syncedId);
         }
       } else if (state.summary.backend === "codex" && !this.hasCustomCliSpawner && !state.summary.sessionId.startsWith("pending_")) {
@@ -2594,6 +3029,16 @@ export class AgentSessionHub extends EventEmitter {
           state.summary.workspacePath,
           state.summary.title
         );
+      } else if (state.summary.backend === "workbuddy" && !state.summary.sessionId.startsWith("pending_")) {
+        this.upsertWorkBuddySessionDb({
+          sessionId: state.summary.sessionId,
+          cwd: state.summary.workspacePath,
+          title: state.summary.title,
+          status: state.summary.status === "completed" ? "completed" : "failed",
+          updatedAtMs: Date.now(),
+        });
+      } else if (state.summary.backend === "opencode") {
+        this.ensureOpenCodeWorkspaceRegisteredInDesktop(state.summary.workspacePath);
       }
 
       if (!ok && stderrBuf.trim()) {
@@ -4084,6 +4529,12 @@ export class AgentSessionHub extends EventEmitter {
     return "opencode";
   }
 
+  private resolveOpenCodeAttachArgs(): string[] {
+    if (this.hasCustomCliSpawner) return [];
+    const attachUrl = (process.env.OMS_OPENCODE_SERVER_URL || "").trim();
+    return attachUrl ? ["--attach", attachUrl] : [];
+  }
+
   private stripWorkBuddySystemReminder(raw: string): string {
     return String(raw || "")
       .replace(/<system-reminder[\s\S]*?<\/system-reminder>/gi, "")
@@ -4091,15 +4542,179 @@ export class AgentSessionHub extends EventEmitter {
       .trim();
   }
 
+  private inspectWorkBuddySessionForContinue(sessionId: string): {
+    isCloudOnly: boolean;
+    isRunningOnDesktop: boolean;
+    originalCwd: string;
+  } {
+    const dbPath = path.join(this.workbuddyDir, "workbuddy.db");
+    if (!sessionId || !fs.existsSync(dbPath)) {
+      return { isCloudOnly: false, isRunningOnDesktop: false, originalCwd: "" };
+    }
+    let db: Database | null = null;
+    try {
+      db = this.openSqliteReadonlyWithWal(dbPath);
+      const cols = new Set(
+        (db.query("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>).map((c) => String(c.name || ""))
+      );
+      const selTransport = cols.has("transport") ? ", transport" : "";
+      const row = db
+        .query(`SELECT id, cwd, status, updated_at, last_activity_at${selTransport} FROM sessions WHERE id = ? LIMIT 1`)
+        .get(sessionId) as Record<string, any> | null;
+      if (!row) {
+        return { isCloudOnly: /^\d{15,}$/.test(sessionId), isRunningOnDesktop: false, originalCwd: "" };
+      }
+      const rawCwd = String(row.cwd || "").trim();
+      const rawTransport = String(row.transport || "").trim().toLowerCase();
+      const isCloudOnly =
+        (rawTransport !== "" && rawTransport !== "local") || (!rawCwd && /^\d{15,}$/.test(String(row.id || "")));
+      const rawSt = String(row.status || "").toLowerCase();
+      const tsRaw = Number(row.last_activity_at || row.updated_at || 0);
+      const tsMs = tsRaw > 0 && tsRaw < 1e11 ? tsRaw * 1000 : tsRaw;
+      const isRunningOnDesktop =
+        (rawSt === "running" || rawSt === "in_progress") && (tsMs <= 0 || Date.now() - tsMs < 300_000);
+      return { isCloudOnly, isRunningOnDesktop, originalCwd: rawCwd };
+    } catch {
+      return { isCloudOnly: false, isRunningOnDesktop: false, originalCwd: "" };
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+  }
+
+  private upsertWorkBuddySessionDb(opts: {
+    sessionId: string;
+    cwd: string;
+    title: string;
+    status: "running" | "completed" | "failed";
+    updatedAtMs: number;
+  }): void {
+    const dbPath = path.join(this.workbuddyDir, "workbuddy.db");
+    if (!opts.sessionId || opts.sessionId.startsWith("pending_") || !fs.existsSync(dbPath)) return;
+    const normCwd = (opts.cwd || this.defaultWorkspacePath).trim();
+    const cleanTitle = (opts.title || "WorkBuddy 会话").trim().slice(0, 120);
+    const nowMs = opts.updatedAtMs || Date.now();
+
+    let db: Database | null = null;
+    try {
+      db = new Database(dbPath);
+      db.exec("PRAGMA busy_timeout = 2500;");
+      const cols = new Set(
+        (db.query("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>).map((c) => String(c.name || ""))
+      );
+      if (!cols.has("id") || !cols.has("cwd")) return;
+
+      let resolvedUserId = "local-user";
+      if (cols.has("user_id")) {
+        const uRow = db
+          .query("SELECT user_id FROM sessions WHERE user_id IS NOT NULL AND user_id != '' ORDER BY updated_at DESC LIMIT 1")
+          .get() as { user_id?: string } | null;
+        if (uRow?.user_id) {
+          resolvedUserId = String(uRow.user_id);
+        } else {
+          const userStatePath = path.join(this.workbuddyDir, "user-state.json");
+          if (fs.existsSync(userStatePath)) {
+            try {
+              const us = JSON.parse(fs.readFileSync(userStatePath, "utf8"));
+              if (typeof us?.userId === "string" && us.userId) resolvedUserId = us.userId;
+            } catch {}
+          }
+        }
+      }
+
+      const hasWorkspacesTable = Boolean(
+        db.query("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'workspaces' LIMIT 1").get()
+      );
+
+      db.exec("BEGIN IMMEDIATE;");
+      try {
+        if (hasWorkspacesTable && normCwd) {
+          db.query("INSERT OR REPLACE INTO workspaces (path, last_opened_at) VALUES (?, ?)").run(normCwd, nowMs);
+        }
+
+        const existing = db.query("SELECT id FROM sessions WHERE id = ? LIMIT 1").get(opts.sessionId);
+        if (existing) {
+          const setClauses = ["status = ?"];
+          const args: any[] = [opts.status];
+          if (cols.has("updated_at")) {
+            setClauses.push("updated_at = ?");
+            args.push(nowMs);
+          }
+          if (cols.has("last_activity_at")) {
+            setClauses.push("last_activity_at = ?");
+            args.push(nowMs);
+          }
+          if (cols.has("title") && cleanTitle) {
+            setClauses.push("title = CASE WHEN COALESCE(title, '') = '' THEN ? ELSE title END");
+            args.push(cleanTitle);
+          }
+          args.push(opts.sessionId);
+          db.query(`UPDATE sessions SET ${setClauses.join(", ")} WHERE id = ?`).run(...args);
+        } else {
+          const insertMap: Array<[string, any]> = [
+            ["id", opts.sessionId],
+            ["cwd", normCwd],
+          ];
+          if (cols.has("user_id")) insertMap.push(["user_id", resolvedUserId]);
+          if (cols.has("title")) insertMap.push(["title", cleanTitle]);
+          if (cols.has("status")) insertMap.push(["status", opts.status]);
+          if (cols.has("created_at")) insertMap.push(["created_at", nowMs]);
+          if (cols.has("updated_at")) insertMap.push(["updated_at", nowMs]);
+          if (cols.has("last_activity_at")) insertMap.push(["last_activity_at", nowMs]);
+          if (cols.has("source_mode")) insertMap.push(["source_mode", "craft"]);
+          if (cols.has("mode")) insertMap.push(["mode", "craft"]);
+          if (cols.has("model")) insertMap.push(["model", "auto"]);
+          if (cols.has("permission_mode")) insertMap.push(["permission_mode", "bypassPermissions"]);
+          if (cols.has("use_sandbox_cli")) insertMap.push(["use_sandbox_cli", 1]);
+          if (cols.has("transport")) insertMap.push(["transport", "local"]);
+          if (cols.has("addon_selection")) {
+            insertMap.push([
+              "addon_selection",
+              JSON.stringify({
+                version: 1,
+                welcomeMode: "working",
+                interactionMode: "craft",
+                permissionMode: "bypassPermissions",
+              }),
+            ]);
+          }
+          if (cols.has("unread")) insertMap.push(["unread", 0]);
+
+          const colNames = insertMap.map(([k]) => k).join(", ");
+          const placeholders = insertMap.map(() => "?").join(", ");
+          const vals = insertMap.map(([, v]) => v);
+          db.query(`INSERT INTO sessions (${colNames}) VALUES (${placeholders})`).run(...vals);
+        }
+        db.exec("COMMIT;");
+      } catch (txErr) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {}
+        throw txErr;
+      }
+    } catch {
+      // ignore concurrent sqlite write lock
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+  }
+
   private scanWorkBuddySessions(limit: number): AgentSessionSummary[] {
     const dbPath = path.join(this.workbuddyDir, "workbuddy.db");
     if (!fs.existsSync(dbPath)) return [];
     let db: Database | null = null;
     try {
-      db = new Database(dbPath, { readonly: true });
+      db = this.openSqliteReadonlyWithWal(dbPath);
+      const cols = new Set(
+        (db.query("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>).map((c) => String(c.name || ""))
+      );
+      const selTransport = cols.has("transport") ? ", transport" : "";
       const rows = db
         .query(
-          `SELECT id, cwd, title, custom_title, status, created_at, updated_at, last_activity_at, model
+          `SELECT id, cwd, title, custom_title, status, created_at, updated_at, last_activity_at, model${selTransport}
            FROM sessions
            WHERE (deleted_at IS NULL OR deleted_at <= 0)
            ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC
@@ -4115,6 +4730,7 @@ export class AgentSessionHub extends EventEmitter {
         updated_at?: number | null;
         last_activity_at?: number | null;
         model?: string | null;
+        transport?: string | null;
       }>;
 
       return rows
@@ -4131,7 +4747,11 @@ export class AgentSessionHub extends EventEmitter {
                   : "idle";
           const tsRaw = Number(r.last_activity_at || r.updated_at || r.created_at || Date.now());
           const updatedAtMs = tsRaw < 1e11 ? tsRaw * 1000 : tsRaw;
-          const ws = String(r.cwd || this.defaultWorkspacePath).trim();
+          const rawCwd = String(r.cwd || "").trim();
+          const rawTransport = String(r.transport || "").trim().toLowerCase();
+          const isCloudOnly =
+            (rawTransport !== "" && rawTransport !== "local") || (!rawCwd && /^\d{15,}$/.test(String(r.id)));
+          const ws = isCloudOnly ? "" : rawCwd || this.defaultWorkspacePath;
           const title = String(r.custom_title || r.title || "WorkBuddy 会话").trim();
           return {
             sessionId: r.id,
@@ -4139,10 +4759,15 @@ export class AgentSessionHub extends EventEmitter {
             origin: "desktop" as const,
             title,
             workspacePath: ws,
+            projectDisplayName: isCloudOnly ? "WorkBuddy 云端" : undefined,
             status: normStatus,
-            lastSummary: r.model ? `模型: ${r.model} · 状态: ${r.status || "idle"}` : title,
+            lastSummary: isCloudOnly
+              ? "☁️ 云端对话（仅支持查看历史，不支持本地 CLI 原位接续）"
+              : r.model
+                ? `模型: ${r.model} · 状态: ${r.status || "idle"}`
+                : title,
             updatedAtMs,
-            canContinue: true,
+            canContinue: !isCloudOnly,
           };
         });
     } catch {
@@ -4288,12 +4913,59 @@ export class AgentSessionHub extends EventEmitter {
     return String(rawModel).trim();
   }
 
+  private isOpenCodeDesktopAppRunning(): boolean {
+    if (this.isDesktopProcessRunningOverride) {
+      return this.isDesktopProcessRunningOverride("opencode");
+    }
+    if (process.platform !== "darwin" || process.env.OMS_TEST_ISOLATION === "1" || this.hasCustomCliSpawner) {
+      return false;
+    }
+    try {
+      const r = spawnSync("pgrep", ["-x", "OpenCode"], { encoding: "utf8", timeout: 800 });
+      return r.status === 0 && (r.stdout || "").trim().length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private ensureOpenCodeWorkspaceRegisteredInDesktop(workspacePath: string): void {
+    const raw = (workspacePath || "").trim();
+    if (!raw || raw === "/") return;
+    const normWs = raw.replace(/\/+$/, "");
+    if (!normWs || !path.isAbsolute(normWs) || this.isOpenCodeDesktopAppRunning()) return;
+    const datPath = path.join(this.opencodeDesktopDir, "opencode.global.dat");
+    if (!fs.existsSync(datPath)) return;
+    try {
+      const outer = JSON.parse(fs.readFileSync(datPath, "utf8")) as Record<string, any>;
+      if (typeof outer?.server !== "string") return;
+      const srv = JSON.parse(outer.server) as Record<string, any>;
+      if (!srv.projects || typeof srv.projects !== "object") {
+        srv.projects = { local: [] };
+      }
+      if (!Array.isArray(srv.projects.local)) {
+        srv.projects.local = [];
+      }
+      const exists = srv.projects.local.some(
+        (p: any) => typeof p?.worktree === "string" && p.worktree.trim().replace(/\/+$/, "") === normWs
+      );
+      if (!exists) {
+        srv.projects.local.unshift({ worktree: normWs, expanded: true });
+        outer.server = JSON.stringify(srv);
+        const tmp = `${datPath}.oms_${process.pid}_${Date.now()}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(outer, null, "\t"), "utf8");
+        fs.renameSync(tmp, datPath);
+      }
+    } catch {
+      // ignore desktop config parse/write race
+    }
+  }
+
   private scanOpenCodeSessions(limit: number): AgentSessionSummary[] {
     const dbPath = path.join(this.opencodeDataDir, "opencode.db");
     if (!fs.existsSync(dbPath)) return [];
     let db: Database | null = null;
     try {
-      db = new Database(dbPath, { readonly: true });
+      db = this.openSqliteReadonlyWithWal(dbPath);
       const rows = db
         .query(
           `SELECT s.id, s.directory, s.title, s.time_updated, s.time_created, s.model, p.worktree, p.name AS project_name
@@ -4318,7 +4990,7 @@ export class AgentSessionHub extends EventEmitter {
         .filter((r) => r && r.id)
         .map((r) => {
           const rawDir = String(r.directory || r.worktree || "").trim();
-          const ws = rawDir && rawDir !== "/" ? rawDir : this.defaultWorkspacePath;
+          const ws = rawDir || this.defaultWorkspacePath;
           const modelLabel = this.parseOpenCodeModelLabel(r.model);
           const updatedAtMs = Number(r.time_updated || r.time_created || Date.now());
           const title = String(r.title || "OpenCode 会话").trim();
@@ -4328,7 +5000,7 @@ export class AgentSessionHub extends EventEmitter {
             origin: "desktop" as const,
             title,
             workspacePath: ws,
-            projectDisplayName: r.project_name || undefined,
+            projectDisplayName: r.project_name || (ws === "/" ? "全局会话" : undefined),
             status: "completed" as const,
             lastSummary: modelLabel ? `模型: ${modelLabel} · ${title}` : title,
             updatedAtMs: updatedAtMs < 1e11 ? updatedAtMs * 1000 : updatedAtMs,
@@ -4351,7 +5023,7 @@ export class AgentSessionHub extends EventEmitter {
     const meta = scanned.find((s) => s.sessionId === sessionId);
     let db: Database | null = null;
     try {
-      db = new Database(dbPath, { readonly: true });
+      db = this.openSqliteReadonlyWithWal(dbPath);
       const sessionRow =
         meta ||
         (() => {
@@ -4366,7 +5038,7 @@ export class AgentSessionHub extends EventEmitter {
             backend: "opencode" as const,
             origin: "desktop" as const,
             title: r.title || "OpenCode 会话",
-            workspacePath: r.directory && r.directory !== "/" ? r.directory : this.defaultWorkspacePath,
+            workspacePath: String(r.directory || "").trim() || this.defaultWorkspacePath,
             status: "completed" as const,
             lastSummary: r.title || "",
             updatedAtMs: r.time_updated || Date.now(),
@@ -4544,13 +5216,128 @@ export class AgentSessionHub extends EventEmitter {
     return trimmed.replace(/\s+/g, " ").trim();
   }
 
-  private resolveWorkspace(candidate?: string): string {
-    const trimmed = (candidate || "").trim();
-    if (trimmed) {
-      const expanded = trimmed.startsWith("~/") ? path.join(os.homedir(), trimmed.slice(2)) : trimmed;
-      if (fs.existsSync(expanded)) return expanded;
+  public resolveWorkspace(candidate?: string): string {
+    const fallback =
+      this.defaultWorkspacePath && fs.existsSync(this.defaultWorkspacePath)
+        ? path.resolve(this.defaultWorkspacePath)
+        : process.cwd();
+    const rawTrimmed = (candidate || "").trim();
+    const trimmed = rawTrimmed === "/" ? "/" : rawTrimmed.replace(/\/+$/, "");
+    if (!trimmed) return fallback;
+
+    const expanded = trimmed.startsWith("~/")
+      ? path.join(os.homedir(), trimmed.slice(2))
+      : trimmed === "~"
+        ? os.homedir()
+        : trimmed;
+    try {
+      if (fs.existsSync(expanded)) {
+        const st = fs.statSync(expanded);
+        return st.isDirectory() ? path.resolve(expanded) : path.dirname(path.resolve(expanded));
+      }
+    } catch {
+      // fall through to project key / alias resolution
     }
-    return this.defaultWorkspacePath;
+
+    const norm = (s: string) => s.trim().toLowerCase().replace(/[-\s]+/g, "_");
+    const rawQuery = norm(trimmed);
+    const baseQuery = norm(path.basename(expanded));
+    const aliasTokens = new Set<string>([rawQuery, baseQuery].filter(Boolean));
+
+    // Built-in OMS aliases + persisted routing_policy.json project binding aliases
+    const builtinOmsAliases = new Set(["oms", "青简", "咫尺", "onemorestep", "one_more_step"]);
+    if (builtinOmsAliases.has(rawQuery) || builtinOmsAliases.has(baseQuery)) {
+      aliasTokens.add("one_more_step");
+    }
+    try {
+      const policyFile = path.join(this.omsHomeDir, "routing_policy.json");
+      if (fs.existsSync(policyFile)) {
+        const parsed = JSON.parse(fs.readFileSync(policyFile, "utf8")) as {
+          projectBindings?: Array<{ projectKey?: string; aliases?: string[] }>;
+        };
+        for (const b of parsed.projectBindings || []) {
+          const nk = norm(String(b.projectKey || ""));
+          if (!nk) continue;
+          const bTokens = new Set<string>([nk, ...(Array.isArray(b.aliases) ? b.aliases.map((a) => norm(String(a || ""))) : [])]);
+          if (Array.from(aliasTokens).some((t) => bTokens.has(t))) {
+            if (String(b.projectKey || "").startsWith("/") && fs.existsSync(String(b.projectKey))) {
+              return path.resolve(String(b.projectKey));
+            }
+            aliasTokens.add(nk);
+          }
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+
+    // 1. Check defaultWorkspacePath & its sibling directories (e.g. `~/x_project/<projectKey>`)
+    const candidateDirs: Array<{ dir: string; label: string }> = [];
+    const pushDir = (dir: string, label?: string) => {
+      try {
+        if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return;
+        const abs = path.resolve(dir);
+        candidateDirs.push({ dir: abs, label: label || path.basename(abs) });
+      } catch {
+        // ignore
+      }
+    };
+
+    pushDir(fallback);
+    const parentOfDefault = path.dirname(fallback);
+    for (const tok of aliasTokens) {
+      pushDir(path.join(parentOfDefault, tok));
+    }
+    try {
+      if (fs.existsSync(parentOfDefault)) {
+        for (const entry of fs.readdirSync(parentOfDefault, { withFileTypes: true })) {
+          if (entry.isDirectory() && !entry.name.startsWith(".")) {
+            pushDir(path.join(parentOfDefault, entry.name), entry.name);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // 2. Include standard Mac workspace roots when not in isolated test mode
+    if (process.env.OMS_TEST_ISOLATION !== "1") {
+      const home = os.homedir();
+      pushDir(path.join(home, "work"), "work");
+      pushDir(path.join(home, "entropy"), "entropy");
+      for (const rootName of ["x_project", "codex"]) {
+        const rootDir = path.join(home, rootName);
+        try {
+          if (!fs.existsSync(rootDir)) continue;
+          for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+            if (entry.isDirectory() && !entry.name.startsWith(".")) {
+              pushDir(path.join(rootDir, entry.name), entry.name);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // Exact normalized basename or label match
+    for (const item of candidateDirs) {
+      const b = norm(path.basename(item.dir));
+      const l = norm(item.label);
+      if (aliasTokens.has(b) || aliasTokens.has(l)) {
+        return item.dir;
+      }
+    }
+
+    // Substring match as secondary fallback for non-empty project queries
+    for (const item of candidateDirs) {
+      const b = norm(path.basename(item.dir));
+      if (b && Array.from(aliasTokens).some((t) => t.length >= 2 && b.includes(t))) {
+        return item.dir;
+      }
+    }
+
+    return fallback;
   }
 
   private loadPersistedTasks(): void {

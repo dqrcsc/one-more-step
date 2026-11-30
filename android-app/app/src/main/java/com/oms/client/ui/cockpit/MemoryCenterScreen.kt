@@ -47,6 +47,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
 import com.oms.client.cockpit.LivingMemoryEntryUi
+import com.oms.client.cockpit.MemoryDimensionUi
 import com.oms.client.ui.theme.OmsCircleIconButton
 import com.oms.client.ui.theme.OmsFeedbackController
 import com.oms.client.ui.theme.OmsIcons
@@ -74,36 +75,51 @@ fun MemoryCenterModal(
     var editingEntry by remember { mutableStateOf<LivingMemoryEntryUi?>(null) }
     var showAddOrEditDialog by remember { mutableStateOf(false) }
     var editorText by remember { mutableStateOf("") }
+    var editorDimension by remember { mutableStateOf(MemoryDimensionUi.WORKFLOW) }
+    var editorPinned by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit, macConnected) {
         coordinator.refreshMemoryCenter()
     }
 
     val allCombined = remember(snapshot) {
-        snapshot.profileEntries + snapshot.workingEntries + snapshot.vaultAnchors
+        snapshot.profileEntries.sortedWith(
+            compareByDescending<LivingMemoryEntryUi> { it.pinned }
+                .thenByDescending { it.confidence }
+                .thenByDescending { it.lastSeenAtMs }
+        ) + snapshot.workingEntries + snapshot.vaultAnchors
     }
     val manualCount = remember(snapshot) {
-        snapshot.profileEntries.count { it.source == "manual" }
+        snapshot.profileEntries.count { it.source == "manual" || it.source == "explicit_tool" }
     }
     val autoDialogueCount = remember(snapshot) {
-        snapshot.profileEntries.count { it.source == "auto" } + snapshot.workingEntries.size
+        snapshot.profileEntries.count { it.source == "auto" || it.source == "behavior" } + snapshot.workingEntries.size
     }
     val vaultCount = snapshot.vaultAnchors.size
+    val pinnedCount = remember(snapshot) {
+        snapshot.profileEntries.count { it.pinned }
+    }
 
     val filteredList = remember(allCombined, filterTab, searchQuery) {
         val q = searchQuery.trim().lowercase(Locale.ROOT)
         allCombined.filter { item ->
             val matchFilter = when (filterTab) {
-                "MANUAL" -> item.source == "manual"
-                "AUTO" -> item.source == "auto" && item.category != "vault"
+                "PINNED" -> item.category == "profile" && item.pinned
+                "MANUAL" -> item.source == "manual" || item.source == "explicit_tool"
+                "AUTO" -> (item.source == "auto" || item.source == "behavior") && item.category != "vault"
                 "WORKING" -> item.category == "working"
                 "VAULT" -> item.category == "vault"
+                "DIM_identity", "DIM_style", "DIM_workflow", "DIM_projects", "DIM_habits", "DIM_people" -> {
+                    val targetDim = filterTab.removePrefix("DIM_")
+                    item.category == "profile" && MemoryDimensionUi.fromKey(item.dimension, item.text).key == targetDim
+                }
                 else -> true
             }
             if (!matchFilter) return@filter false
             if (q.isEmpty()) return@filter true
             item.text.lowercase(Locale.ROOT).contains(q) ||
-                item.originDetail.lowercase(Locale.ROOT).contains(q)
+                item.originDetail.lowercase(Locale.ROOT).contains(q) ||
+                MemoryDimensionUi.fromKey(item.dimension, item.text).label.contains(q)
         }
     }
 
@@ -167,6 +183,8 @@ fun MemoryCenterModal(
                         onClick = {
                             editingEntry = null
                             editorText = ""
+                            editorDimension = MemoryDimensionUi.WORKFLOW
+                            editorPinned = true
                             showAddOrEditDialog = true
                         }
                     )
@@ -248,7 +266,7 @@ fun MemoryCenterModal(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Filter Strip
+            // Filter Strip (Sources + 6 Structured Dimensions)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -257,8 +275,13 @@ fun MemoryCenterModal(
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 OmsTogglePill("全部 (${allCombined.size})", filterTab == "ALL", onClick = { filterTab = "ALL" })
-                OmsTogglePill("手动添加 ($manualCount)", filterTab == "MANUAL", onClick = { filterTab = "MANUAL" })
-                OmsTogglePill("对话自动提取 ($autoDialogueCount)", filterTab == "AUTO", onClick = { filterTab = "AUTO" })
+                if (pinnedCount > 0) {
+                    OmsTogglePill("核心置顶 ($pinnedCount)", filterTab == "PINNED", onClick = { filterTab = "PINNED" })
+                }
+                MemoryDimensionUi.entries.forEach { dim ->
+                    val cnt = snapshot.profileEntries.count { MemoryDimensionUi.fromKey(it.dimension, it.text) == dim }
+                    OmsTogglePill("${dim.label} ($cnt)", filterTab == "DIM_${dim.key}", onClick = { filterTab = "DIM_${dim.key}" })
+                }
                 OmsTogglePill("近期焦点 (${snapshot.workingEntries.size})", filterTab == "WORKING", onClick = { filterTab = "WORKING" })
                 OmsTogglePill("知识库 ($vaultCount)", filterTab == "VAULT", onClick = { filterTab = "VAULT" })
             }
@@ -298,13 +321,24 @@ fun MemoryCenterModal(
                             onEdit = {
                                 editingEntry = entry
                                 editorText = entry.text
+                                editorDimension = MemoryDimensionUi.fromKey(entry.dimension, entry.text)
+                                editorPinned = entry.pinned
                                 showAddOrEditDialog = true
+                            },
+                            onTogglePin = {
+                                coordinator.togglePinMemoryCenterEntry(entry)
+                                OmsFeedbackController.show(
+                                    if (!entry.pinned) "已置顶为核心常驻记忆" else "已取消置顶",
+                                    OmsToastKind.SUCCESS
+                                )
                             },
                             onPromoteToManual = {
                                 coordinator.upsertMemoryCenterEntry(
                                     text = entry.text,
                                     source = "manual",
-                                    originDetail = if (entry.category == "vault") "从知识库固化为常驻记忆" else "从近期焦点固化为常驻记忆"
+                                    originDetail = if (entry.category == "vault") "从知识库固化为常驻记忆" else "从近期焦点固化为常驻记忆",
+                                    dimension = MemoryDimensionUi.infer(entry.text).key,
+                                    pinned = true
                                 )
                                 OmsFeedbackController.show("已固化为常驻手动记忆（永不自动淘汰）", OmsToastKind.SUCCESS)
                             },
@@ -341,11 +375,37 @@ fun MemoryCenterModal(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "手动添加或修改后的记忆会标记为「手动添加」，在非无痕对话中持续生效且永不会被自动淘汰。",
+                        text = "手动添加或修改后的记忆支持按维度归类与置顶，断网时先本地生效、连上 Mac 自动同步。",
                         color = palette.textTertiary,
                         fontSize = 12.sp,
                         lineHeight = 17.5.sp
                     )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MemoryDimensionUi.entries.forEach { dim ->
+                            OmsTogglePill(
+                                label = dim.label,
+                                active = editorDimension == dim,
+                                onClick = { editorDimension = dim }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("核心置顶（优先常驻每次对话上下文）", color = palette.textSecondary, fontSize = 12.sp)
+                        OmsTogglePill(
+                            label = if (editorPinned) "已置顶" else "普通",
+                            active = editorPinned,
+                            onClick = { editorPinned = !editorPinned }
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -380,7 +440,9 @@ fun MemoryCenterModal(
                             id = editingEntry?.id,
                             text = clean,
                             source = "manual",
-                            originDetail = if (editingEntry == null) "手动添加" else "手动编辑"
+                            originDetail = if (editingEntry == null) "手动添加" else "手动编辑",
+                            dimension = editorDimension.key,
+                            pinned = editorPinned
                         )
                         showAddOrEditDialog = false
                         OmsFeedbackController.show("已保存记忆", OmsToastKind.SUCCESS)
@@ -423,29 +485,34 @@ private fun MemoryStatChip(
 private fun MemoryEntryCard(
     entry: LivingMemoryEntryUi,
     onEdit: () -> Unit,
+    onTogglePin: () -> Unit,
     onPromoteToManual: () -> Unit,
     onOpenVaultSource: () -> Unit,
     onForget: () -> Unit
 ) {
     val palette = OmsTheme.colors
-    val isManual = entry.source == "manual"
+    val isManual = entry.source == "manual" || entry.source == "explicit_tool"
     val isVault = entry.category == "vault"
     val isWorking = entry.category == "working"
+    val dimLabel = MemoryDimensionUi.fromKey(entry.dimension, entry.text).label
 
     val badgeText = when {
-        isManual -> "手动添加"
         isVault -> "知识库脉络"
         isWorking -> "近期焦点 · 自动提取"
-        entry.observations > 1 -> "自动提取 · 对话强化 ${entry.observations} 次"
-        else -> "自动提取 · 历史对话"
+        entry.pinned -> "★ $dimLabel · 核心置顶"
+        entry.source == "explicit_tool" -> "$dimLabel · 对话记住"
+        entry.source == "behavior" -> "$dimLabel · 行为沉淀"
+        isManual -> "$dimLabel · 手动添加"
+        entry.observations > 1 -> "$dimLabel · 强化 ${entry.observations} 次"
+        else -> "$dimLabel · 自动提取"
     }
     val badgeBg = when {
-        isManual -> palette.accentSoft
+        entry.pinned || isManual -> palette.accentSoft
         isVault -> palette.subtleSurface
         else -> palette.successSoft
     }
     val badgeFg = when {
-        isManual -> palette.accent
+        entry.pinned || isManual -> palette.accent
         isVault -> palette.textSecondary
         else -> palette.success
     }
@@ -455,6 +522,7 @@ private fun MemoryEntryCard(
 
     OmsSurfaceCard(
         cornerRadius = 15.dp,
+        borderColor = if (entry.pinned) palette.accent.copy(alpha = 0.4f) else palette.hairline,
         contentPadding = PaddingValues(13.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -485,6 +553,14 @@ private fun MemoryEntryCard(
 
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (entry.category == "profile") {
+                    OmsCircleIconButton(
+                        icon = OmsIcons.Pin,
+                        contentDescription = if (entry.pinned) "取消置顶" else "置顶核心记忆",
+                        size = 28.dp,
+                        iconSize = 14.dp,
+                        contentColor = if (entry.pinned) palette.accent else palette.textTertiary,
+                        onClick = onTogglePin
+                    )
                     OmsCircleIconButton(
                         icon = OmsIcons.NewChat,
                         contentDescription = "编辑",

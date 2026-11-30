@@ -511,6 +511,59 @@ fun ChatWorkspaceView(
                 }
             }
 
+            val pendingCrashDiag by coordinator.pendingCrashDiagnosticFlow.collectAsState()
+            AnimatedVisibility(visible = pendingCrashDiag != null) {
+                pendingCrashDiag?.let { crashSnap ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.warning.copy(alpha = 0.12f))
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "🩺 检测到上次异常退出 (${crashSnap.errorType})",
+                                color = palette.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = crashSnap.errorMessage.take(72),
+                                color = palette.textSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OmsSecondaryButton(
+                            label = "交 Antigravity 修",
+                            height = 28.dp,
+                            contentColor = palette.accent,
+                            onClick = {
+                                if (isWorkbenchHome) onEnterChatThread()
+                                coordinator.dispatchDiagnosticToAntigravity(crashSnap) { ok, msg ->
+                                    OmsFeedbackController.show(
+                                        msg,
+                                        if (ok) OmsToastKind.SUCCESS else OmsToastKind.WARNING
+                                    )
+                                }
+                            }
+                        )
+                        OmsCircleIconButton(
+                            icon = OmsIcons.Close,
+                            contentDescription = "忽略",
+                            size = 26.dp,
+                            iconSize = 13.dp,
+                            onClick = { coordinator.dismissPendingCrashDiagnostic() }
+                        )
+                    }
+                }
+            }
+
             // Main Stage: Workbench Home OR Focused Chat Thread
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (isWorkbenchHome && workbenchContent != null) {

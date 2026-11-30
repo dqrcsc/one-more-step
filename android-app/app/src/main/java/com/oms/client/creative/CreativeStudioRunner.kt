@@ -104,6 +104,7 @@ class CreativeStudioRunner(
                 val sem = Semaphore(2)
 
                 // First run all independent shots that aren't READY yet in parallel (max 2 concurrent)
+                val firstShotError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
                 coroutineScope {
                     val deferreds = mutableShots.indices
                         .filter { idx ->
@@ -124,34 +125,48 @@ class CreativeStudioRunner(
                                     }
                                     val shot = mutableShots[idx]
                                     val fullPrompt = buildShotPrompt(current, shot)
-                                    val vidRes = creativeEngine.generateVideoShot(
-                                        prompt = fullPrompt,
-                                        aspectRatio = current.aspectRatio,
-                                        durationSec = shot.durationSec,
-                                        resolution = current.resolution,
-                                        referenceImageUri = uploadedRefUri
-                                    )
-                                    val shotFile = File(studioDir, "${current.projectId}_shot_${shot.shotIndex}_${System.currentTimeMillis()}.mp4")
-                                    shotFile.writeBytes(vidRes.bytes)
-                                    synchronized(mutableShots) {
-                                        mutableShots[idx] = shot.copy(status = "READY", clipLocalPath = shotFile.absolutePath, errorHint = "")
-                                        current = current.copy(
-                                            shots = mutableShots.toList(),
-                                            progressLabel = "已完成 ${mutableShots.count { it.status == "READY" }}/${mutableShots.size} 个分镜…"
+                                    try {
+                                        val vidRes = generateShotWithReferenceFallback(
+                                            prompt = fullPrompt,
+                                            aspectRatio = current.aspectRatio,
+                                            durationSec = shot.durationSec,
+                                            resolution = current.resolution,
+                                            referenceImageUri = uploadedRefUri
                                         )
-                                        updateCardSpecInDb(threadId, messageId, cardId, current.toJson(), "running", current.progressLabel)
+                                        val shotFile = File(studioDir, "${current.projectId}_shot_${shot.shotIndex}_${System.currentTimeMillis()}.mp4")
+                                        shotFile.writeBytes(vidRes.bytes)
+                                        synchronized(mutableShots) {
+                                            mutableShots[idx] = shot.copy(status = "READY", clipLocalPath = shotFile.absolutePath, errorHint = "")
+                                            current = current.copy(
+                                                shots = mutableShots.toList(),
+                                                progressLabel = "已完成 ${mutableShots.count { it.status == "READY" }}/${mutableShots.size} 个分镜…"
+                                            )
+                                            updateCardSpecInDb(threadId, messageId, cardId, current.toJson(), "running", current.progressLabel)
+                                        }
+                                    } catch (shotErr: Throwable) {
+                                        if (shotErr is kotlinx.coroutines.CancellationException) throw shotErr
+                                        firstShotError.compareAndSet(null, shotErr)
+                                        synchronized(mutableShots) {
+                                            mutableShots[idx] = shot.copy(
+                                                status = "FAILED",
+                                                errorHint = shotErr.message?.take(140).orEmpty()
+                                            )
+                                            current = current.copy(shots = mutableShots.toList())
+                                            updateCardSpecInDb(threadId, messageId, cardId, current.toJson(), "running", current.progressLabel)
+                                        }
                                     }
                                 }
                             }
                         }
                     deferreds.awaitAll()
                 }
+                firstShotError.get()?.let { throw it }
 
                 // Next run any `prev_last_frame` chained shots sequentially using the preceding shot's tail frame
                 for (idx in 1 until mutableShots.size) {
                     val shot = mutableShots[idx]
                     if (shot.status == "READY" && File(shot.clipLocalPath).exists()) continue
-                    mutableShots[idx] = shot.copy(status = "GENERATING")
+                    mutableShots[idx] = shot.copy(status = "GENERATING", errorHint = "")
                     current = current.copy(
                         shots = mutableShots.toList(),
                         progressLabel = "正在衔接连续运镜 第 ${shot.shotIndex} 镜…"
@@ -161,25 +176,38 @@ class CreativeStudioRunner(
                     val prevClip = mutableShots[idx - 1].clipLocalPath
                     val tailPng = LocalVideoStitcher.extractLastFramePng(prevClip)
                     val firstFrameUri = tailPng?.let { creativeEngine.uploadReferenceImageForStudio(it, "image/png") }
-                    val vidRes = creativeEngine.generateVideoShot(
-                        prompt = buildShotPrompt(current, shot),
-                        aspectRatio = current.aspectRatio,
-                        durationSec = shot.durationSec.coerceAtMost(10),
-                        resolution = current.resolution,
-                        firstFrameUri = firstFrameUri,
-                        referenceImageUri = if (firstFrameUri == null) uploadedRefUri else null
-                    )
-                    val shotFile = File(studioDir, "${current.projectId}_shot_${shot.shotIndex}_${System.currentTimeMillis()}.mp4")
-                    shotFile.writeBytes(vidRes.bytes)
-                    mutableShots[idx] = shot.copy(status = "READY", clipLocalPath = shotFile.absolutePath, errorHint = "")
+                    try {
+                        val vidRes = generateShotWithReferenceFallback(
+                            prompt = buildShotPrompt(current, shot),
+                            aspectRatio = current.aspectRatio,
+                            durationSec = shot.durationSec.coerceAtMost(10),
+                            resolution = current.resolution,
+                            firstFrameUri = firstFrameUri,
+                            referenceImageUri = if (firstFrameUri == null) uploadedRefUri else null
+                        )
+                        val shotFile = File(studioDir, "${current.projectId}_shot_${shot.shotIndex}_${System.currentTimeMillis()}.mp4")
+                        shotFile.writeBytes(vidRes.bytes)
+                        mutableShots[idx] = shot.copy(status = "READY", clipLocalPath = shotFile.absolutePath, errorHint = "")
+                        current = current.copy(
+                            shots = mutableShots.toList(),
+                            progressLabel = "已完成 ${mutableShots.count { it.status == "READY" }}/${mutableShots.size} 个分镜…"
+                        )
+                        updateCardSpecInDb(threadId, messageId, cardId, current.toJson(), "running", current.progressLabel)
+                    } catch (shotErr: Throwable) {
+                        if (shotErr is kotlinx.coroutines.CancellationException) throw shotErr
+                        mutableShots[idx] = shot.copy(status = "FAILED", errorHint = shotErr.message?.take(140).orEmpty())
+                        current = current.copy(shots = mutableShots.toList())
+                        throw shotErr
+                    }
                 }
 
                 current = current.copy(shots = mutableShots.toList())
                 assembleFinalCutAndPersist(threadId, messageId, cardId, current)
             } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 val errSpec = current.copy(
                     overallStatus = "ERROR",
-                    progressLabel = "摄制中断：${e.message?.take(80) ?: "请检查网络或 Gemini Key"}"
+                    progressLabel = "摄制中断：${e.message?.take(160) ?: "请检查网络或 Gemini Key"}"
                 )
                 updateCardSpecInDb(threadId, messageId, cardId, errSpec.toJson(), "error", errSpec.progressLabel)
             }
@@ -226,7 +254,7 @@ class CreativeStudioRunner(
                         ?.let { creativeEngine.uploadReferenceImageForStudio(it, "image/png") }
                 } else null
 
-                val vidRes = creativeEngine.generateVideoShot(
+                val vidRes = generateShotWithReferenceFallback(
                     prompt = buildShotPrompt(current, targetShot),
                     aspectRatio = current.aspectRatio,
                     durationSec = targetShot.durationSec,
@@ -246,11 +274,12 @@ class CreativeStudioRunner(
                     updateCardSpecInDb(threadId, messageId, cardId, partial.toJson(), "idle", partial.progressLabel)
                 }
             } catch (e: Throwable) {
-                mutableShots[idx] = targetShot.copy(status = "FAILED", errorHint = e.message.orEmpty())
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                mutableShots[idx] = targetShot.copy(status = "FAILED", errorHint = e.message?.take(140).orEmpty())
                 val failed = current.copy(
                     shots = mutableShots.toList(),
                     overallStatus = "ERROR",
-                    progressLabel = "第 $targetShotIndex 镜重拍失败：${e.message?.take(60)}"
+                    progressLabel = "第 $targetShotIndex 镜重拍失败：${e.message?.take(140)}"
                 )
                 updateCardSpecInDb(threadId, messageId, cardId, failed.toJson(), "error", failed.progressLabel)
             }
@@ -263,12 +292,22 @@ class CreativeStudioRunner(
         cardId: String,
         spec: VideoProjectSpec
     ) {
+        val activeTier = transportClient.activeTierFlow.value
+        val totalRawClipBytes = spec.shots.sumOf { s ->
+            val f = File(s.clipLocalPath)
+            if (f.exists()) f.length() else 0L
+        }
+        // Keep base64-encoded RPC request safely under the 16MB OMS secure frame limit and avoid BT_RFCOMM bulk transfer
+        val canUseMacRpcAssembler = activeTier != "DISCONNECTED" &&
+            activeTier != "BT_RFCOMM" &&
+            totalRawClipBytes in 1L..(9L * 1024L * 1024L)
+
         val assembling = spec.copy(
             overallStatus = "ASSEMBLING",
-            progressLabel = if (transportClient.activeTierFlow.value != "DISCONNECTED") {
+            progressLabel = if (canUseMacRpcAssembler) {
                 "正在经 Mac FFmpeg 合成转场、电影字幕与混音…"
             } else {
-                "正在手机本地拼接完整成片…"
+                "正在手机本地无损拼接完整成片…"
             }
         )
         updateCardSpecInDb(threadId, messageId, cardId, assembling.toJson(), "running", assembling.progressLabel)
@@ -276,8 +315,8 @@ class CreativeStudioRunner(
         val finalOutFile = File(studioDir, "${spec.projectId}_final_${System.currentTimeMillis()}.mp4")
         var usedAssembler = "android_media_muxer"
 
-        // Primary Channel: Home Mac `CreativeVideoAssembler` (`ffmpeg`) over LAN or WAN v2
-        if (transportClient.activeTierFlow.value != "DISCONNECTED") {
+        // Primary Channel: Home Mac `CreativeVideoAssembler` (`ffmpeg`) over LAN or WAN v2 when within RPC budget
+        if (canUseMacRpcAssembler) {
             val rpcSucceeded = runCatching {
                 val shotsArr = JSONArray()
                 for (s in spec.shots) {
@@ -296,7 +335,7 @@ class CreativeStudioRunner(
                     .put("shots", shotsArr)
                 if (spec.bgmAudioPath.isNotBlank() && File(spec.bgmAudioPath).exists()) {
                     val bgmBytes = File(spec.bgmAudioPath).readBytes()
-                    if (bgmBytes.size <= 10 * 1024 * 1024) {
+                    if (bgmBytes.size <= 3 * 1024 * 1024 && totalRawClipBytes + bgmBytes.size <= 10L * 1024L * 1024L) {
                         params.put("bgmBase64", Base64.encodeToString(bgmBytes, Base64.NO_WRAP))
                     }
                 }
@@ -313,7 +352,7 @@ class CreativeStudioRunner(
                 LocalVideoStitcher.stitchMp4Clips(spec.shots.map { it.clipLocalPath }, finalOutFile)
             }
         } else {
-            // Offline Fallback Channel: Android local lossless MediaMuxer concatenation
+            // Local Fallback Channel: Android local lossless MediaMuxer concatenation
             LocalVideoStitcher.stitchMp4Clips(spec.shots.map { it.clipLocalPath }, finalOutFile)
         }
 
@@ -427,6 +466,41 @@ class CreativeStudioRunner(
                 )
                 updateCardSpecInDb(threadId, messageId, cardId, errSpec.toJson(), "error", errSpec.progressLabel)
             }
+        }
+    }
+
+    private suspend fun generateShotWithReferenceFallback(
+        prompt: String,
+        aspectRatio: String,
+        durationSec: Int,
+        resolution: String,
+        firstFrameUri: String? = null,
+        referenceImageUri: String? = null
+    ) = try {
+        creativeEngine.generateVideoShot(
+            prompt = prompt,
+            aspectRatio = aspectRatio,
+            durationSec = durationSec,
+            resolution = resolution,
+            firstFrameUri = firstFrameUri,
+            referenceImageUri = referenceImageUri
+        )
+    } catch (err: Throwable) {
+        if (err is kotlinx.coroutines.CancellationException) throw err
+        // If an uploaded reference/first-frame image triggers regional/safety/URI rejection
+        // (e.g., Gemini Omni minor/person upload limits), retry cleanly with pure text prompt
+        // which already embeds the full characterBible & visualStylePrompt.
+        if (!firstFrameUri.isNullOrBlank() || !referenceImageUri.isNullOrBlank()) {
+            creativeEngine.generateVideoShot(
+                prompt = prompt,
+                aspectRatio = aspectRatio,
+                durationSec = durationSec,
+                resolution = resolution,
+                firstFrameUri = null,
+                referenceImageUri = null
+            )
+        } else {
+            throw err
         }
     }
 

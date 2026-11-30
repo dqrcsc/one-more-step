@@ -1363,6 +1363,56 @@ async function main() {
       break;
     }
 
+    case "routing": {
+      const op = (sub || "show").toLowerCase();
+      if (op === "set-default") {
+        const backend = positional[1];
+        if (!backend) throw new Error("Usage: oms routing set-default <agy|codex|workbuddy|opencode>");
+        const res = await ipc.call("agent.routing.set_default", { backend });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (op === "bind-project") {
+        const projectKey = positional[1];
+        const backend = positional[2];
+        if (!projectKey || !backend) {
+          throw new Error("Usage: oms routing bind-project <projectKey> <agy|codex|workbuddy|opencode> [--strict] [--aliases a,b]");
+        }
+        const aliases =
+          typeof flags.aliases === "string"
+            ? flags.aliases.split(",").map((s) => s.trim()).filter(Boolean)
+            : undefined;
+        const res = await ipc.call("agent.routing.bind_project", {
+          projectKey,
+          backend,
+          aliases,
+          strictPin: Boolean(flags.strict),
+          note: typeof flags.note === "string" ? flags.note : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (op === "unbind-project") {
+        const projectKey = positional[1];
+        if (!projectKey) throw new Error("Usage: oms routing unbind-project <projectKey>");
+        const res = await ipc.call("agent.routing.unbind_project", { projectKey });
+        console.log(JSON.stringify(res, null, 2));
+      } else if (op === "set-category") {
+        const category = positional[1];
+        const primary = positional[2];
+        if (!category || !primary) {
+          throw new Error("Usage: oms routing set-category <oms_self_heal|coding_core|coding_parallel_review|office_collab|general> <backend> [--fallback <backend>] [--strict]");
+        }
+        const res = await ipc.call("agent.routing.set_category", {
+          category,
+          primary,
+          fallback: typeof flags.fallback === "string" ? flags.fallback : undefined,
+          strictPin: flags.strict !== undefined ? Boolean(flags.strict) : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        const res = await ipc.call("agent.routing.get", {});
+        console.log(JSON.stringify(res, null, 2));
+      }
+      break;
+    }
+
     case "mac-ctl":
     case "mac-unlock": {
       const op = (sub || "status").toLowerCase();

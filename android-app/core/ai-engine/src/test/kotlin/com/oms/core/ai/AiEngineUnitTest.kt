@@ -551,4 +551,37 @@ class AiEngineUnitTest {
             pool.shutdownNow()
         }
     }
+
+    @Test
+    fun parsesStructuredMemoryEvolutionDeltasAndLegacyFallback() {
+        val dummyEngine = DualLlmEngine({ OkHttpClient() }, EdgeAiRuntimeConfig())
+        val svc = CockpitAiServices({ OkHttpClient() }, dummyEngine)
+
+        val deltaJson = """
+            {
+              "working_memory": ["推进 OMS 路由与记忆 V2 升级"],
+              "deltas": [
+                {"op": "update", "id": "mem_old", "dimension": "workflow", "text": "主力 Agent 切换为 Antigravity"},
+                {"op": "add", "dimension": "habits", "text": "周三晚上尽量不安排会议", "pinned": true},
+                {"op": "forget", "id": "mem_obsolete"}
+              ],
+              "implicit_commitments": [{"title": "测试新版 APK 路由面板", "due": "今晚"}]
+            }
+        """.trimIndent()
+        val parsed = svc.parseMemoryEvolutionJson(deltaJson, listOf("旧焦点"))
+        assertEquals(listOf("推进 OMS 路由与记忆 V2 升级"), parsed.workingMemory)
+        assertEquals(3, parsed.deltas.size)
+        assertEquals("update", parsed.deltas[0].op)
+        assertEquals("mem_old", parsed.deltas[0].id)
+        assertEquals("workflow", parsed.deltas[0].dimension)
+        assertEquals(true, parsed.deltas[1].pinned)
+        assertEquals("forget", parsed.deltas[2].op)
+        assertEquals(1, parsed.implicitCommitments.size)
+
+        val legacyJson = """{"working_memory":["焦点A"],"profile_additions":["回复偏好先给结论"],"implicit_commitments":[]}"""
+        val legacyParsed = svc.parseMemoryEvolutionJson(legacyJson, emptyList())
+        assertEquals(1, legacyParsed.deltas.size)
+        assertEquals("add", legacyParsed.deltas[0].op)
+        assertEquals("回复偏好先给结论", legacyParsed.deltas[0].text)
+    }
 }

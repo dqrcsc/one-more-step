@@ -15,12 +15,12 @@ services:
     restart: unless-stopped
     mem_limit: 96m
     networks:
-      - health-api-net
+      - cloud-ingress
 
 volumes:
   oms-wan-relay-data:
 
 networks:
-  health-api-net:
+  cloud-ingress:
     external: true
-    name: health-api-net
+    name: cloud-ingress

@@ -685,18 +685,40 @@ export interface SecretaryNudgeItem {
   actionPayload: string;
 }
 
-export type LivingMemorySource = "manual" | "auto";
+export type LivingMemorySource = "manual" | "auto" | "explicit_tool" | "behavior";
 export type LivingMemoryCategory = "profile" | "working" | "vault";
+export type MemoryDimension =
+  | "identity"
+  | "style"
+  | "workflow"
+  | "projects"
+  | "habits"
+  | "people";
 
 export interface LivingMemoryEntry {
   id: string;
   text: string;
   source: LivingMemorySource;
   category: LivingMemoryCategory;
+  dimension?: MemoryDimension;
+  confidence?: number;
+  pinned?: boolean;
+  supersededFromId?: string;
   originDetail?: string;
   observations: number;
   createdAtMs: number;
   lastSeenAtMs: number;
+}
+
+export interface MemoryDeltaOp {
+  op: "add" | "update" | "reinforce" | "forget";
+  id?: string;
+  text?: string;
+  dimension?: MemoryDimension;
+  confidence?: number;
+  pinned?: boolean;
+  source?: LivingMemorySource;
+  originDetail?: string;
 }
 
 export interface MemoryCenterSnapshot {
@@ -713,6 +735,7 @@ export interface SecretaryBriefSnapshot {
   headline: string;
   profileItems: string[];
   profileEntries?: LivingMemoryEntry[];
+  desktopFocusItems?: string[];
   openLoops: SecretaryCommitmentItem[];
   nudges: SecretaryNudgeItem[];
   recentChisuCount: number;
@@ -725,6 +748,40 @@ export interface SecretaryBriefSnapshot {
  * Milestone 3 (v2.0+): Mac Heavy-Brain Hub (Codex, Antigravity, WorkBuddy & OpenCode)
  */
 export type AgentBackendType = "codex" | "agy" | "workbuddy" | "opencode";
+
+export type AgentTaskCategory =
+  | "oms_self_heal"
+  | "coding_core"
+  | "coding_parallel_review"
+  | "office_collab"
+  | "general";
+
+export type QuotaFallbackMode = "ask_before_fallback" | "auto" | "off";
+
+export interface AgentCategoryRule {
+  primary: AgentBackendType;
+  fallback?: AgentBackendType;
+  strictPin: boolean;
+}
+
+export interface AgentProjectBinding {
+  projectKey: string;
+  aliases: string[];
+  backend: AgentBackendType;
+  strictPin: boolean;
+  note?: string;
+}
+
+export interface AgentRoutingPolicy {
+  version: 1;
+  defaultBackend: AgentBackendType;
+  enabledBackends: AgentBackendType[];
+  quotaFallbackMode: QuotaFallbackMode;
+  lowQuotaThresholdPercent: number;
+  categoryRules: Record<AgentTaskCategory, AgentCategoryRule>;
+  projectBindings: AgentProjectBinding[];
+  updatedAtMs: number;
+}
 
 export interface AgentSessionSummary {
   sessionId: string;

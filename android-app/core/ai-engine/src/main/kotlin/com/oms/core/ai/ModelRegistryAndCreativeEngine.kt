@@ -523,8 +523,24 @@ class CreativeMediaEngine(
                     }
                 }
             }
-            uri.takeIf { it.isNotBlank() && state != "FAILED" }
+            uri.takeIf { it.isNotBlank() && state != "FAILED" }?.let { normalizeGeminiFileUri(it) }
         }.getOrNull()
+    }
+
+    internal fun extractGeminiFileId(rawUri: String): String? {
+        val cleaned = rawUri.trim().substringBefore('?')
+        val match = Regex("""(?:^|/)files/([A-Za-z0-9._-]+)""").find(cleaned) ?: return null
+        return match.groupValues[1].substringBefore(':')
+    }
+
+    internal fun normalizeGeminiFileUri(rawUri: String): String {
+        val cleaned = rawUri.trim().substringBefore('?')
+        val fileId = extractGeminiFileId(cleaned)
+        return if (!fileId.isNullOrBlank()) {
+            "https://generativelanguage.googleapis.com/files/$fileId"
+        } else {
+            cleaned
+        }
     }
 
     /**
@@ -629,12 +645,24 @@ class CreativeMediaEngine(
                 val inputParts = ArrayList<Map<String, Any?>>()
                 var enrichedPrompt = prompt.trim()
                 if (!firstFrameUri.isNullOrBlank()) {
-                    inputParts.add(linkedMapOf("type" to "image", "uri" to firstFrameUri, "mime_type" to "image/png"))
+                    inputParts.add(
+                        linkedMapOf(
+                            "type" to "image",
+                            "uri" to normalizeGeminiFileUri(firstFrameUri),
+                            "mime_type" to "image/png"
+                        )
+                    )
                     if (!enrichedPrompt.lowercase().contains("starting frame")) {
                         enrichedPrompt = "$enrichedPrompt. Use this image as the starting frame."
                     }
                 } else if (!referenceImageUri.isNullOrBlank()) {
-                    inputParts.add(linkedMapOf("type" to "image", "uri" to referenceImageUri, "mime_type" to "image/png"))
+                    inputParts.add(
+                        linkedMapOf(
+                            "type" to "image",
+                            "uri" to normalizeGeminiFileUri(referenceImageUri),
+                            "mime_type" to "image/png"
+                        )
+                    )
                     if (!enrichedPrompt.lowercase().contains("reference image")) {
                         enrichedPrompt = "$enrichedPrompt. Maintain consistent character appearance and visual style from the reference image."
                     }
@@ -643,6 +671,7 @@ class CreativeMediaEngine(
                 createBody["input"] = inputParts
                 createBody["response_format"] = linkedMapOf(
                     "type" to "video",
+                    "delivery" to "uri",
                     "aspect_ratio" to videoAspectRatio,
                     "duration" to "${videoDurationSec.coerceIn(3, 15)}s",
                     "resolution" to videoResolution
@@ -654,7 +683,7 @@ class CreativeMediaEngine(
             }
             else -> {
                 createBody["input"] = prompt
-                createBody["response_modality_set"] = linkedMapOf("modalities" to listOf("image", "text"))
+                createBody["response_format"] = linkedMapOf("type" to "image")
             }
         }
 
@@ -683,9 +712,10 @@ class CreativeMediaEngine(
         var pollCount = 0
         while (interactionId.isNotBlank() && pollCount < 60) {
             val status = interactionObj["status"]?.toString().orEmpty().lowercase()
-            if (status in setOf("completed", "succeeded", "done") || status.isEmpty()) break
+            if (status in setOf("completed", "succeeded", "done", "incomplete") || status.isEmpty()) break
             if (status in setOf("failed", "cancelled", "error")) {
-                throw IOException("Gemini 创作任务失败 ($status): ${interactionObj["error"] ?: ""}")
+                val errDetail = formatInteractionError(interactionObj["error"])
+                throw IOException("Gemini 创作任务失败 ($status)${if (errDetail.isNotBlank()) ": $errDetail" else ""}")
             }
             // If unary response already embedded steps/outputs media, extract immediately without extra polling
             if (extractMediaFromInteraction(interactionObj, client, provider.apiKey, hostRoot, expectedKind) != null) {
@@ -719,11 +749,53 @@ class CreativeMediaEngine(
         if (expectedKind == "image") {
             return generateGeminiClassicImageFallback(provider, cleanModelId, prompt)
         }
-        throw IOException("Gemini 未返回可解码的 $expectedKind 媒体数据")
+        val finalStatus = interactionObj["status"]?.toString().orEmpty()
+        val errDetail = formatInteractionError(interactionObj["error"])
+        val refusalText = extractTextFromInteraction(interactionObj).take(140)
+        val extraHint = listOfNotNull(
+            finalStatus.takeIf { it.isNotBlank() }?.let { "status=$it" },
+            errDetail.takeIf { it.isNotBlank() },
+            refusalText.takeIf { it.isNotBlank() }
+        ).joinToString(" | ")
+        throw IOException(
+            if (extraHint.isNotBlank()) "Gemini 未返回可解码的 $expectedKind 媒体数据 ($extraHint)"
+            else "Gemini 未返回可解码的 $expectedKind 媒体数据"
+        )
+    }
+
+    private fun formatInteractionError(rawErr: Any?): String = when (rawErr) {
+        null -> ""
+        is Map<*, *> -> listOfNotNull(
+            rawErr["code"]?.toString()?.takeIf { it.isNotBlank() },
+            rawErr["message"]?.toString()?.takeIf { it.isNotBlank() }
+        ).joinToString(": ").take(160)
+        else -> rawErr.toString().take(160)
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun extractMediaFromInteraction(
+    private fun extractTextFromInteraction(obj: Map<String, Any?>): String {
+        val sb = StringBuilder()
+        val steps = (obj["steps"] as? List<*>) ?: (obj["outputs"] as? List<*>) ?: emptyList<Any?>()
+        for (st in steps) {
+            val sm = st as? Map<String, Any?> ?: continue
+            if (sm["type"]?.toString() == "thought") continue
+            val contentList = (sm["content"] as? List<*>) ?: listOf(sm)
+            for (c in contentList) {
+                val cm = c as? Map<String, Any?> ?: continue
+                if (cm["type"]?.toString()?.lowercase() == "text") {
+                    val t = cm["text"]?.toString()?.trim().orEmpty()
+                    if (t.isNotEmpty()) {
+                        if (sb.isNotEmpty()) sb.append(' ')
+                        sb.append(t)
+                    }
+                }
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun extractMediaFromInteraction(
         obj: Map<String, Any?>,
         client: OkHttpClient,
         apiKey: String,
@@ -732,7 +804,10 @@ class CreativeMediaEngine(
     ): Triple<String, ByteArray, String>? {
         val textSb = StringBuilder()
         var foundMedia: Pair<String, ByteArray>? = null
-        val steps = (obj["steps"] as? List<*>) ?: (obj["outputs"] as? List<*>) ?: emptyList<Any?>()
+        val steps = ArrayList<Any?>()
+        ((obj["steps"] as? List<*>) ?: (obj["outputs"] as? List<*>) ?: emptyList<Any?>()).let(steps::addAll)
+        (obj["output_video"] as? Map<*, *>)?.let { steps.add(it) }
+        (obj["output_audio"] as? Map<*, *>)?.let { steps.add(it) }
         for (st in steps) {
             val sm = st as? Map<String, Any?> ?: continue
             val stepType = sm["type"]?.toString().orEmpty()
@@ -777,16 +852,26 @@ class CreativeMediaEngine(
 
                 val fileUri = (cm["uri"] ?: cm["file_uri"] ?: (cm["file_data"] as? Map<*, *>)?.get("file_uri"))?.toString().orEmpty()
                 if (fileUri.isNotBlank()) {
-                    val dlUrl = when {
-                        fileUri.contains("alt=media") -> fileUri
-                        fileUri.startsWith("https://generativelanguage.googleapis.com/") && fileUri.contains("/files/") ->
-                            if (fileUri.contains(":download")) "$fileUri?alt=media" else "${fileUri.trimEnd('/')}:download?alt=media"
-                        fileUri.startsWith("http") -> fileUri
-                        else -> "$hostRoot/v1beta/${fileUri.trimStart('/')}:download?alt=media"
+                    val fileId = extractGeminiFileId(fileUri)
+                    val dlUrl = if (!fileId.isNullOrBlank()) {
+                        waitForGeminiFileActive(client, apiKey, hostRoot, fileId)
+                        "$hostRoot/v1beta/files/$fileId:download?alt=media"
+                    } else if (fileUri.contains("alt=media") || fileUri.startsWith("http")) {
+                        fileUri
+                    } else {
+                        "$hostRoot/v1beta/${fileUri.trimStart('/')}:download?alt=media"
                     }
                     val bytes = client.newCall(
                         Request.Builder().url(dlUrl).header("x-goog-api-key", apiKey).get().build()
-                    ).execute().use { r -> if (r.isSuccessful) r.body?.bytes() else null }
+                    ).execute().use { r ->
+                        if (!r.isSuccessful) {
+                            val errBody = r.body?.string().orEmpty()
+                            throw IOException(
+                                "下载生成媒体失败 " + ModelCatalogRegistry.formatProviderHttpError("Gemini", r.code, errBody)
+                            )
+                        }
+                        r.body?.bytes()
+                    }
                     if (bytes != null && bytes.isNotEmpty()) {
                         val fallbackMime = when {
                             inferredMime.isNotBlank() -> inferredMime
@@ -800,6 +885,37 @@ class CreativeMediaEngine(
             }
         }
         return foundMedia?.let { (m, b) -> Triple(m, b, textSb.toString().trim()) }
+    }
+
+    private suspend fun waitForGeminiFileActive(
+        client: OkHttpClient,
+        apiKey: String,
+        hostRoot: String,
+        fileId: String
+    ) {
+        val statusUrl = "$hostRoot/v1beta/files/$fileId"
+        for (attempt in 0 until 30) {
+            val statusReq = Request.Builder()
+                .url(statusUrl)
+                .header("x-goog-api-key", apiKey)
+                .get()
+                .build()
+            val state = runCatching {
+                client.newCall(statusReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use ""
+                    val parsed = MiniJson.parseObject(resp.body?.string().orEmpty())
+                    @Suppress("UNCHECKED_CAST")
+                    val fobj = (parsed["file"] as? Map<String, Any?>) ?: parsed
+                    fobj["state"]?.toString().orEmpty().uppercase()
+                }
+            }.getOrDefault("")
+
+            when (state) {
+                "", "ACTIVE" -> return
+                "FAILED" -> throw IOException("Gemini 媒体文件处理失败 (files/$fileId)")
+                else -> if (attempt < 29) delay(2000L)
+            }
+        }
     }
 
     @Suppress("UNCHECKED_CAST")

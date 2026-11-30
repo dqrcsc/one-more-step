@@ -63,7 +63,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oms.client.OmsApplication
+import com.oms.client.cockpit.AgentCategoryRule
+import com.oms.client.cockpit.AgentProjectBinding
+import com.oms.client.cockpit.AgentRoutingPolicy
+import com.oms.client.cockpit.AgentTaskCategory
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
+import com.oms.client.cockpit.QuotaFallbackMode
 import com.oms.client.otp.OtpMatch
 import com.oms.client.transport.OtaUiState
 import com.oms.client.ui.theme.OmsAppearanceMode
@@ -599,6 +604,10 @@ private fun AiModelMatrixSettingsPane(coordinator: CockpitRuntimeCoordinator) {
             }
         }
 
+        item(key = "settings_agent_routing_policy") {
+            AgentRoutingPolicySettingsCard(coordinator = coordinator)
+        }
+
         item {
             OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text("双擎全场景模型分配", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
@@ -639,6 +648,271 @@ private fun AiModelMatrixSettingsPane(coordinator: CockpitRuntimeCoordinator) {
                 options = options,
                 onSelect = { chosenKey -> coordinator.setModelRoleSelection(category, chosenKey) }
             )
+        }
+    }
+}
+
+@Composable
+private fun AgentRoutingPolicySettingsCard(coordinator: CockpitRuntimeCoordinator) {
+    val palette = OmsTheme.colors
+    val policy by coordinator.routingPolicyFlow.collectAsState()
+    var showAddBindingDialog by remember { mutableStateOf(false) }
+    var newProjectKey by remember { mutableStateOf("") }
+    var newProjectAliases by remember { mutableStateOf("") }
+    var newProjectBackend by remember { mutableStateOf("agy") }
+    var newProjectStrict by remember { mutableStateOf(false) }
+
+    if (showAddBindingDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddBindingDialog = false },
+            containerColor = palette.composer,
+            title = { Text("新增项目路由绑定", color = palette.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("项目目录名（如 cad / one_more_step）", color = palette.textTertiary, fontSize = 11.5.sp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.subtleSurface)
+                            .border(0.6.dp, palette.hairline, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 9.dp)
+                    ) {
+                        BasicTextField(
+                            value = newProjectKey,
+                            onValueChange = { newProjectKey = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = palette.textPrimary, fontSize = 13.5.sp),
+                            cursorBrush = SolidColor(palette.accent),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text("自然语言别名（逗号分隔，可选）", color = palette.textTertiary, fontSize = 11.5.sp)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.subtleSurface)
+                            .border(0.6.dp, palette.hairline, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 9.dp)
+                    ) {
+                        BasicTextField(
+                            value = newProjectAliases,
+                            onValueChange = { newProjectAliases = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = palette.textPrimary, fontSize = 13.sp),
+                            cursorBrush = SolidColor(palette.accent),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text("指定 Agent", color = palette.textTertiary, fontSize = 11.5.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        AgentRoutingPolicy.ALL_BACKENDS.forEach { b ->
+                            val selected = newProjectBackend == b
+                            OmsSecondaryButton(
+                                label = when (b) {
+                                    "agy" -> "AGY"
+                                    "codex" -> "Codex"
+                                    "workbuddy" -> "WB"
+                                    else -> "OC"
+                                },
+                                height = 30.dp,
+                                contentColor = if (selected) palette.accent else palette.textSecondary,
+                                modifier = Modifier.weight(1f),
+                                onClick = { newProjectBackend = b }
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("硬锁（配额紧张时不自动切备用）", color = palette.textSecondary, fontSize = 12.sp)
+                        Switch(checked = newProjectStrict, onCheckedChange = { newProjectStrict = it })
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val key = newProjectKey.trim()
+                    if (key.isNotEmpty()) {
+                        val aliases = newProjectAliases.split(",", "，").map { it.trim() }.filter { it.isNotEmpty() }
+                        val nextBinding = AgentProjectBinding(
+                            projectKey = key,
+                            aliases = aliases,
+                            backend = newProjectBackend,
+                            strictPin = newProjectStrict
+                        )
+                        val others = policy.projectBindings.filterNot { it.projectKey.equals(key, ignoreCase = true) }
+                        coordinator.saveRoutingPolicy(policy.copy(projectBindings = listOf(nextBinding) + others))
+                        OmsFeedbackController.show("已绑定 $key → ${AgentRoutingPolicy.backendDisplayLabel(newProjectBackend)}", OmsToastKind.SUCCESS)
+                        newProjectKey = ""
+                        newProjectAliases = ""
+                        showAddBindingDialog = false
+                    }
+                }) { Text("保存", color = palette.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddBindingDialog = false }) { Text("取消", color = palette.textTertiary) }
+            }
+        )
+    }
+
+    OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Mac 多智能体可配置路由", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text("自动识别任务归属并派发，与 Mac 双向同步", color = palette.textTertiary, fontSize = 11.5.sp)
+                }
+                OmsSecondaryButton(
+                    label = "绑定项目",
+                    icon = OmsIcons.Plus,
+                    height = 30.dp,
+                    onClick = { showAddBindingDialog = true }
+                )
+            }
+
+            // Default Primary Agent
+            Text("默认主力 Agent", color = palette.textTertiary, fontSize = 11.5.sp)
+            OmsSlidingSegmentedBar(
+                items = listOf(
+                    OmsSegmentItem("agy", "Antigravity"),
+                    OmsSegmentItem("codex", "Codex"),
+                    OmsSegmentItem("workbuddy", "WorkBuddy"),
+                    OmsSegmentItem("opencode", "OpenCode")
+                ),
+                selected = policy.defaultBackend,
+                onSelect = { chosen ->
+                    coordinator.vibrateTick()
+                    coordinator.saveRoutingPolicy(policy.copy(defaultBackend = chosen))
+                },
+                height = 34.dp,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            // Quota Fallback Strategy
+            Text("配额低时兜底策略（阈值 ${policy.lowQuotaThresholdPercent}%）", color = palette.textTertiary, fontSize = 11.5.sp)
+            OmsSlidingSegmentedBar(
+                items = listOf(
+                    OmsSegmentItem(QuotaFallbackMode.ASK_BEFORE_FALLBACK, "提醒"),
+                    OmsSegmentItem(QuotaFallbackMode.AUTO, "自动切备用"),
+                    OmsSegmentItem(QuotaFallbackMode.OFF, "关闭")
+                ),
+                selected = policy.quotaFallbackMode,
+                onSelect = { chosen ->
+                    coordinator.vibrateTick()
+                    coordinator.saveRoutingPolicy(policy.copy(quotaFallbackMode = chosen))
+                },
+                height = 32.dp,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            // Category Rules
+            Text("任务类型默认分工（点击切换主 Agent）", color = palette.textTertiary, fontSize = 11.5.sp)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                AgentTaskCategory.entries.forEach { cat ->
+                    val rule = policy.categoryRules[cat] ?: AgentRoutingPolicy.defaultCategoryRules()[cat]!!
+                    var catExpanded by remember(cat.key) { mutableStateOf(false) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(palette.subtleSurface)
+                            .border(0.6.dp, palette.hairline, RoundedCornerShape(11.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(cat.label, color = palette.textPrimary, fontSize = 12.8.sp, fontWeight = FontWeight.Medium)
+                            val metaText = buildString {
+                                if (!rule.fallback.isNullOrBlank()) append("备用 ${AgentRoutingPolicy.backendDisplayLabel(rule.fallback)}")
+                                if (rule.strictPin) append(if (isNotEmpty()) " · 硬锁" else "硬锁")
+                            }
+                            if (metaText.isNotBlank()) {
+                                Text(metaText, color = palette.textTertiary, fontSize = 10.5.sp)
+                            }
+                        }
+                        Box {
+                            OmsSecondaryButton(
+                                label = AgentRoutingPolicy.backendDisplayLabel(rule.primary),
+                                height = 28.dp,
+                                contentColor = palette.accent,
+                                onClick = { catExpanded = true }
+                            )
+                            DropdownMenu(
+                                expanded = catExpanded,
+                                onDismissRequest = { catExpanded = false },
+                                modifier = Modifier.background(palette.composer)
+                            ) {
+                                AgentRoutingPolicy.ALL_BACKENDS.forEach { b ->
+                                    DropdownMenuItem(
+                                        text = { Text(AgentRoutingPolicy.backendDisplayLabel(b), color = palette.textPrimary, fontSize = 13.sp) },
+                                        onClick = {
+                                            catExpanded = false
+                                            val nextCats = policy.categoryRules.toMutableMap()
+                                            nextCats[cat] = AgentCategoryRule(
+                                                primary = b,
+                                                fallback = rule.fallback?.takeIf { it != b },
+                                                strictPin = rule.strictPin
+                                            )
+                                            coordinator.saveRoutingPolicy(policy.copy(categoryRules = nextCats))
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Project Bindings
+            if (policy.projectBindings.isNotEmpty()) {
+                Text("项目目录绑定", color = palette.textTertiary, fontSize = 11.5.sp)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    policy.projectBindings.forEach { b ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(palette.subtleSurface)
+                                .border(0.6.dp, palette.hairline, RoundedCornerShape(11.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${b.projectKey} → ${AgentRoutingPolicy.backendDisplayLabel(b.backend)}" + if (b.strictPin) " (硬锁)" else "",
+                                    color = palette.textPrimary,
+                                    fontSize = 12.8.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (b.aliases.isNotEmpty()) {
+                                    Text("别名：${b.aliases.joinToString(" / ")}", color = palette.textTertiary, fontSize = 10.5.sp)
+                                }
+                            }
+                            OmsCircleIconButton(
+                                icon = OmsIcons.Close,
+                                contentDescription = "移除绑定",
+                                size = 26.dp,
+                                iconSize = 13.dp,
+                                onClick = {
+                                    coordinator.saveRoutingPolicy(
+                                        policy.copy(projectBindings = policy.projectBindings.filterNot { it.projectKey == b.projectKey })
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

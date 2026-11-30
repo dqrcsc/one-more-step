@@ -4,6 +4,7 @@ import android.app.Application
 import com.oms.client.capability.NotificationExecutor
 import com.oms.client.cockpit.ChatMemoryRepository
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
+import com.oms.client.cockpit.OmsDiagnosticRecorder
 import com.oms.client.data.StreamRepository
 import com.oms.client.edge.EdgeSecureStore
 import com.oms.client.edge.EdgeWeChatStandbyEngine
@@ -53,6 +54,10 @@ class OmsApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        val appVer = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "4.0.0"
+        }.getOrDefault("4.0.0")
+        OmsDiagnosticRecorder.installUncaughtCrashHook(filesDir, appVer)
         repository = StreamRepository(this)
         edgeStore = EdgeSecureStore(this)
 

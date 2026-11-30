@@ -77,6 +77,20 @@ object AssistantToolCatalog {
                 required = listOf("query")
             )
         ),
+        AssistantToolSpec(
+            name = "memory_manage",
+            description = "即时管理用户的长期随身画像记忆（6 维结构化：identity/style/workflow/projects/habits/people）。当用户明确说“记住…/以后都…/改一下偏好/忘掉…”或查询你记住了什么时立即调用，支持离线本地生效并自动同步 Mac。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "action" to stringProp("remember（新增记忆）| correct（覆盖更新旧偏好）| forget（遗忘并屏蔽复活）| list（列出当前核心记忆）"),
+                    "content" to stringProp("要记住或更新后的精炼内容（remember/correct 时必填）"),
+                    "dimension" to stringProp("维度：identity | style | workflow | projects | habits | people"),
+                    "targetQuery" to stringProp("要覆盖或遗忘的旧记忆关键词或 id（correct/forget 时填）"),
+                    "pin" to boolProp("是否置顶为常驻核心记忆（重要习惯或长期硬规则可传 true）")
+                ),
+                required = listOf("action")
+            )
+        ),
 
         // Domain 2: Phone Native Execution
         AssistantToolSpec(
@@ -119,25 +133,43 @@ object AssistantToolCatalog {
             )
         ),
 
-        // Domain 3: Home Mac Remote Agents (Codex / Antigravity / WorkBuddy / OpenCode) & Mac OS
+        // Domain 3: Home Mac Remote Agents (Antigravity / Codex / WorkBuddy / OpenCode) & Mac OS
         AssistantToolSpec(
             name = "mac_list_workspaces",
-            description = "列出家里 Mac 上的代码仓库目录及当前活跃的 Codex / Antigravity / WorkBuddy / OpenCode 会话。",
+            description = "列出家里 Mac 上的代码仓库目录及当前活跃的 Antigravity / Codex / WorkBuddy / OpenCode 会话。",
             parametersSchema = objSchema(emptyMap())
         ),
         AssistantToolSpec(
             name = "mac_agent_dispatch",
-            description = "远程指挥家里 Mac 上的智能体（默认 codex，也支持 agy/workbuddy/opencode）新建或接续代码研发任务，并自动在当前对话挂载实时盯办卡与完工通知（即使户外弱网也会经云端密文信箱可靠投递）。",
+            description = "当任务需要读写 Mac 本地代码/仓库、执行 OMS 自身诊断修复、调用 Mac 专属工具链/Skill（如钉钉 dws、Vault 写入加工、3D/硬件工具）或后台长耗时工程时调用（即使用户未显式提“电脑”或 Agent 名，只要意图需要 Mac 能力就应主动调用）。除非用户本轮明确点名指定某 Agent，否则不要填 explicitBackend，系统会按可配置路由规则自动选择（默认主力 Antigravity，one_more_step 固定 Antigravity，办公协作自动走 WorkBuddy，代码审阅/并行自动走 Codex）。",
             parametersSchema = objSchema(
                 props = mapOf(
-                    "backend" to stringProp("智能体后端：codex（默认）| agy | workbuddy | opencode"),
-                    "projectQuery" to stringProp("项目名称或路径关键词（如 one_more_step / oms / cad）"),
-                    "sessionId" to stringProp("可选：若要接续已有会话则填其 sessionId，新建任务留空"),
-                    "prompt" to stringProp("清晰完整的执行指令（包含目标、约束与是否需要跑测试）"),
+                    "taskCategory" to stringProp("任务类别：oms_self_heal（青简/OMS自身诊断修复进化）| coding_core（主力开发/复杂工程/Vault写入）| coding_parallel_review（代码审阅/并行独立编码）| office_collab（办公协作/钉钉/文档调研事务）| general（其他 Mac 重任务）"),
+                    "explicitBackend" to stringProp("仅当用户本轮明确点名要求用某个 Agent 时填写（agy | codex | workbuddy | opencode）；否则必须留空交由路由策略自动决定"),
+                    "projectQuery" to stringProp("项目名称、别名或路径关键词（如 one_more_step / oms / 青简 / cad）"),
+                    "sessionId" to stringProp("可选：若要原位接续已有会话则填其 sessionId，新建任务留空"),
+                    "prompt" to stringProp("清晰完整的执行指令（包含目标、上下文、约束与是否需要跑测试）"),
                     "titleHint" to stringProp("简短任务标题（18字以内）"),
                     "watchWhenDone" to boolProp("任务完成或卡审批时是否主动推送通知/耳机播报汇报，默认 true")
                 ),
-                required = listOf("prompt")
+                required = listOf("taskCategory", "prompt")
+            )
+        ),
+        AssistantToolSpec(
+            name = "routing_policy_manage",
+            description = "查看或修改 Mac 多 Agent 可配置路由策略（当用户说“以后某项目默认派给 Codex”“主力改成 Antigravity”“办公任务走 WorkBuddy”或想查看当前分工规则时调用）。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "action" to stringProp("get | set_default | set_category | bind_project | unbind_project | set_quota_mode"),
+                    "backend" to stringProp("目标 Agent：agy | codex | workbuddy | opencode"),
+                    "fallbackBackend" to stringProp("可选备用 Agent（set_category 时使用）"),
+                    "category" to stringProp("任务类别（set_category 时必填）：oms_self_heal | coding_core | coding_parallel_review | office_collab | general"),
+                    "projectKey" to stringProp("项目名或目录名（bind_project / unbind_project 时必填，如 one_more_step / cad）"),
+                    "aliases" to stringProp("可选逗号分隔别名（bind_project 时使用）"),
+                    "strictPin" to boolProp("是否硬锁不自动改派备用引擎"),
+                    "quotaMode" to stringProp("配额低兜底策略（set_quota_mode 时必填）：ask_before_fallback | auto | off")
+                ),
+                required = listOf("action")
             )
         ),
         AssistantToolSpec(
@@ -145,7 +177,7 @@ object AssistantToolCatalog {
             description = "查询家里 Mac 上指定智能体任务的最新执行进度以及工作区 Git Diff 代码变更统计。",
             parametersSchema = objSchema(
                 props = mapOf(
-                    "backend" to stringProp("codex | agy | workbuddy | opencode"),
+                    "backend" to stringProp("agy | codex | workbuddy | opencode"),
                     "sessionId" to stringProp("会话 ID（留空则自动取最近活跃任务）"),
                     "workspacePath" to stringProp("可选工作区绝对路径")
                 )
@@ -206,34 +238,52 @@ object AssistantToolCatalog {
 
     /**
      * Fuzzy matches a natural-language project reference (e.g. "oms", "one more step", "青简")
-     * against discovered Mac workspaces and recent agent sessions.
+     * against discovered Mac workspaces, recent agent sessions, and configured project bindings.
+     *
+     * Never silently misroutes an explicit non-empty project query to an unrelated first project;
+     * when the local project catalog hasn't discovered it yet, returns the canonical project key/query
+     * so Mac's `AgentSessionHub.resolveWorkspace(...)` resolves it authoritatively on disk.
      */
     fun matchWorkspacePath(
         query: String,
         projects: List<RemoteAgentProjectUi>,
-        sessions: List<RemoteAgentSessionUi>
+        sessions: List<RemoteAgentSessionUi>,
+        projectBindings: List<AgentProjectBinding> = emptyList()
     ): String {
         val raw = query.trim()
-        if (raw.startsWith("/")) return raw
+        if (raw.startsWith("/")) return raw.trimEnd('/').ifEmpty { "/" }
         val candidates = LinkedHashMap<String, String>() // path -> searchable label
         for (p in projects) {
             if (p.projectPath.isNotBlank()) {
-                candidates[p.projectPath] = "${p.displayName} ${p.projectPath.substringAfterLast('/')} ${p.projectPath}".lowercase()
+                val clean = p.projectPath.trimEnd('/').ifEmpty { "/" }
+                candidates[clean] = "${p.displayName} ${clean.substringAfterLast('/')} $clean".lowercase()
             }
         }
         for (s in sessions) {
-            if (s.workspacePath.isNotBlank() && s.workspacePath !in candidates) {
-                candidates[s.workspacePath] = "${s.projectDisplayName} ${s.workspacePath.substringAfterLast('/')} ${s.workspacePath}".lowercase()
+            if (s.workspacePath.isNotBlank()) {
+                val clean = s.workspacePath.trimEnd('/').ifEmpty { "/" }
+                if (clean !in candidates) {
+                    candidates[clean] = "${s.projectDisplayName} ${clean.substringAfterLast('/')} $clean".lowercase()
+                }
             }
         }
-        if (candidates.isEmpty()) return ""
-        if (raw.isEmpty()) return candidates.keys.first()
+        if (raw.isEmpty()) return candidates.keys.firstOrNull().orEmpty()
 
         val norm = raw.lowercase().replace("-", "_").replace(" ", "_")
-        val alias = when {
-            norm in setOf("oms", "青简", "咫尺", "onemorestep") -> "one_more_step"
-            else -> norm
+        val bindingCanonical = projectBindings.firstOrNull { b ->
+            val normKey = b.projectKey.trim().lowercase().replace("-", "_").replace(" ", "_")
+            norm == normKey || b.aliases.any { it.trim().lowercase().replace("-", "_").replace(" ", "_") == norm }
+        }?.projectKey?.trim()?.takeIf { it.isNotEmpty() }
+
+        val canonical = when {
+            bindingCanonical != null -> bindingCanonical
+            norm in setOf("oms", "青简", "咫尺", "onemorestep", "one_more_step") -> "one_more_step"
+            else -> raw
         }
+        if (canonical.startsWith("/")) return canonical.trimEnd('/').ifEmpty { "/" }
+        val alias = canonical.lowercase().replace("-", "_").replace(" ", "_")
+
+        if (candidates.isEmpty()) return canonical
 
         // 1. Exact folder basename match
         candidates.entries.firstOrNull { (path, _) ->
@@ -242,9 +292,23 @@ object AssistantToolCatalog {
 
         // 2. Substring match on display name or path
         candidates.entries.firstOrNull { (_, label) ->
-            label.replace("-", "_").contains(alias)
+            label.replace("-", "_").contains(alias) || label.replace("-", "_").contains(norm)
         }?.let { return it.key }
 
-        return candidates.keys.first()
+        // 3. Tokenized fuzzy match (e.g. "3D外壳" -> ["3d", "外壳"] matching "3D 参数化硬件外壳")
+        val queryTokens = Regex("""[a-z0-9_]+|[\u4e00-\u9fa5]{2,}""")
+            .findAll(raw.lowercase())
+            .map { it.value }
+            .filter { it.length >= 2 }
+            .toList()
+        if (queryTokens.isNotEmpty()) {
+            candidates.entries.firstOrNull { (_, label) ->
+                val compactLabel = label.replace(" ", "").replace("-", "_")
+                queryTokens.all { tok -> compactLabel.contains(tok) }
+            }?.let { return it.key }
+        }
+
+        // 4. Preserve explicit project key/query for Mac-side workspace resolution instead of misrouting to an unrelated repo
+        return canonical
     }
 }

@@ -263,25 +263,28 @@ fun VideoStoryboardStudioCard(
 
             // Progress Banner
             if (workingSpec.progressLabel.isNotBlank()) {
+                val isError = workingSpec.overallStatus == "ERROR"
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(palette.subtleSurface)
+                        .background(if (isError) Color(0x22EF4444) else palette.subtleSurface)
                         .padding(horizontal = 10.dp, vertical = 7.dp)
                 ) {
                     if (isBusy) {
                         CircularProgressIndicator(color = palette.accent, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+                    } else if (isError) {
+                        Text("⚠️", fontSize = 12.sp)
                     } else {
                         Icon(OmsIcons.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
                     }
                     Text(
                         text = workingSpec.progressLabel,
-                        color = palette.textSecondary,
+                        color = if (isError) Color(0xFFDC2626) else palette.textSecondary,
                         fontSize = 12.sp,
-                        maxLines = 2
+                        maxLines = 3
                     )
                 }
             }
@@ -359,6 +362,15 @@ fun VideoStoryboardStudioCard(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (shot.status == "FAILED" && shot.errorHint.isNotBlank()) {
+                                Text(
+                                    text = "失败原因：${shot.errorHint}",
+                                    color = Color(0xFFDC2626),
+                                    fontSize = 10.5.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

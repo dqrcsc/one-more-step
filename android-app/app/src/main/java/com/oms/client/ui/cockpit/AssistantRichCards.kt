@@ -21,6 +21,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,14 +42,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.oms.client.cockpit.AgentRoutingPolicy
 import com.oms.client.cockpit.AgentWorkspaceDiffUi
 import com.oms.client.cockpit.AssistantRichCardModel
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
+import com.oms.client.cockpit.OmsDiagnosticSnapshot
 import com.oms.client.cockpit.RemoteAgentSessionUi
+import com.oms.client.ui.theme.OmsFeedbackController
 import com.oms.client.ui.theme.OmsIcons
+import com.oms.client.ui.theme.OmsPrimaryButton
 import com.oms.client.ui.theme.OmsSecondaryButton
 import com.oms.client.ui.theme.OmsSurfaceCard
 import com.oms.client.ui.theme.OmsTheme
+import com.oms.client.ui.theme.OmsToastKind
 import kotlinx.coroutines.launch
 
 @Composable
@@ -123,6 +130,14 @@ fun InlineAssistantRichCardView(
             card = card,
             coordinator = coordinator
         )
+        "oms_diagnostic" -> InlineOmsDiagnosticCard(
+            card = card,
+            coordinator = coordinator
+        )
+        "memory_saved" -> InlineMemorySavedPill(
+            card = card,
+            coordinator = coordinator
+        )
     }
 }
 
@@ -169,6 +184,7 @@ private fun InlineRemoteAgentLiveCard(
     var showInlineDiff by remember(card.cardId) { mutableStateOf(false) }
     var isLoadingDiff by remember(card.cardId) { mutableStateOf(false) }
     var diffSnap by remember(card.cardId) { mutableStateOf<AgentWorkspaceDiffUi?>(null) }
+    var showReassignMenu by remember(card.cardId) { mutableStateOf(false) }
 
     OmsSurfaceCard(
         cornerRadius = 16.dp,
@@ -292,9 +308,45 @@ private fun InlineRemoteAgentLiveCard(
                         height = 30.dp,
                         contentColor = palette.danger,
                         onClick = {
-                            coordinator.cancelRemoteAgentSession(card.backend.ifBlank { "codex" }, card.sessionId)
+                            coordinator.cancelRemoteAgentSession(card.backend.ifBlank { "agy" }, card.sessionId)
                         }
                     )
+                }
+
+                Box {
+                    OmsSecondaryButton(
+                        label = "改派",
+                        height = 30.dp,
+                        onClick = { showReassignMenu = true }
+                    )
+                    DropdownMenu(
+                        expanded = showReassignMenu,
+                        onDismissRequest = { showReassignMenu = false },
+                        modifier = Modifier.background(palette.composer)
+                    ) {
+                        AgentRoutingPolicy.ALL_BACKENDS.forEach { targetBackend ->
+                            if (targetBackend != AgentRoutingPolicy.normalizeBackend(card.backend, "agy")) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "改派给 ${AgentRoutingPolicy.backendDisplayLabel(targetBackend)}",
+                                            color = palette.textPrimary,
+                                            fontSize = 13.sp
+                                        )
+                                    },
+                                    onClick = {
+                                        showReassignMenu = false
+                                        coordinator.reassignAgentCard(card, targetBackend) { ok, msg ->
+                                            OmsFeedbackController.show(
+                                                msg,
+                                                if (ok) OmsToastKind.SUCCESS else OmsToastKind.WARNING
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -307,6 +359,139 @@ private fun InlineRemoteAgentLiveCard(
             diff = diffSnap,
             onDismiss = { showInlineDiff = false }
         )
+    }
+}
+
+@Composable
+private fun InlineOmsDiagnosticCard(
+    card: AssistantRichCardModel,
+    coordinator: CockpitRuntimeCoordinator
+) {
+    val palette = OmsTheme.colors
+    var dispatched by remember(card.cardId) { mutableStateOf(card.status == "dispatched") }
+    var dispatching by remember(card.cardId) { mutableStateOf(false) }
+
+    OmsSurfaceCard(
+        cornerRadius = 16.dp,
+        borderColor = palette.warning.copy(alpha = 0.45f),
+        contentPadding = PaddingValues(13.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "🩺 ${card.title}",
+                color = palette.textPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (card.subtitle.isNotBlank()) {
+                Text(
+                    text = card.subtitle,
+                    color = palette.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            OmsPrimaryButton(
+                label = when {
+                    dispatched -> "✓ 已转交 Antigravity · one_more_step"
+                    dispatching -> "正在打包诊断上下文…"
+                    else -> "🩺 一键转交 Antigravity 诊断修复"
+                },
+                enabled = !dispatched && !dispatching,
+                height = 34.dp,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    val snap = OmsDiagnosticSnapshot.fromJsonString(card.extra)
+                        ?: OmsDiagnosticRecorderFallback.fromCard(card)
+                    dispatching = true
+                    coordinator.dispatchDiagnosticToAntigravity(snap) { ok, msg ->
+                        dispatching = false
+                        if (ok) dispatched = true
+                        OmsFeedbackController.show(
+                            msg,
+                            if (ok) OmsToastKind.SUCCESS else OmsToastKind.WARNING
+                        )
+                    }
+                }
+            )
+        }
+    }
+}
+
+private object OmsDiagnosticRecorderFallback {
+    fun fromCard(card: AssistantRichCardModel): OmsDiagnosticSnapshot = OmsDiagnosticSnapshot(
+        snapshotId = card.cardId,
+        capturedAtMs = System.currentTimeMillis(),
+        appVersion = "4.0.0",
+        transportTier = "UNKNOWN",
+        source = "chat_error",
+        errorType = card.title.removePrefix("检测到异常：").ifBlank { "RuntimeError" },
+        errorMessage = card.subtitle,
+        stackTraceHead = ""
+    )
+}
+
+@Composable
+private fun InlineMemorySavedPill(
+    card: AssistantRichCardModel,
+    coordinator: CockpitRuntimeCoordinator
+) {
+    val palette = OmsTheme.colors
+    var undone by remember(card.cardId) { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(palette.subtleSurface)
+            .border(0.6.dp, palette.hairline, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = if (undone) "已撤销该记忆" else "🧠 ${card.title}",
+                color = if (undone) palette.textTertiary else palette.accent,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (card.subtitle.isNotBlank()) {
+                Text(
+                    text = card.subtitle,
+                    color = if (undone) palette.textTertiary else palette.textPrimary,
+                    fontSize = 12.5.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        if (!undone) {
+            OmsSecondaryButton(
+                label = "撤销",
+                height = 28.dp,
+                contentColor = palette.textSecondary,
+                onClick = {
+                    undone = true
+                    coordinator.deleteMemoryCenterEntry(
+                        com.oms.client.cockpit.LivingMemoryEntryUi(
+                            id = card.sessionId.ifBlank { card.cardId },
+                            text = card.subtitle,
+                            source = "explicit_tool",
+                            category = "profile",
+                            dimension = card.status.ifBlank { "identity" }
+                        )
+                    )
+                    OmsFeedbackController.show("已撤销并屏蔽该记忆", OmsToastKind.INFO)
+                }
+            )
+        }
     }
 }
 

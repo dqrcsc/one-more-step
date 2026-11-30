@@ -69,6 +69,11 @@ import {
 import { importEpubToVault, listImportedBooks } from "../knowledge/epub-importer.js";
 import { AgentSessionHub, type AgentSessionHubOptions } from "../agent/agent-session-hub.js";
 import { inspectWorkspaceGitDiff } from "../agent/agent-git-diff.js";
+import {
+  AgentRoutingPolicyStore,
+  normalizeRoutingBackend,
+  normalizeTaskCategory,
+} from "../agent/routing-policy-store.js";
 import { assembleMultiShotVideo, type VideoShotInput } from "../creative/video-assembler.js";
 import { MacOsController, type MacControlRuntimeContext } from "./mac-os-controller.js";
 import {
@@ -160,6 +165,7 @@ export class OmsDaemon {
   public readonly wechat: WeChatBridgeSupervisor;
   public readonly memoryMirror: MobileMemoryMirror;
   public readonly secretary: SecretaryCore;
+  public readonly routingPolicy: AgentRoutingPolicyStore;
   public readonly agentHub: AgentSessionHub;
   public readonly macControl: MacOsController;
   public readonly chromeHandoff: MacChromeHandoffController;
@@ -280,6 +286,7 @@ export class OmsDaemon {
       wechatEnvPath: path.join(this.wechat.wechatHomeDir, ".env"),
     });
     this.secretary = new SecretaryCore(this.homeDir);
+    this.routingPolicy = new AgentRoutingPolicyStore(this.homeDir);
     this.macControl = new MacOsController(repoRoot, this.homeDir);
     this.chromeHandoff = new MacChromeHandoffController({
       stateDir: this.homeDir,
@@ -1633,6 +1640,18 @@ export class OmsDaemon {
               implicitCommitments: Array.isArray(p.implicitCommitments) ? p.implicitCommitments : [],
             });
             reply({ result: { ok: true, ...evolved } });
+          } else if (req.method === "secretary.memory.evolve_v2") {
+            const p = (req.params || {}) as {
+              opId?: string;
+              deltas?: any[];
+              implicitCommitments?: Array<{ title: string; dueHint?: string }>;
+            };
+            const evolved = this.secretary.applyMemoryDeltas({
+              opId: typeof p.opId === "string" ? p.opId : undefined,
+              deltas: Array.isArray(p.deltas) ? p.deltas : [],
+              implicitCommitments: Array.isArray(p.implicitCommitments) ? p.implicitCommitments : [],
+            });
+            reply({ result: { ok: true, ...evolved } });
           } else if (req.method === "secretary.nudge.dismiss") {
             const p = (req.params || {}) as { id?: string };
             this.secretary.dismissNudge(String(p.id || ""));
@@ -1647,12 +1666,18 @@ export class OmsDaemon {
             const p = (req.params || {}) as {
               id?: string;
               text?: string;
-              source?: "manual" | "auto";
+              dimension?: any;
+              confidence?: number;
+              pinned?: boolean;
+              source?: any;
               originDetail?: string;
             };
             const entry = this.secretary.addOrUpdateMemoryEntry({
               id: p.id,
               text: String(p.text || ""),
+              dimension: p.dimension,
+              confidence: typeof p.confidence === "number" ? p.confidence : undefined,
+              pinned: typeof p.pinned === "boolean" ? p.pinned : undefined,
               source: p.source || "manual",
               originDetail: p.originDetail,
             });
@@ -1769,6 +1794,12 @@ export class OmsDaemon {
             reply({ result: this.agentHub.getWorkspaceCatalog(p.limit ?? 96) });
           } else if (req.method === "agent.quotas") {
             reply({ result: this.agentHub.getQuotasSnapshot() });
+          } else if (req.method === "agent.routing.get") {
+            reply({ result: { ok: true, policy: this.routingPolicy.getPolicy() } });
+          } else if (req.method === "agent.routing.save") {
+            const p = (req.params || {}) as { policy?: unknown };
+            const saved = this.routingPolicy.savePolicy(p.policy ?? p);
+            reply({ result: { ok: true, policy: saved } });
           } else if (req.method === "agent.session.detail") {
             const p = (req.params || {}) as { backend?: string; sessionId: string };
             const detail = this.agentHub.getSessionDetail(
@@ -1834,7 +1865,23 @@ export class OmsDaemon {
               returnBase64: true,
               shots: Array.isArray(p.shots) ? p.shots : [],
             })
-              .then((assembled) => reply({ result: assembled as unknown as Record<string, unknown> }))
+              .then((assembled) => {
+                // Keep RPC payload safely under the 16MB OMS secure frame cap
+                const maxRpcRawBytes = 11 * 1024 * 1024;
+                if (assembled.sizeBytes > maxRpcRawBytes) {
+                  const { outputBase64: _omitted, ...metaOnly } = assembled;
+                  reply({
+                    result: {
+                      ...metaOnly,
+                      ok: false,
+                      tooLargeForRpc: true,
+                      error: `Assembled video (${Math.round(assembled.sizeBytes / (1024 * 1024))}MB) exceeds RPC frame limit`,
+                    } as unknown as Record<string, unknown>,
+                  });
+                  return;
+                }
+                reply({ result: assembled as unknown as Record<string, unknown> });
+              })
               .catch((err: any) =>
                 reply({
                   error: {
@@ -3304,6 +3351,46 @@ export class OmsDaemon {
         return this.agentHub.getQuotasSnapshot();
       }
 
+      case "agent.routing.get": {
+        return { ok: true, policy: this.routingPolicy.getPolicy() };
+      }
+
+      case "agent.routing.save": {
+        const saved = this.routingPolicy.savePolicy((params as any).policy ?? params);
+        return { ok: true, policy: saved };
+      }
+
+      case "agent.routing.set_default": {
+        const saved = this.routingPolicy.setDefaultBackend(normalizeRoutingBackend(params.backend));
+        return { ok: true, policy: saved };
+      }
+
+      case "agent.routing.bind_project": {
+        const saved = this.routingPolicy.bindProject({
+          projectKey: String(params.projectKey || ""),
+          backend: normalizeRoutingBackend(params.backend),
+          aliases: Array.isArray(params.aliases) ? params.aliases.map(String) : undefined,
+          strictPin: typeof params.strictPin === "boolean" ? params.strictPin : undefined,
+          note: typeof params.note === "string" ? params.note : undefined,
+        });
+        return { ok: true, policy: saved };
+      }
+
+      case "agent.routing.unbind_project": {
+        const saved = this.routingPolicy.unbindProject(String(params.projectKey || ""));
+        return { ok: true, policy: saved };
+      }
+
+      case "agent.routing.set_category": {
+        const saved = this.routingPolicy.setCategoryRule(
+          normalizeTaskCategory(params.category),
+          normalizeRoutingBackend(params.primary),
+          typeof params.fallback === "string" ? normalizeRoutingBackend(params.fallback) : undefined,
+          typeof params.strictPin === "boolean" ? params.strictPin : undefined
+        );
+        return { ok: true, policy: saved };
+      }
+
       case "agent.session.detail": {
         const backend = normalizeAgentBackend(params.backend);
         return this.agentHub.getSessionDetail(backend, String(params.sessionId || ""));
@@ -3338,10 +3425,24 @@ export class OmsDaemon {
         const entry = this.secretary.addOrUpdateMemoryEntry({
           id: typeof params.id === "string" ? params.id : undefined,
           text: String(params.text || ""),
-          source: params.source === "auto" ? "auto" : "manual",
+          dimension: typeof params.dimension === "string" ? (params.dimension as any) : undefined,
+          confidence: typeof params.confidence === "number" ? params.confidence : undefined,
+          pinned: typeof params.pinned === "boolean" ? params.pinned : undefined,
+          source: typeof params.source === "string" ? (params.source as any) : "manual",
           originDetail: typeof params.originDetail === "string" ? params.originDetail : undefined,
         });
         return { ok: true, entry };
+      }
+
+      case "secretary.memory.evolve_v2": {
+        const evolved = this.secretary.applyMemoryDeltas({
+          opId: typeof params.opId === "string" ? params.opId : undefined,
+          deltas: Array.isArray(params.deltas) ? (params.deltas as any[]) : [],
+          implicitCommitments: Array.isArray(params.implicitCommitments)
+            ? (params.implicitCommitments as Array<{ title: string; dueHint?: string }>)
+            : [],
+        });
+        return { ok: true, ...evolved };
       }
 
       case "memory.entry.delete": {

@@ -73,6 +73,13 @@ data class ChatFtsHit(
 data class ChatSyncBatch(val payload: JSONObject, val macId: String,
     val threads: Map<String, String>, val messages: Map<String, String>)
 
+data class PendingMemoryEvolutionRow(
+    val opId: String,
+    val macId: String,
+    val payloadJson: String,
+    val createdAtMs: Long
+)
+
 class ChatMemoryRepository(context: Context) :
     SQLiteOpenHelper(context.applicationContext, "oms_cockpit_v2.db", null, DB_VERSION) {
 
@@ -156,6 +163,16 @@ class ChatMemoryRepository(context: Context) :
             )
             """.trimIndent()
         )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS pending_memory_evolutions (
+                op_id TEXT PRIMARY KEY,
+                mac_id TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -165,6 +182,47 @@ class ChatMemoryRepository(context: Context) :
             db.execSQL("ALTER TABLE pending_vault_promotions ADD COLUMN mac_id TEXT NOT NULL DEFAULT ''")
         }
         onCreate(db)
+    }
+
+    @Synchronized
+    fun enqueueMemoryEvolution(opId: String, macId: String, payloadJson: String) {
+        if (opId.isBlank() || payloadJson.isBlank()) return
+        val cv = ContentValues().apply {
+            put("op_id", opId)
+            put("mac_id", macId)
+            put("payload_json", payloadJson)
+            put("created_at_ms", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("pending_memory_evolutions", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun listPendingMemoryEvolutions(macId: String = "", limit: Int = 32): List<PendingMemoryEvolutionRow> {
+        val out = ArrayList<PendingMemoryEvolutionRow>()
+        val sql = if (macId.isBlank()) {
+            "SELECT op_id, mac_id, payload_json, created_at_ms FROM pending_memory_evolutions ORDER BY created_at_ms ASC LIMIT ?"
+        } else {
+            "SELECT op_id, mac_id, payload_json, created_at_ms FROM pending_memory_evolutions WHERE mac_id = '' OR mac_id = ? ORDER BY created_at_ms ASC LIMIT ?"
+        }
+        val args = if (macId.isBlank()) arrayOf(limit.toString()) else arrayOf(macId, limit.toString())
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    PendingMemoryEvolutionRow(
+                        opId = c.getString(0),
+                        macId = c.getString(1).orEmpty(),
+                        payloadJson = c.getString(2),
+                        createdAtMs = c.getLong(3)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun ackMemoryEvolution(opId: String) {
+        if (opId.isBlank()) return
+        writableDatabase.delete("pending_memory_evolutions", "op_id = ?", arrayOf(opId))
     }
 
     @Synchronized
@@ -872,6 +930,6 @@ class ChatMemoryRepository(context: Context) :
     }.getOrNull()
 
     private companion object {
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 }
