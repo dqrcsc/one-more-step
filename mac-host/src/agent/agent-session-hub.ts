@@ -1013,8 +1013,18 @@ export class AgentSessionHub extends EventEmitter {
     }
   }
 
+  private shouldSuppressHostDesktopLaunch(): boolean {
+    return (
+      process.platform !== "darwin" ||
+      process.env.OMS_TEST_ISOLATION === "1" ||
+      this.hasCustomCliSpawner ||
+      Boolean(this.appServerSpawner) ||
+      Boolean(this.isDesktopProcessRunningOverride)
+    );
+  }
+
   private wakeCodexDesktopThread(threadId: string): void {
-    if (process.platform !== "darwin" || process.env.OMS_TEST_ISOLATION === "1") return;
+    if (this.shouldSuppressHostDesktopLaunch() || !this.isCodexDesktopAppRunning()) return;
     try {
       const p = spawn("open", ["-g", `codex://threads/wake/${encodeURIComponent(threadId)}`], {
         stdio: "ignore",
@@ -1027,7 +1037,7 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   private ensureCodexWorkspaceRegisteredWithDesktop(workspacePath: string): void {
-    if (process.platform !== "darwin" || process.env.OMS_TEST_ISOLATION === "1") return;
+    if (this.shouldSuppressHostDesktopLaunch()) return;
     const normWs = workspacePath.trim().replace(/\/+$/, "");
     if (!normWs || !fs.existsSync(normWs)) return;
     const codexRoot = path.dirname(this.codexSessionsDir);
