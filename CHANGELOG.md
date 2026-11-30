@@ -1,5 +1,24 @@
 # Changelog · 更新日志
 
+## 4.1.1 - 2026-11-30 · AI 影视/音乐工坊、四端智能体可配置路由、活记忆 V2 与视频工坊/代理路由稳定性修复
+
+### 修复
+- **AI 导演影视工坊（`studio_plan_video` / `CreativeMediaEngine` / `CreativeStudioRunner`）**：
+  - 修复 `gemini-omni-1.2-flash` 大视频（>4MB，如 6×10s 720p 多镜短片）未启用 `response_format.delivery = "uri"`、未轮询 `/v1beta/files/<id>` 等待 `ACTIVE` 及下载路径缺少 `/v1beta/` 导致 404 的问题，并规范化参考图 File URI。
+  - 修复人物/儿童定妆参考图触发区域或安全限制时整批中断的问题：自动回退至已内嵌 `characterBible` 与全局画风的纯文本生成，同时隔离单镜错误并保留已完成分镜供续拍，UI 卡片展示明确错误态与单镜失败原因。
+  - 修复多镜成片调用 `creative.video.assemble` 时可能超过 16MB OMS 帧上限或在 `BT_RFCOMM` 蓝牙通道阻塞的问题（超预算自动无损回退至手机端 `LocalVideoStitcher`，Mac 端同步加 11MB 回传保护）；`planVideoStoryboard` / `planSongProject` 补齐 `jsonMode` 降级与默认脚本兜底。
+- **Mac 智能体派发与工作区路由（`AgentSessionHub` / `AgentRoutingResolver` / `AssistantToolCatalog`）**：
+  - 根治 `launchd` 常驻 `com.oms.daemon` 下拉起 `codex app-server` 因缺失系统代理环境变量导致 `workspace routing discovery failed` / `Connection failed` 的问题：`buildSpawnEnv()` 自动解析 macOS 系统代理（`scutil --proxy`）并注入 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`（15 秒缓存，支持 `127.0.0.1/localhost` 绕过）。
+  - 加固双端 `one_more_step` 工作区解析与防误路由：Android `matchWorkspacePath` 整合 `projectBindings` 别名与中英文分词模糊匹配，冷启动或列表缺失时保留规范 `projectKey` 交由 Mac 侧解析，不再误派至列表首个无关项目；`AgentRoutingResolver` 支持从 `prompt` 隐式识别绑定项目；Mac 端 `resolveWorkspace` 支持 `/`、`~/`、`routing_policy.json` 别名及同级项目目录解析。
+  - Mac 休眠与 DarkWake 期间自动暂停 BLE 桥接并挂起 `stayAwake`。
+
+### 新功能
+- **v4.x Chief-of-Staff 随身认知座舱与多智能体统一调度**：
+  - 升级日常对话为多步 ReAct 工具助理（支持实时进度卡片、后台主动盯办 `AssistantWatchdogEngine`、`SmartAwayGuard`、`oms wan doctor`、`agent.session.diff` 与 Android `MailboxEnvelopeV2` 离线加密信箱同步）。
+  - **四端智能体协同与可配置路由（`AgentRoutingPolicy` & `routing-policy-store`）**：统一纳管 Antigravity (`agy`)、Codex、WorkBuddy 与 OpenCode 会话发现、桌面端可见性同步与原位接续；支持按任务类别与项目硬绑定（默认 `one_more_step` 固定派发 Antigravity）、配额低阈值提醒/自动回退及手机端/CLI (`oms routing`) 实时配置。
+  - **活记忆引擎 V2（`MemoryEngineV2` & `MemoryCenterScreen`）**：支持独立记忆中心、双速记忆提炼、工作记忆演化与崩溃诊断快照（`OmsDiagnosticSnapshot`）。
+  - **AI 多镜头影视工坊与音乐制作工坊（`OmsVideoStudio` & `OmsSongStudio`）**：支持分镜企划卡、单镜微调重拍、Mac FFmpeg 转场字幕混音 / 手机本地无损拼接、双版本 Take A/B 录制与一键生成 MV。
+
 ## 3.7.1 - 2026-11-28 · 原生 Magic Trackpad 手势 1:1 对齐、纯 GPU 丝滑激光聚光灯与辅助功能自愈加固
 
 - **触控板手势与加速曲线 1:1 对齐 MacBook 原生触控板 (`MacTrackpadAndLaserViews`、`MacMotionAndTrackpadEngine`、`MacHidProtocolAndCoalescer` & `oms-mac-ctl`)**：
