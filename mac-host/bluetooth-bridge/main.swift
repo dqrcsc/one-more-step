@@ -158,6 +158,7 @@ final class MacAirPodsController {
     var phoneAirpodsMac: String? = nil
     var phoneAirpodsName: String? = nil
     var phoneInCall: Bool = false
+    var systemSleeping: Bool = false
 
     private var lastActiveAirpodsMac: String? = nil
     private var suppressAutoGrabUntil: Date = .distantPast
@@ -700,7 +701,20 @@ final class MacAirPodsController {
         }
     }
 
+    func pauseForSleep() {
+        systemSleeping = true
+        cancelAirpodsOperation()
+        restoreTempMute()
+    }
+
+    func resumeFromWake() {
+        guard systemSleeping else { return }
+        systemSleeping = false
+        onCoreAudioStateChanged(forceBtRefresh: true)
+    }
+
     private func onCoreAudioStateChanged(forceBtRefresh: Bool = false) {
+        guard !systemSleeping else { return }
         autoreleasepool {
             updateFallbackNonAirpodsSpeaker()
             let defId = getDefaultOutputDevice()
@@ -828,6 +842,8 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
     private let ipc: UnixSocketLineClient
     private var macInfoJsonData: Data
     private let airpodsController: MacAirPodsController
+    private var systemSleeping: Bool = false
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     init(ipc: UnixSocketLineClient, initialMacInfo: String) {
         self.ipc = ipc
@@ -835,6 +851,7 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
         self.airpodsController = MacAirPodsController(ipc: ipc)
         super.init()
         self.peripheralManager = CBPeripheralManager(delegate: self, queue: nil)
+        setupPowerNotifications()
 
         ipc.onConnected = { [weak self] in
             guard let self = self else { return }
@@ -911,7 +928,79 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
         }
     }
 
+    private func setupPowerNotifications() {
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleSystemWillSleep()
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleSystemDidWake()
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.handleScreensDidWake()
+            }
+        )
+    }
+
+    private func handleSystemWillSleep() {
+        systemSleeping = true
+        airpodsController.pauseForSleep()
+        txQueue.removeAll()
+        drainStallCount = 0
+
+        let previousCentralId = activeCentralId ?? subscribedCentrals.last?.identifier
+        subscribedCentrals.removeAll()
+        centralLastActiveAt.removeAll()
+        announcedCentrals.removeAll()
+        activeCentralId = nil
+
+        peripheralManager.stopAdvertising()
+        peripheralManager.removeAllServices()
+        macInfoChar = nil
+        framePipeChar = nil
+
+        if let prevId = previousCentralId {
+            ipc.sendJson(["type": "central_disconnected", "centralId": prevId.uuidString])
+        }
+        ipc.sendJson(["type": "system_power", "event": "will_sleep"])
+        ipc.sendJson(["type": "ble_state", "state": "paused_for_sleep"])
+    }
+
+    private func handleSystemDidWake() {
+        let displayAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        ipc.sendJson(["type": "system_power", "event": "did_wake", "displayAsleep": displayAsleep])
+        // During DarkWake (displayAsleep == true), keep BLE advertising & AirPods polling paused
+        // to prevent EC.Bluetooth/Maintenance wake loops.
+        if !displayAsleep {
+            resumeAfterUserWake()
+        }
+    }
+
+    private func handleScreensDidWake() {
+        ipc.sendJson(["type": "system_power", "event": "screens_did_wake"])
+        resumeAfterUserWake()
+    }
+
+    private func resumeAfterUserWake() {
+        guard systemSleeping else { return }
+        systemSleeping = false
+        airpodsController.resumeFromWake()
+        if peripheralManager.state == .poweredOn {
+            setupServiceAndAdvertise()
+        }
+        reportCurrentBleState()
+    }
+
     private func reportCurrentBleState() {
+        if systemSleeping {
+            ipc.sendJson(["type": "ble_state", "state": "paused_for_sleep"])
+            return
+        }
         let stateStr: String
         switch peripheralManager.state {
         case .poweredOn: stateStr = "poweredOn"
@@ -924,6 +1013,13 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        if systemSleeping {
+            if peripheral.state == .poweredOn {
+                peripheralManager.stopAdvertising()
+                peripheralManager.removeAllServices()
+            }
+            return
+        }
         if peripheral.state == .poweredOn {
             setupServiceAndAdvertise()
         }
@@ -954,6 +1050,10 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        if systemSleeping {
+            peripheralManager.stopAdvertising()
+            return
+        }
         if let error = error {
             ipc.sendJson(["type": "ble_state", "state": "serviceAddError:\(error.localizedDescription)"])
             return

@@ -231,6 +231,7 @@ export class OmsDaemon {
   private stayAwakeHoldingAssertion = false;
   private stayAwakeLastReason = "init";
   private stayAwakePowerPollTimer: Timer | null = null;
+  private systemSleeping = false;
   private powerSampler: () => PowerSourceSample = sampleMacPowerSource;
 
   constructor(customHomeDir?: string) {
@@ -591,6 +592,7 @@ export class OmsDaemon {
       presenceState,
       power,
       currentlyHoldingAssertion: this.stayAwakeHoldingAssertion,
+      systemSleeping: this.systemSleeping,
     });
     this.stayAwakeHoldingAssertion = decision.shouldHoldCaffeinate;
     this.stayAwakeLastReason = decision.reason;
@@ -1043,6 +1045,24 @@ export class OmsDaemon {
     this.session.presence.on("change", () => {
       this.applyStayAwakeState(true);
       this.syncMacHudState();
+    });
+
+    this.session.on("systemPower", (evt: { event?: string; displayAsleep?: boolean }) => {
+      const event = String(evt?.event || "");
+      if (event === "will_sleep") {
+        this.systemSleeping = true;
+        this.applyStayAwakeState(false);
+        console.log("[omsd][power] system will_sleep -> suspended stayAwake");
+      } else if (event === "did_wake" && evt?.displayAsleep) {
+        this.systemSleeping = true;
+        this.applyStayAwakeState(false);
+      } else if (event === "screens_did_wake" || (event === "did_wake" && !evt?.displayAsleep)) {
+        if (this.systemSleeping) {
+          this.systemSleeping = false;
+          this.applyStayAwakeState(true);
+          console.log(`[omsd][power] system ${event} -> resumed stayAwake policy`);
+        }
+      }
     });
 
     this.session.on("trustStore", (devices: TrustedPhoneDevice[]) => {

@@ -727,6 +727,10 @@ export class PhoneSessionManager extends EventEmitter {
         console.log(`[omsd][ble] state=${st}`);
       });
 
+      this.btBridge.on("systemPower", (evt: { event: string; displayAsleep?: boolean }) => {
+        this.emit("systemPower", evt);
+      });
+
       this.btBridge.on("rssi", (rssi: number) => {
         this.presence.onBleRssiSample(rssi);
       });

@@ -331,6 +331,12 @@ export class BluetoothBridgeServer extends EventEmitter {
       case "ble_state":
         this.emit("bleState", msg.state);
         break;
+      case "system_power":
+        this.emit("systemPower", {
+          event: String(msg.event || ""),
+          displayAsleep: Boolean(msg.displayAsleep),
+        });
+        break;
       case "central_connected":
         this.connectedCentralId = msg.centralId;
         this.emit("phoneConnected", { centralId: msg.centralId });

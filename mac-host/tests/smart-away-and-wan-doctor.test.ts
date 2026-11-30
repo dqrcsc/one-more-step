@@ -136,6 +136,35 @@ describe("SmartAwayGuard decision state machine", () => {
       reason: "policy_off",
       emitLowBatteryWarning: false,
     });
+
+    // 8. System sleeping / DarkWake suspends caffeinate even under auto_away or always
+    expect(
+      evaluateSmartAwayDecision({
+        policy: "auto_away",
+        presenceState: "AWAY",
+        power: { onAcPower: true, batteryPct: 100 },
+        currentlyHoldingAssertion: true,
+        systemSleeping: true,
+      }),
+    ).toEqual({
+      shouldHoldCaffeinate: false,
+      reason: "system_sleeping",
+      emitLowBatteryWarning: false,
+    });
+
+    expect(
+      evaluateSmartAwayDecision({
+        policy: "always",
+        presenceState: "AWAY",
+        power: { onAcPower: true, batteryPct: 100 },
+        currentlyHoldingAssertion: true,
+        systemSleeping: true,
+      }),
+    ).toEqual({
+      shouldHoldCaffeinate: false,
+      reason: "system_sleeping",
+      emitLowBatteryWarning: false,
+    });
   });
 });
 
@@ -278,6 +307,21 @@ describe("OmsDaemon stayAwakePolicy & wan.doctor IPC integration", () => {
       daemon.session.presence.onAllTransportsDisconnected();
       expect(daemon.session.presence.getSnapshot().state).toBe("AWAY");
       expect(daemon.getStayAwakeStatus().holdingAssertion).toBe(true);
+
+      // Explicit system sleep & DarkWake must suspend stayAwake until real user wake
+      daemon.session.emit("systemPower", { event: "will_sleep", displayAsleep: false });
+      expect(daemon.getStayAwakeStatus().holdingAssertion).toBe(false);
+      expect(daemon.getStayAwakeStatus().reason).toBe("system_sleeping");
+
+      // DarkWake (display still asleep) keeps stayAwake suspended
+      daemon.session.emit("systemPower", { event: "did_wake", displayAsleep: true });
+      expect(daemon.getStayAwakeStatus().holdingAssertion).toBe(false);
+      expect(daemon.getStayAwakeStatus().reason).toBe("system_sleeping");
+
+      // Real user wake (screens_did_wake) resumes policy evaluation
+      daemon.session.emit("systemPower", { event: "screens_did_wake", displayAsleep: false });
+      expect(daemon.getStayAwakeStatus().holdingAssertion).toBe(true);
+      expect(daemon.getStayAwakeStatus().reason).toBe("auto_away_ac_power");
 
       // Backward compatibility: setStayAwakeEnabled(true) -> "always", setStayAwakeEnabled(false) -> "off"
       daemon.session.presence.onLanDirectActive(1); // back AT_DESK

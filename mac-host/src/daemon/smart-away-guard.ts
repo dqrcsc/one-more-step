@@ -12,6 +12,7 @@ export function evaluateSmartAwayDecision(input: {
   presenceState: "AT_DESK" | "AWAY" | "UNKNOWN";
   power: PowerSourceSample;
   currentlyHoldingAssertion: boolean;
+  systemSleeping?: boolean;
 }): {
   shouldHoldCaffeinate: boolean;
   reason: string;
@@ -19,6 +20,9 @@ export function evaluateSmartAwayDecision(input: {
 } {
   if (input.policy === "off") {
     return { shouldHoldCaffeinate: false, reason: "policy_off", emitLowBatteryWarning: false };
+  }
+  if (input.systemSleeping) {
+    return { shouldHoldCaffeinate: false, reason: "system_sleeping", emitLowBatteryWarning: false };
   }
   if (input.policy === "always") {
     return { shouldHoldCaffeinate: true, reason: "policy_always", emitLowBatteryWarning: false };
