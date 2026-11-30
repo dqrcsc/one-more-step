@@ -348,7 +348,7 @@ async function main() {
   const ipc = new OmsIpcClient(homeDir);
 
   if (cmd === "mcp") {
-    const server = new OmsMcpServer(homeDir);
+    const server = new OmsMcpServer(homeDir, flags["browser-verify-only"] === true);
     server.startStdioLoop();
     return;
   }

@@ -1,0 +1,3 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation android:name="com.oms.client.BrowserPairingFixture" android:targetPackage="com.oms.client" />
+</manifest>
