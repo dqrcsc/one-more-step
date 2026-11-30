@@ -1,5 +1,13 @@
 # Changelog · 更新日志
 
+## 4.1.2 - 2026-11-30 · 修复 Mac 测试及关闭桌面端时误拉起 Codex Desktop
+
+### 修复
+- **Mac 智能体会话唤醒防护（`AgentSessionHub`）**：
+  - 新增 `shouldSuppressHostDesktopLaunch()` 统一测试与宿主拦截保护，在非 macOS、`OMS_TEST_ISOLATION=1`、或注入 `cliSpawner` / `appServerSpawner` / `isDesktopProcessRunningOverride`（单元测试 mock 环境）时禁止调用宿主 `open`。
+  - `wakeCodexDesktopThread()` 补充 `isCodexDesktopAppRunning()` 校验，彻底阻止运行 `bun test` 或 Codex Desktop 已手动退出时误通过 `open -g codex://threads/wake/...` 将 Codex 桌面端重新拉起；`ensureCodexWorkspaceRegisteredWithDesktop()` 同步接入该保护。
+  - 手机端对 Codex 的正常派单不受影响：桌面端未开时后台通过无头 `codex app-server` 执行并同步元数据，桌面端已开时照常原地队列唤醒执行。
+
 ## 4.1.1 - 2026-11-30 · AI 影视/音乐工坊、四端智能体可配置路由、活记忆 V2 与视频工坊/代理路由稳定性修复
 
 ### 修复
