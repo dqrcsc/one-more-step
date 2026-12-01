@@ -291,7 +291,7 @@ describe("Modules 06 & 07: OmsDaemon + Inbox + MCP Server End-to-End", () => {
     const dashHtmlResp = await fetch(`http://127.0.0.1:${customPort}/inbox`);
     expect(dashHtmlResp.status).toBe(200);
     const dashHtml = await dashHtmlResp.text();
-    expect(dashHtml).toContain("Mac 实时收件箱看板");
+    expect(dashHtml).toContain("青简 · 咫尺 OMS 工作台");
 
     const apiInboxResp = await fetch(`http://127.0.0.1:${customPort}/api/inbox?tag=ui_bug`);
     const apiInboxJson = (await apiInboxResp.json()) as any;
