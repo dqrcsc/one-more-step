@@ -14,6 +14,15 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [34], application = Application::class)
 class OmsHostBridgeServiceTest {
+    @Test
+    fun downloadRecipientRemainsBoundToRequestingMac() {
+        assertTrue(OmsHostBridgeRouter.permitsDownloadPeer("requesting-mac", "requesting-mac"))
+        assertFalse(OmsHostBridgeRouter.permitsDownloadPeer("requesting-mac", "new-pairing"))
+        assertFalse(OmsHostBridgeRouter.permitsDownloadPeer("", "new-pairing"))
+        assertTrue(OmsHostBridgeRouter.permitsDownloadPeer(null, "current-ui-pairing"))
+        assertFalse(OmsHostBridgeRouter.permitsDownloadPeer(null, ""))
+    }
+
 
     @Test
     fun rejectsDisallowedMethodsWithMethodNotAllowed() = runBlocking {

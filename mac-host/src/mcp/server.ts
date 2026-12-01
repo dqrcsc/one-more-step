@@ -134,12 +134,13 @@ export const OMS_MCP_TOOLS: OmsMcpToolDefinition[] = [
   },
   {
     name: "phone_browser_download_to_mac",
-    description: "请求手机青简浏览器复用其登录态与按站代理下载指定 http/https 资源，并通过 mac.inbox.push_file 安全落盘到 Mac Inbox 的 browser_downloads 目录。",
+    description: "通过手机浏览器的按站代理下载文件到 Mac Inbox。公共资源可直接下载；附件需要登录时，在手机上确认使用对应页面的登录态，再用 sessionApproval 重试。文件上限 25 MiB。",
     inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "要下载并回传至 Mac 的 http/https 文件链接" },
         filename: { type: "string", description: "可选目标文件名（不含路径分隔符）" },
+        sessionApproval: { type: "string", description: "需要手机确认登录态时，使用首次返回的凭据和原 URL、文件名重试。" },
       },
       required: ["url"],
     },

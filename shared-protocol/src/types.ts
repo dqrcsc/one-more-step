@@ -131,7 +131,7 @@ export interface StreamStartHeader {
   chunkSize: number;
   totalChunks: number;
   sha256: string;
-  intentTag?: IntentTag;
+  intentTag?: IntentTag | "browser_download";
   title?: string;
   enableCommuteTts?: boolean;
   wechatArticleId?: number;

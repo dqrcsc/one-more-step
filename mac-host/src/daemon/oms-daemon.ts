@@ -53,6 +53,7 @@ import {
 } from "../inbox/browser-vault-depositor.js";
 import {
   saveBrowserDownloadToMacInbox,
+  commitBrowserDownloadStream,
   type BrowserDownloadPushPayload,
 } from "../inbox/browser-download-receiver.js";
 import { DingTalkConfig, DingTalkPlugin } from "../plugins/dingtalk.js";
@@ -1774,6 +1775,20 @@ export class OmsDaemon {
             const p = (req.params || {}) as VaultSearchRelatedParams;
             const hits = searchRelatedVaultNotes(p);
             reply({ result: { ok: true, items: hits } });
+          } else if (req.method === "mac.inbox.push_file" && (req.params as { operation?: string } | undefined)?.operation === "stream_info") {
+            reply({ result: { ok: true, version: 1 } });
+          } else if (req.method === "mac.inbox.commit_stream") {
+            const p = (req.params || {}) as { streamId?: string; sourceUrl?: string };
+            void this.session.waitForCompletedStream(String(p.streamId || ""), 10_000)
+              .then((stream) => {
+                const res = commitBrowserDownloadStream(stream, source?.phoneId, p.sourceUrl,
+                  path.join(this.homeDir, "inbox", "browser_downloads"));
+                if (res.ok && !res.alreadySaved && res.fileName) {
+                  this.showMacDesktopNotification("青简浏览器 · 已收到下载文件", res.fileName, res.sourceUrl);
+                }
+                reply({ result: res });
+              })
+              .catch(() => reply({ result: { ok: false, code: "TRANSFER_UNCONFIRMED", retryable: true } }));
           } else if (req.method === "mac.inbox.push_file") {
             const p = (req.params || {}) as BrowserDownloadPushPayload;
             const downloadsDir = path.join(this.homeDir, "inbox", "browser_downloads");
@@ -3798,6 +3813,9 @@ export class OmsDaemon {
           return { ok: false, code: "INVALID_URL_SCHEME", retryable: false };
         }
         const args: Record<string, unknown> = { url: validUrl };
+        if (typeof params.sessionApproval === "string" && params.sessionApproval) {
+          args.sessionApproval = params.sessionApproval;
+        }
         const rawFilename =
           typeof params.filename === "string"
             ? params.filename
@@ -3808,7 +3826,7 @@ export class OmsDaemon {
           args.filename = rawFilename.trim().slice(0, 255);
         }
         try {
-          return await this.session.callPhone("browser.download_to_mac", args);
+          return await this.session.callPhone("browser.download_to_mac", args, 220_000);
         } catch (error) {
           if (error instanceof Error && error.message.includes("Unknown RPC method: browser.download_to_mac")) {
             return {
