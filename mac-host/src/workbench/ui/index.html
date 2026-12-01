@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>青简 · 咫尺 OMS 工作台</title>
+  <link rel="stylesheet" href="/workbench/assets/styles/tokens.css" />
+  <link rel="stylesheet" href="/workbench/assets/styles/layout.css" />
+  <link rel="stylesheet" href="/workbench/assets/styles/components.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-drag-spacer" aria-hidden="true"></div>
+      <div class="brand-header">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3L4 7.5v9L12 21l8-4.5v-9L12 3z"/>
+            <path d="M12 12l8-4.5"/>
+            <path d="M12 12v9"/>
+            <path d="M12 12L4 7.5"/>
+          </svg>
+        </div>
+        <div class="brand-meta">
+          <div class="brand-title">青简 · 咫尺</div>
+          <div class="brand-subtitle">OMS Mac 工作台</div>
+        </div>
+      </div>
+
+      <div class="connection-pill" id="connectionPill" data-action="nav" data-route="settings">
+        <span class="status-dot" id="connDot"></span>
+        <span class="conn-label" id="connLabel">连接检测中…</span>
+      </div>
+
+      <nav class="nav-list" id="sidebarNav" aria-label="主导航">
+        <button class="nav-item active" data-action="nav" data-route="overview">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+          </span>
+          <span class="nav-label">总览与手机</span>
+        </button>
+
+        <button class="nav-item" data-action="nav" data-route="inbox">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+          </span>
+          <span class="nav-label">收件箱</span>
+          <span class="nav-badge hidden" id="inboxUnreadBadge">0</span>
+        </button>
+
+        <button class="nav-item" data-action="nav" data-route="agents">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+          </span>
+          <span class="nav-label">智能体与路由</span>
+        </button>
+
+        <button class="nav-item" data-action="nav" data-route="wechat">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </span>
+          <span class="nav-label">微信尺素</span>
+        </button>
+
+        <button class="nav-item" data-action="nav" data-route="knowledge">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          </span>
+          <span class="nav-label">记忆与知识</span>
+        </button>
+
+        <button class="nav-item" data-action="nav" data-route="settings">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          </span>
+          <span class="nav-label">设置与诊断</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-mini-status" id="sidebarMiniStatus">
+          <div class="mini-row">
+            <span class="muted">手机</span>
+            <span class="tabular" id="miniPhoneText">未连接</span>
+          </div>
+          <div class="mini-row">
+            <span class="muted">防休眠</span>
+            <span id="miniAwakeText">--</span>
+          </div>
+        </div>
+        <div class="sidebar-footer-actions">
+          <button class="cmd-trigger" data-action="open-cmd" title="快速命令与搜索 (⌘K)">
+            <span>快速跳转</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <button class="icon-btn" id="themeToggleBtn" data-action="toggle-theme" title="切换浅色/深色/跟随系统">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="workspace-main">
+      <header class="topbar" id="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="pageTitle">总览与手机</h1>
+          <span class="page-subtitle" id="pageSubtitle">实时设备协同与快捷控制台</span>
+        </div>
+        <div class="topbar-right" id="topbarActions">
+          <button class="btn btn-secondary btn-sm" data-action="refresh-current">刷新</button>
+          <a class="btn btn-ghost btn-sm" href="/install" target="_blank" rel="noopener">无线配对</a>
+        </div>
+      </header>
+
+      <main class="view-container" id="viewContainer" data-item-action="">
+        <div class="loading-state">正在加载 OMS 工作台…</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-over Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop" data-action="close-drawer"></div>
+  <aside class="drawer hidden" id="detailDrawer" aria-label="详情抽屉">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title" id="drawerTitle">详情</div>
+        <div class="drawer-subtitle" id="drawerSubtitle"></div>
+      </div>
+      <button class="icon-btn" data-action="close-drawer" title="关闭 (Esc)">✕</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Command Palette (⌘K) -->
+  <div class="modal-backdrop hidden" id="cmdBackdrop" data-action="close-cmd">
+    <div class="cmd-palette" id="cmdPalette" data-stop-prop="true">
+      <input class="cmd-input" id="cmdInput" type="text" placeholder="输入模块名、动作或快捷命令… (Esc 关闭)" autocomplete="off" />
+      <div class="cmd-list" id="cmdList"></div>
+    </div>
+  </div>
+
+  <!-- Lightbox -->
+  <div class="modal-backdrop hidden" id="lightboxBackdrop" data-action="close-lightbox">
+    <div class="lightbox-wrap" data-stop-prop="true">
+      <img id="lightboxImg" alt="预览图片" />
+      <button class="btn btn-secondary btn-sm lightbox-close" data-action="close-lightbox">关闭</button>
+    </div>
+  </div>
+
+  <!-- Toast Host -->
+  <div class="toast-host" id="toastHost" aria-live="polite"></div>
+
+  <script type="module" src="/workbench/assets/scripts/app.js"></script>
+</body>
+</html>

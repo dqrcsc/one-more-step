@@ -76,8 +76,19 @@ describe("Unified WeChat-as-Context (青简·尺素) Loopback Guard & Supervisor
       );
       expect(dashRes?.status).toBe(200);
       const dashHtml = await dashRes!.text();
-      expect(dashHtml).toContain("微信尺素 (文章 · 速记 · 定时任务)");
-      expect(dashHtml).toContain("推送到手机微信");
+      expect(dashHtml).toContain("微信尺素");
+      expect(dashHtml).toContain("/workbench/assets/scripts/app.js");
+
+      const overviewJsRes = await handleDashboardHttpRequest(
+        mockDaemon,
+        new Request("http://127.0.0.1:19527/workbench/assets/scripts/views/overview.js", {
+          headers: { Host: "127.0.0.1:19527" },
+        }),
+        new URL("http://127.0.0.1:19527/workbench/assets/scripts/views/overview.js"),
+        "127.0.0.1"
+      );
+      expect(overviewJsRes?.status).toBe(200);
+      expect(await overviewJsRes!.text()).toContain("推送到手机微信");
 
       const apiUrl = new URL("http://127.0.0.1:19527/api/wechat/overview?limit=10");
       const apiRes = await handleDashboardHttpRequest(

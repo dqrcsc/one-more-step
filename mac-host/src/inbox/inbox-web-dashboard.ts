@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { OmsDaemon } from "../daemon/oms-daemon.js";
 import { PhoneSessionManager } from "../transport/session-manager.js";
+import { handleWorkbenchHttpRequest } from "../workbench/workbench-server.js";
 import type { IntentTag } from "@oms/shared-protocol";
 
 function isLoopbackHost(hostname: string): boolean {
@@ -100,6 +101,9 @@ export async function handleDashboardHttpRequest(
   url: URL,
   clientIp = "127.0.0.1"
 ): Promise<Response | null> {
+  const workbenchRes = await handleWorkbenchHttpRequest(daemon, req, url, clientIp);
+  if (workbenchRes) return workbenchRes;
+
   const isWeChatRoute =
     url.pathname === "/wechat" ||
     url.pathname.startsWith("/wechat/") ||

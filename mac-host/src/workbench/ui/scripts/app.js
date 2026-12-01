@@ -1,0 +1,322 @@
+import { apiGet, escapeHtml } from "./api.js";
+import { renderOverviewView } from "./views/overview.js";
+import { renderInboxView } from "./views/inbox.js";
+import { renderAgentsView } from "./views/agents.js";
+import { renderWeChatView } from "./views/wechat.js";
+import { renderKnowledgeView } from "./views/knowledge.js";
+import { renderSettingsView } from "./views/settings.js";
+
+const ROUTES = {
+  overview: { title: "总览与手机", subtitle: "实时设备协同、AirPods 路由与远程操控台", render: renderOverviewView },
+  inbox: { title: "收件箱", subtitle: "验证码、文件投递流、语音转写与浏览器直传", render: renderInboxView },
+  agents: { title: "智能体与路由", subtitle: "四端智能体会话、Git Diff 与可视化路由策略", render: renderAgentsView },
+  wechat: { title: "微信尺素", subtitle: "公众号文章伴读、速记对话与定时早报", render: renderWeChatView },
+  knowledge: { title: "记忆与知识", subtitle: "今日简报、待办承诺、活记忆 V2、Vault 与 EPUB", render: renderKnowledgeView },
+  settings: { title: "设置与诊断", subtitle: "全量系统配置与 LAN / BLE / WAN 三通道诊断", render: renderSettingsView },
+};
+
+const COMMANDS = [
+  { label: "前往：总览与手机", route: "overview" },
+  { label: "前往：收件箱", route: "inbox" },
+  { label: "前往：智能体与路由", route: "agents" },
+  { label: "前往：微信尺素", route: "wechat" },
+  { label: "前往：记忆与知识", route: "knowledge" },
+  { label: "前往：设置与诊断", route: "settings" },
+  { label: "打开：手机独立同屏窗口 (/mirror)", href: "/mirror" },
+  { label: "打开：无线安装与配对页 (/install)", href: "/install" },
+  { label: "切换：浅色 / 深色 / 跟随系统主题", action: "toggle-theme" },
+];
+
+let currentRoute = "overview";
+let currentParams = {};
+let activeViewClickHandler = null;
+let renderSeq = 0;
+
+function toast(msg, isError = false) {
+  const host = document.getElementById("toastHost");
+  if (!host) return;
+  const el = document.createElement("div");
+  el.className = `toast ${isError ? "error" : ""}`;
+  el.textContent = msg;
+  host.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function openDrawer(title, subtitle, bodyHtml) {
+  document.getElementById("drawerTitle").textContent = title || "详情";
+  document.getElementById("drawerSubtitle").textContent = subtitle || "";
+  document.getElementById("drawerBody").innerHTML = bodyHtml || "";
+  document.getElementById("drawerBackdrop").classList.remove("hidden");
+  document.getElementById("detailDrawer").classList.remove("hidden");
+}
+
+function closeDrawer() {
+  document.getElementById("drawerBackdrop").classList.add("hidden");
+  document.getElementById("detailDrawer").classList.add("hidden");
+}
+
+function openLightbox(src) {
+  const img = document.getElementById("lightboxImg");
+  img.src = src;
+  document.getElementById("lightboxBackdrop").classList.remove("hidden");
+}
+
+function closeLightbox() {
+  document.getElementById("lightboxBackdrop").classList.add("hidden");
+  document.getElementById("lightboxImg").src = "";
+}
+
+function applyTheme(mode) {
+  const root = document.documentElement;
+  if (mode === "light" || mode === "dark") {
+    root.setAttribute("data-theme", mode);
+  } else {
+    root.removeAttribute("data-theme");
+  }
+  try {
+    localStorage.setItem("oms_workbench_theme", mode);
+  } catch {}
+}
+
+function cycleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || "system";
+  const next = cur === "system" ? "light" : cur === "light" ? "dark" : "system";
+  applyTheme(next);
+  toast(next === "system" ? "主题：跟随 macOS 系统" : next === "light" ? "主题：浅色模式" : "主题：深色模式");
+}
+
+function renderCmdList(query = "") {
+  const q = query.trim().toLowerCase();
+  const list = document.getElementById("cmdList");
+  const matches = COMMANDS.filter((c) => !q || c.label.toLowerCase().includes(q));
+  list.innerHTML = matches
+    .map(
+      (c, i) =>
+        `<button class="cmd-row" data-cmd-idx="${i}"><span>${escapeHtml(c.label)}</span><span class="muted" style="font-size:11px;">回车</span></button>`
+    )
+    .join("");
+  list.dataset.matches = JSON.stringify(matches);
+}
+
+function openCmd() {
+  document.getElementById("cmdBackdrop").classList.remove("hidden");
+  const input = document.getElementById("cmdInput");
+  input.value = "";
+  renderCmdList("");
+  setTimeout(() => input.focus(), 20);
+}
+
+function closeCmd() {
+  document.getElementById("cmdBackdrop").classList.add("hidden");
+}
+
+async function refreshSidebarStatus() {
+  try {
+    const [inboxRes, diagRes] = await Promise.all([
+      apiGet("/api/inbox?limit=40").catch(() => null),
+      apiGet("/api/workbench/diagnostics").catch(() => null),
+    ]);
+    const tier = diagRes?.diagnostics?.activeTier || inboxRes?.activeTier || "DISCONNECTED";
+    const dot = document.getElementById("connDot");
+    const label = document.getElementById("connLabel");
+    dot.className = "status-dot " + (tier === "DISCONNECTED" ? "offline" : tier === "WAN_RELAY" ? "warn" : "online");
+    label.textContent =
+      tier === "LAN_DIRECT" ? "LAN 直连在线" : tier === "BT_RFCOMM" ? "BLE 蓝牙在线" : tier === "WAN_RELAY" ? "WAN 跨网在线" : "手机未连接";
+
+    const st = inboxRes?.phoneStatus || diagRes?.diagnostics?.phoneStatus;
+    const miniPhone = document.getElementById("miniPhoneText");
+    if (st?.deviceModel) {
+      const bat = typeof st.batteryLevel === "number" ? ` ${st.batteryLevel}%` : "";
+      miniPhone.textContent = `${st.deviceModel}${bat}`;
+    } else {
+      miniPhone.textContent = "未连接";
+    }
+
+    const aw = diagRes?.diagnostics?.stayAwake;
+    const miniAwake = document.getElementById("miniAwakeText");
+    if (aw) {
+      miniAwake.textContent = aw.policy === "auto_away" ? "智能离席" : aw.policy === "always" ? "常开" : "关闭";
+    }
+
+    const unread = (inboxRes?.items || []).filter((i) => !i.processed).length;
+    const badge = document.getElementById("inboxUnreadBadge");
+    if (unread > 0) {
+      badge.textContent = String(unread > 99 ? "99+" : unread);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  } catch {}
+}
+
+async function renderCurrentRoute() {
+  const seq = ++renderSeq;
+  const meta = ROUTES[currentRoute] || ROUTES.overview;
+  document.getElementById("pageTitle").textContent = meta.title;
+  document.getElementById("pageSubtitle").textContent = meta.subtitle;
+
+  document.querySelectorAll("#sidebarNav .nav-item").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.route === currentRoute);
+  });
+
+  const container = document.getElementById("viewContainer");
+  activeViewClickHandler = null;
+
+  const ctx = {
+    setContent(html) {
+      if (seq !== renderSeq) return;
+      container.innerHTML = html;
+    },
+    bindClickHandler(fn) {
+      if (seq !== renderSeq) return;
+      activeViewClickHandler = fn;
+    },
+    toast,
+    openDrawer,
+    closeDrawer,
+    openLightbox,
+    refresh: () => renderCurrentRoute(),
+    navigate,
+  };
+
+  try {
+    await meta.render(ctx, currentParams);
+  } catch (err) {
+    container.innerHTML = `<div class="card empty-state">加载失败：${escapeHtml(err?.message || "未知错误")}</div>`;
+  }
+}
+
+function navigate(route, params = {}) {
+  const normalized = ROUTES[route] ? route : "overview";
+  currentRoute = normalized;
+  currentParams = params || {};
+  const qs = new URLSearchParams(currentParams).toString();
+  const nextHash = `#${normalized}${qs ? `?${qs}` : ""}`;
+  if (window.location.hash !== nextHash) {
+    window.history.replaceState(null, "", nextHash);
+  }
+  closeDrawer();
+  renderCurrentRoute();
+}
+
+function parseInitialRoute() {
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("embed") === "hud") {
+    document.body.classList.add("embed-hud");
+  }
+  const mod = url.searchParams.get("module") || url.searchParams.get("mod");
+  if (mod === "wechat") return { route: "wechat", params: {} };
+  if (mod === "wxconfig") return { route: "settings", params: {} };
+  if (url.pathname === "/inbox" && !window.location.hash) return { route: "inbox", params: {} };
+
+  const hash = window.location.hash.replace(/^#/, "");
+  if (!hash) return { route: "overview", params: {} };
+  const [routePart, queryPart] = hash.split("?");
+  const params = {};
+  if (queryPart) {
+    for (const [k, v] of new URLSearchParams(queryPart).entries()) {
+      params[k] = v;
+    }
+  }
+  return { route: ROUTES[routePart] ? routePart : "overview", params };
+}
+
+// Expose global deep-link API for native oms-mac-hud WKWebView
+window.omsNavigate = (route, params = {}) => {
+  navigate(route, params);
+};
+
+// Global event delegation
+document.addEventListener("click", async (e) => {
+  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-kn], [data-st], [data-cmd-idx]");
+  if (!target) return;
+
+  if (target.dataset.stopProp === "true") return;
+
+  if (target.dataset.cmdIdx !== undefined) {
+    const matches = JSON.parse(document.getElementById("cmdList").dataset.matches || "[]");
+    const cmd = matches[Number(target.dataset.cmdIdx)];
+    closeCmd();
+    if (cmd?.route) navigate(cmd.route);
+    else if (cmd?.href) window.open(cmd.href, "_blank", "noopener");
+    else if (cmd?.action === "toggle-theme") cycleTheme();
+    return;
+  }
+
+  const action = target.dataset.action;
+  if (action === "nav") {
+    navigate(target.dataset.route || "overview");
+    return;
+  }
+  if (action === "refresh-current") {
+    refreshSidebarStatus();
+    renderCurrentRoute();
+    toast("已刷新");
+    return;
+  }
+  if (action === "toggle-theme") {
+    cycleTheme();
+    return;
+  }
+  if (action === "open-cmd") {
+    openCmd();
+    return;
+  }
+  if (action === "close-cmd") {
+    if (e.target.id === "cmdBackdrop") closeCmd();
+    return;
+  }
+  if (action === "close-drawer") {
+    closeDrawer();
+    return;
+  }
+  if (action === "lightbox") {
+    openLightbox(target.dataset.src);
+    return;
+  }
+  if (action === "close-lightbox") {
+    closeLightbox();
+    return;
+  }
+
+  if (activeViewClickHandler) {
+    await activeViewClickHandler(target, e);
+  }
+});
+
+document.getElementById("cmdInput")?.addEventListener("input", (e) => {
+  renderCmdList(e.target.value);
+});
+
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    const open = !document.getElementById("cmdBackdrop").classList.contains("hidden");
+    if (open) closeCmd();
+    else openCmd();
+  } else if (e.key === "Escape") {
+    closeCmd();
+    closeDrawer();
+    closeLightbox();
+  }
+});
+
+window.addEventListener("hashchange", () => {
+  const { route, params } = parseInitialRoute();
+  currentRoute = route;
+  currentParams = params;
+  renderCurrentRoute();
+});
+
+// Boot
+try {
+  const savedTheme = localStorage.getItem("oms_workbench_theme");
+  if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
+} catch {}
+
+const init = parseInitialRoute();
+currentRoute = init.route;
+currentParams = init.params;
+renderCurrentRoute();
+refreshSidebarStatus();
+setInterval(refreshSidebarStatus, 10000);

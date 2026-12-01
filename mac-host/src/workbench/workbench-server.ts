@@ -1,0 +1,178 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { OmsDaemon } from "../daemon/oms-daemon.js";
+import { PhoneSessionManager } from "../transport/session-manager.js";
+import { handleWorkbenchAgentsRequest } from "./api-agents.js";
+import { handleWorkbenchKnowledgeRequest } from "./api-knowledge.js";
+import { handleWorkbenchSettingsRequest } from "./api-settings.js";
+
+const UI_ROOT = path.resolve(import.meta.dir, "ui");
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+const WORKBENCH_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'";
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1";
+}
+
+function resolveContainedAsset(relPath: string): string | null {
+  if (!relPath || relPath.includes("\0") || relPath.startsWith("/") || relPath.startsWith("\\")) {
+    return null;
+  }
+  const normalized = path.posix.normalize(relPath.replace(/\\/g, "/"));
+  if (normalized === ".." || normalized.startsWith("../") || normalized.includes("/../")) {
+    return null;
+  }
+  let rootReal: string;
+  try {
+    rootReal = fs.realpathSync(UI_ROOT);
+  } catch {
+    return null;
+  }
+  const candidate = path.resolve(rootReal, normalized);
+  if (candidate !== rootReal && !candidate.startsWith(rootReal + path.sep)) {
+    return null;
+  }
+  if (!fs.existsSync(candidate)) return null;
+  try {
+    const real = fs.realpathSync(candidate);
+    if (real !== rootReal && !real.startsWith(rootReal + path.sep)) {
+      return null;
+    }
+    const stat = fs.statSync(real);
+    if (!stat.isFile()) return null;
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+export async function handleWorkbenchHttpRequest(
+  daemon: OmsDaemon,
+  req: Request,
+  url: URL,
+  clientIp = "127.0.0.1"
+): Promise<Response | null> {
+  const isWorkbenchRoute =
+    url.pathname === "/dashboard" ||
+    url.pathname === "/inbox" ||
+    url.pathname === "/workbench" ||
+    url.pathname.startsWith("/workbench/") ||
+    url.pathname.startsWith("/api/workbench/");
+
+  if (!isWorkbenchRoute) return null;
+
+  const requestHost = req.headers.get("host");
+  let validHost = isLoopbackHost(url.hostname);
+  if (requestHost) {
+    try {
+      validHost = validHost && isLoopbackHost(new URL(`http://${requestHost}`).hostname);
+    } catch {
+      validHost = false;
+    }
+  }
+  if (!PhoneSessionManager.isLoopbackAddress(clientIp) || !validHost) {
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        error: "Forbidden: Mac OMS Workbench and API are strictly restricted to localhost (127.0.0.1 / ::1).",
+      }),
+      {
+        status: 403,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      }
+    );
+  }
+
+  const fetchSite = req.headers.get("sec-fetch-site");
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        error: "Forbidden cross-site request to localhost workbench.",
+      }),
+      {
+        status: 403,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      }
+    );
+  }
+
+  if (url.pathname.startsWith("/api/workbench/agents") || url.pathname === "/api/workbench/routing") {
+    return handleWorkbenchAgentsRequest(daemon, req, url);
+  }
+  if (url.pathname.startsWith("/api/workbench/knowledge")) {
+    return handleWorkbenchKnowledgeRequest(daemon, req, url);
+  }
+  if (url.pathname.startsWith("/api/workbench/settings") || url.pathname.startsWith("/api/workbench/diagnostics")) {
+    return handleWorkbenchSettingsRequest(daemon, req, url);
+  }
+
+  if (url.pathname === "/dashboard" || url.pathname === "/inbox" || url.pathname === "/workbench") {
+    const indexPath = resolveContainedAsset("index.html");
+    if (!indexPath) {
+      return new Response("Workbench UI not found", { status: 500 });
+    }
+    const html = fs.readFileSync(indexPath, "utf8");
+    return new Response(html, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": WORKBENCH_CSP,
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+      },
+    });
+  }
+
+  if (url.pathname.startsWith("/workbench/assets/") && req.method === "GET") {
+    const rawRel = url.pathname.slice("/workbench/assets/".length);
+    let decodedRel = "";
+    try {
+      decodedRel = decodeURIComponent(rawRel);
+    } catch {
+      return new Response("Bad asset path", { status: 400 });
+    }
+    if (decodedRel.includes("..")) {
+      return new Response("Forbidden asset path", { status: 403 });
+    }
+    const filePath = resolveContainedAsset(decodedRel);
+    if (!filePath) {
+      return new Response("Asset not found", { status: 404 });
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const mime = MIME_BY_EXT[ext] || "application/octet-stream";
+    return new Response(Bun.file(filePath), {
+      status: 200,
+      headers: {
+        "Content-Type": mime,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
+  return new Response(JSON.stringify({ ok: false, error: "Not found" }), {
+    status: 404,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
