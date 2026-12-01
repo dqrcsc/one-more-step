@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, spyOn } from "bun:test";
 import { OmsDaemon } from "../src/daemon/oms-daemon.js";
 import { BluetoothBridgeServer } from "../src/transport/bluetooth-bridge-client.js";
 import fs from "node:fs";
@@ -250,11 +250,18 @@ test("AirPods bridge supplies a native deadline and cancels a timed-out request"
   const packets: any[] = [];
   (bridge as any).activeClient = {};
   (bridge as any).sendToBridge = (packet: any) => packets.push(packet);
-  const started = Date.now();
-  const result = await bridge.connectAirpodsToMac("AA:BB:CC:DD:EE:FF", 10);
+  const started = 1796100000000;
+  const clock = spyOn(Date, "now").mockReturnValue(started);
+  let pending: Promise<Record<string, any>>;
+  try {
+    pending = bridge.connectAirpodsToMac("AA:BB:CC:DD:EE:FF", 10);
+  } finally {
+    clock.mockRestore();
+  }
+  const result = await pending;
   expect(result.ok).toBe(false);
-  expect(packets[0].deadlineMs).toBeGreaterThanOrEqual(started);
-  expect(packets[0].deadlineMs).toBeLessThanOrEqual(started + 10);
+  // A 10 ms caller budget leaves zero native time after the response margin.
+  expect(packets[0].deadlineMs).toBe(started);
   expect(packets[1]).toEqual({ type: "airpods_cancel", reqId: packets[0].reqId });
   (bridge as any).handleBridgeMessage({ type: "airpods_cmd_result", reqId: packets[0].reqId, ok: true });
   expect((bridge as any).pendingCmdWaiters.size).toBe(0);

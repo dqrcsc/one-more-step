@@ -86,8 +86,8 @@ class OmsNotificationListenerService : NotificationListenerService() {
         }
 
         val candidates = listOfNotNull(
-            bigText,
             messagingTexts.lastOrNull(),
+            bigText,
             text,
             ticker,
             subText
@@ -100,20 +100,34 @@ class OmsNotificationListenerService : NotificationListenerService() {
 
         val effectiveSenderHint = messagingSender ?: title
         val sbnKey = sbn.key ?: "$pkg:${sbn.id}"
-        for (candidate in candidates) {
-            val preview = OtpExtractor.extractOtp(candidate, effectiveSenderHint, pkg) ?: continue
-            val prevForKey = seenNotificationCodes[sbnKey]
-            if (prevForKey != null && prevForKey.first.equals(preview.code, ignoreCase = true)) {
-                return
-            }
-            seenNotificationCodes[sbnKey] = preview.code to now
-            val matched = OtpExtractor.onCandidateTextReceived(
+        val matched = NotificationOtpPolicy.deliver(
+            candidates, effectiveSenderHint, pkg, seenNotificationCodes[sbnKey]?.first
+        ) { candidate ->
+            OtpExtractor.onCandidateTextReceived(
                 rawText = candidate,
                 senderHint = effectiveSenderHint,
                 sourcePackage = pkg,
                 eventTimestampMs = notifWhen.takeIf { it > 0L }
             )
-            if (matched != null) break
         }
+        if (matched != null) seenNotificationCodes[sbnKey] = NotificationOtpPolicy.signature(matched) to now
+    }
+}
+
+/** A repeated preview skips only itself; the newest independent message must still be considered. */
+internal object NotificationOtpPolicy {
+    fun signature(match: OtpMatch): String = "${match.code.lowercase()}|${match.sender?.trim()?.lowercase().orEmpty()}"
+
+    fun deliver(
+        candidates: List<String>, senderHint: String?, sourcePackage: String, seenSignature: String?,
+        accept: (String) -> OtpMatch?
+    ): OtpMatch? {
+        for (candidate in candidates) {
+            val preview = OtpExtractor.extractOtp(candidate, senderHint, sourcePackage) ?: continue
+            if (signature(preview) == seenSignature) continue
+            val accepted = accept(candidate)
+            if (accepted != null) return accepted
+        }
+        return null
     }
 }

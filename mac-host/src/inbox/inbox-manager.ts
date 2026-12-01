@@ -191,8 +191,7 @@ export class InboxManager {
         otpSender &&
         prevSender !== otpSender &&
         !prevSender.includes(otpSender) &&
-        !otpSender.includes(prevSender) &&
-        (candTail.length < 6 || prevTail !== candTail)
+        !otpSender.includes(prevSender)
       ) {
         continue;
       }

@@ -2577,7 +2577,7 @@ class OmsTransportClient(
                     directFallbackHttpsClient = baseHttpClient.takeIf { it !== githubHttpsClient },
                     onProgress = progressReporter
                 )
-            } catch (lanErr: Exception) {
+            } catch (lanErr: OtaDownloadNetworkException) {
                 if (!isLanHttp) throw lanErr
                 val ghFallbackUrl = "https://github.com/dqrcsc/one-more-step/releases/download/v${ota.remoteVersionName}/OneMoreStep-v${ota.remoteVersionName}.apk"
                 val ghMetadata = metadata.copy(url = ghFallbackUrl)
@@ -2589,6 +2589,8 @@ class OmsTransportClient(
                     onProgress = progressReporter
                 )
             }
+        } catch (cancel: CancellationException) {
+            throw cancel
         } catch (e: Exception) {
             val errMsg = e.message ?: "下载或校验失败"
             _otaStateFlow.value = OtaUiState.Error(errMsg, ota)
@@ -2739,6 +2741,8 @@ class OmsTransportClient(
 
         checkOtaUpdate { res ->
             autoOtaJobRunning.set(false)
+            // A check started before a manual download must not replace its progress or start a second job.
+            if (_otaStateFlow.value is OtaUiState.Downloading) return@checkOtaUpdate
             if (!res.ok) {
                 return@checkOtaUpdate
             }

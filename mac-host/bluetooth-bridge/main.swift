@@ -820,6 +820,7 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
     private var activeCentralId: UUID? = nil
     private var announcedCentrals: Set<UUID> = []
     private var txQueue: [Data] = []
+    private var drainGeneration: UInt = 0
     private var drainRetryScheduled: Bool = false
     private var drainStallCount: Int = 0
     private let maxTxQueueSlices = 16384
@@ -864,8 +865,7 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
                         self.notifyFrameToPhone(rawData)
                     }
                 case "drop_tx_queue":
-                    self.txQueue.removeAll()
-                    self.drainStallCount = 0
+                    self.resetTxQueue()
                 case "airpods_config":
                     if let autoSw = msg["autoSwitch"] as? Bool {
                         self.airpodsController.autoSwitchEnabled = autoSw
@@ -936,8 +936,7 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
     private func handleSystemWillSleep() {
         systemSleeping = true
         airpodsController.pauseForSleep()
-        txQueue.removeAll()
-        drainStallCount = 0
+        resetTxQueue()
 
         let previousCentralId = activeCentralId ?? subscribedCentrals.last?.identifier
         subscribedCentrals.removeAll()
@@ -1006,6 +1005,7 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
             }
             return
         }
+        if let active = activeCentralId { evictDeadCentral(active) }
         if peripheral.state == .poweredOn {
             setupServiceAndAdvertise()
         }
@@ -1092,10 +1092,11 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
            let match = subscribedCentrals.last(where: { $0.identifier == active }) {
             return match
         }
-        return subscribedCentrals.last
+        return nil
     }
 
     private func announceCentralIfNeeded(_ central: CBCentral, reason: String) {
+        guard activeCentralId == nil || activeCentralId == central.identifier else { return }
         touchCentral(central)
         guard !announcedCentrals.contains(central.identifier) else { return }
         announcedCentrals.insert(central.identifier)
@@ -1109,7 +1110,6 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
         if request.characteristic.uuid == CHAR_MAC_INFO_UUID {
-            touchCentral(request.central)
             if request.offset > macInfoJsonData.count {
                 peripheral.respond(to: request, withResult: .invalidOffset)
                 return
@@ -1117,9 +1117,12 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
             request.value = macInfoJsonData.subdata(in: request.offset..<macInfoJsonData.count)
             peripheral.respond(to: request, withResult: .success)
             let central = request.central
-            if !announcedCentrals.contains(central.identifier) {
+            if activeCentralId == nil {
+                let generation = drainGeneration
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    self?.announceCentralIfNeeded(central, reason: "readFallback")
+                    guard let self = self, self.activeCentralId == nil,
+                          self.drainGeneration == generation else { return }
+                    self.announceCentralIfNeeded(central, reason: "readFallback")
                 }
             }
         } else {
@@ -1129,6 +1132,12 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         guard let firstReq = requests.first else { return }
+        guard requests.allSatisfy({ $0.characteristic.uuid == CHAR_FRAME_PIPE_UUID &&
+            (activeCentralId == nil || $0.central.identifier == activeCentralId) &&
+            $0.central.identifier == firstReq.central.identifier }) else {
+            peripheral.respond(to: firstReq, withResult: .insufficientAuthorization)
+            return
+        }
         for req in requests {
             announceCentralIfNeeded(req.central, reason: "write")
             if req.characteristic.uuid == CHAR_FRAME_PIPE_UUID, let val = req.value {
@@ -1151,25 +1160,16 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
-        // New CCCD subscription replaces stale queued frames from any previous attempt
-        txQueue.removeAll()
-        drainStallCount = 0
-        announcedCentrals.remove(central.identifier)
+        guard characteristic.uuid == CHAR_FRAME_PIPE_UUID else { return }
+        // A pipe subscription is an explicit session boundary, unlike a discovery read.
+        if let previous = activeCentralId { evictDeadCentral(previous) }
+        resetTxQueue()
         announceCentralIfNeeded(central, reason: "subscribed")
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
-        subscribedCentrals.removeAll { $0.identifier == central.identifier }
-        centralLastActiveAt.removeValue(forKey: central.identifier)
-        announcedCentrals.remove(central.identifier)
-        if activeCentralId == central.identifier {
-            activeCentralId = subscribedCentrals.last?.identifier
-        }
-        if subscribedCentrals.isEmpty {
-            txQueue.removeAll()
-            drainStallCount = 0
-            ipc.sendJson(["type": "central_disconnected", "centralId": central.identifier.uuidString])
-        }
+        guard characteristic.uuid == CHAR_FRAME_PIPE_UUID else { return }
+        evictDeadCentral(central.identifier)
     }
 
     func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
@@ -1177,18 +1177,21 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
         drainTxQueue()
     }
 
-    private func evictDeadCentral(_ deadId: UUID) {
+    private func resetTxQueue() {
         txQueue.removeAll()
         drainStallCount = 0
-        subscribedCentrals.removeAll { $0.identifier == deadId }
-        centralLastActiveAt.removeValue(forKey: deadId)
-        announcedCentrals.remove(deadId)
-        if activeCentralId == deadId {
-            activeCentralId = subscribedCentrals.last?.identifier
-        }
-        if subscribedCentrals.isEmpty {
-            ipc.sendJson(["type": "central_disconnected", "centralId": deadId.uuidString])
-        }
+        drainGeneration &+= 1
+        drainRetryScheduled = false
+    }
+
+    private func evictDeadCentral(_ deadId: UUID) {
+        guard activeCentralId == deadId else { return }
+        resetTxQueue()
+        subscribedCentrals.removeAll()
+        centralLastActiveAt.removeAll()
+        announcedCentrals.removeAll()
+        activeCentralId = nil
+        ipc.sendJson(["type": "central_disconnected", "centralId": deadId.uuidString])
     }
 
     private func notifyFrameToPhone(_ data: Data) {
@@ -1220,8 +1223,9 @@ final class OmsBluetoothBridge: NSObject, CBPeripheralManagerDelegate {
     private func scheduleSingleDrainRetry() {
         guard !drainRetryScheduled else { return }
         drainRetryScheduled = true
+        let generation = drainGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.drainGeneration == generation else { return }
             self.drainRetryScheduled = false
             self.drainTxQueue(fromTimer: true)
         }

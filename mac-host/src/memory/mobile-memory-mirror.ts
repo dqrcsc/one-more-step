@@ -445,25 +445,41 @@ export class MobileMemoryMirror {
   }
 
   public promoteToVault(params: MemoryPromoteVaultParams): MemoryPromoteVaultResult {
-    const vaultRoot = this.resolveVaultRoot();
-    const subFolder =
-      params.kind === "botanical_specimen"
-        ? path.join(vaultRoot, "00_Inbox", "FieldGuide")
-        : path.join(vaultRoot, "00_Inbox", "MobileHighlights");
-    fs.mkdirSync(subFolder, { recursive: true });
-
-    const dateStr = new Date(params.createdAtMs || Date.now()).toISOString().slice(0, 10);
-    const safeStem = this.sanitizeFileName(params.slugHint || params.title || params.kind);
-
     const rejectPromotion = (message: string): never => {
       const err = new Error(message) as Error & { code?: number };
       err.code = -32602;
       throw err;
     };
+    // RPC payloads and old queue rows are not protected by TypeScript interfaces.
+    if (!params || typeof params !== "object" || Array.isArray(params)) rejectPromotion("Invalid promotion payload");
+    for (const field of ["itemId", "title", "markdownContent"] as const) {
+      if (typeof params[field] !== "string") rejectPromotion(`Invalid promotion ${field}`);
+    }
+    if (!params.itemId.trim()) rejectPromotion("Promotion itemId is required");
+    if (!["chat_highlight", "botanical_specimen"].includes(params.kind)) rejectPromotion("Invalid promotion kind");
+    for (const field of ["slugHint", "imageFileName", "jpegBase64"] as const) {
+      if (params[field] !== undefined && typeof params[field] !== "string") rejectPromotion(`Invalid promotion ${field}`);
+    }
+    if (params.createdAtMs !== undefined &&
+        (!Number.isSafeInteger(params.createdAtMs) || params.createdAtMs < 0 || params.createdAtMs > 8.64e15)) {
+      rejectPromotion("Invalid promotion createdAtMs");
+    }
+    const encodedImage = params.jpegBase64?.trim() || "";
+    if (encodedImage.length > Math.ceil(4 * 1024 * 1024 / 3) * 4 ||
+        (encodedImage && (encodedImage.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encodedImage)))) {
+      rejectPromotion("Invalid promotion image encoding or size");
+    }
+    const image = encodedImage ? Buffer.from(encodedImage, "base64") : undefined;
+    if (image && (image.length > 4 * 1024 * 1024 || image.toString("base64") !== encodedImage)) {
+      rejectPromotion("Invalid promotion image encoding or size");
+    }
 
-    if (!params.itemId?.trim()) rejectPromotion("Promotion itemId is required");
-    const image = params.jpegBase64?.trim() ? Buffer.from(params.jpegBase64, "base64") : undefined;
-    if (image && image.length > 4 * 1024 * 1024) rejectPromotion("Promotion image exceeds 4 MiB");
+    const vaultRoot = this.resolveVaultRoot();
+    const subFolder = params.kind === "botanical_specimen"
+      ? path.join(vaultRoot, "00_Inbox", "FieldGuide")
+      : path.join(vaultRoot, "00_Inbox", "MobileHighlights");
+    const dateStr = new Date(params.createdAtMs || Date.now()).toISOString().slice(0, 10);
+    const safeStem = this.sanitizeFileName(params.slugHint || params.title || params.kind);
     // Exclude volatile request timestamp `createdAtMs` so re-promoting the same specimen/card idempotently succeeds.
     const digest = crypto.createHash("sha256").update(JSON.stringify([
       vaultRoot, params.kind, params.title, params.slugHint || "", params.markdownContent || "",
@@ -471,7 +487,16 @@ export class MobileMemoryMirror {
     ])).digest("hex");
     const previous = this.db.query("SELECT digest, result_json FROM vault_promotions WHERE item_id = ?")
       .get(params.itemId) as {digest: string; result_json: string} | null;
-    if (previous && previous.digest !== digest) rejectPromotion("Promotion itemId already used with different content");
+    // v3.6.4 reserved paths before writing files and hashed the original timestamp.
+    // Accept that exact old payload, then upgrade only after file verification/commit.
+    const legacyDigest = crypto.createHash("sha256").update(JSON.stringify([
+      vaultRoot, params.kind, params.title, params.slugHint || "", params.markdownContent || "",
+      params.createdAtMs || 0, params.imageFileName || "", image?.toString("base64") || ""
+    ])).digest("hex");
+    if (previous && previous.digest !== digest && previous.digest !== legacyDigest) {
+      rejectPromotion("Promotion itemId already used with different content");
+    }
+    fs.mkdirSync(subFolder, { recursive: true });
     let result: MemoryPromoteVaultResult;
     if (previous) {
       result = JSON.parse(previous.result_json);
@@ -506,6 +531,10 @@ export class MobileMemoryMirror {
       body = `![[assets/${path.basename(result.savedImagePath)}]]\n\n${body}`;
     }
     writeOnce(result.savedNotePath, Buffer.from(body.endsWith("\n") ? body : `${body}\n`));
+    if (previous && previous.digest !== digest) {
+      this.db.query("UPDATE vault_promotions SET digest = ? WHERE item_id = ? AND digest = ?")
+        .run(digest, params.itemId, previous.digest);
+    }
     return result;
   }
 

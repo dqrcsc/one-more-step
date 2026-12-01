@@ -229,10 +229,9 @@ object OtpExtractor {
             val prevSender = normalizeBrandSender(prev.sender)
             val prevApp = prev.sourceApp?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
 
-            // Explicit different brand senders (e.g. "飞书" vs "小红书") with different message tails are independent
+            // Explicit different brands are independent even when OTP digits and templates match.
             if (prevSender != null && candSender != null &&
-                prevSender != candSender && !prevSender.contains(candSender) && !candSender.contains(prevSender) &&
-                (candTail.length < 6 || prev.normalizedTail != candTail)
+                prevSender != candSender && !prevSender.contains(candSender) && !candSender.contains(prevSender)
             ) {
                 continue
             }

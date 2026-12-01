@@ -8,6 +8,7 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -15,6 +16,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.File
+import java.io.FilterInputStream
+import java.io.IOException
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.UUID
@@ -34,6 +37,15 @@ sealed class OtaUiState {
     data class NeedsInstallPermission(val ota: OtaCheckResult, val apkFile: File) : OtaUiState()
     data class InstallerLaunched(val ota: OtaCheckResult, val apkFile: File) : OtaUiState()
     data class Error(val message: String, val ota: OtaCheckResult? = null) : OtaUiState()
+}
+
+/** Only HTTP/request/body-read failures authorize a different download route. */
+internal class OtaDownloadNetworkException(message: String?, cause: IOException? = null) : IOException(message, cause)
+
+private inline fun <T> otaNetworkIo(block: () -> T): T = try {
+    block()
+} catch (error: IOException) {
+    throw OtaDownloadNetworkException(error.message, error)
 }
 
 /** Downloads privately, supports verified background pre-download, and never hands an unverified APK to an external app. */
@@ -59,6 +71,8 @@ class VerifiedOtaInstaller(private val context: Context) {
     ): File = prepareMutex.withLock {
         metadata.validate()
         withContext(Dispatchers.IO) {
+            val downloadContext = coroutineContext
+            downloadContext.ensureActive()
             val dir = File(context.cacheDir, "verified_ota").apply { mkdirs() }
             val safeKey = metadata.sha256.lowercase().take(16)
             val target = File(dir, "update_$safeKey.apk")
@@ -85,8 +99,9 @@ class VerifiedOtaInstaller(private val context: Context) {
                 val part = File(dir, "${UUID.randomUUID()}.part.apk")
                 var committed = false
                 try {
+                    downloadContext.ensureActive()
                     executeFollowingValidatedRedirects(metadata, primaryClient, httpsClient).use { response ->
-                        check(response.isSuccessful) { "APK 下载失败：HTTP ${response.code}" }
+                        if (!response.isSuccessful) throw OtaDownloadNetworkException("APK 下载失败：HTTP ${response.code}")
                         val body = checkNotNull(response.body) { "APK 下载内容为空" }
                         val length = body.contentLength()
                         require(
@@ -96,9 +111,16 @@ class VerifiedOtaInstaller(private val context: Context) {
                         val effectiveTotal = if (metadata.size > 0L) metadata.size else length.coerceAtLeast(0L)
                         var lastEmitMs = 0L
                         var lastPct = -1
-                        body.byteStream().use { input ->
+                        // Classify reads at their source, so output/write/sync failures stay local.
+                        val networkInput = object : FilterInputStream(body.byteStream()) {
+                            override fun read(): Int = otaNetworkIo { super.read() }
+                            override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+                                otaNetworkIo { super.read(buffer, offset, length) }
+                        }
+                        networkInput.use { input ->
                             FileOutputStream(part).use { output ->
                                 VerifiedOtaPolicy.copyAndVerify(input, output, metadata) { dl, _ ->
+                                    downloadContext.ensureActive()
                                     val now = System.currentTimeMillis()
                                     val pct = if (effectiveTotal > 0L) ((dl * 100L) / effectiveTotal).toInt().coerceIn(0, 100) else 0
                                     if (dl == effectiveTotal || pct != lastPct || now - lastEmitMs >= 120L) {
@@ -111,7 +133,9 @@ class VerifiedOtaInstaller(private val context: Context) {
                             }
                         }
                     }
+                    downloadContext.ensureActive()
                     verifyArchiveIdentity(part, metadata)
+                    downloadContext.ensureActive()
                     if (target.exists()) target.delete()
                     check(part.renameTo(target)) { "无法保存已验证 APK" }
                     committed = true
@@ -124,14 +148,13 @@ class VerifiedOtaInstaller(private val context: Context) {
 
             try {
                 downloadOnce(client, fallbackHttpsClient)
-            } catch (firstErr: Exception) {
-                if (directFallbackHttpsClient != null && directFallbackHttpsClient !== fallbackHttpsClient) {
-                    val retryInitial = if (metadata.url.startsWith("https://", ignoreCase = true)) {
-                        directFallbackHttpsClient
-                    } else {
-                        client
-                    }
-                    downloadOnce(retryInitial, directFallbackHttpsClient)
+            } catch (firstErr: OtaDownloadNetworkException) {
+                // LAN failure belongs to the caller's GitHub fallback, never retry the same LAN URL.
+                // Content/signature violations and coroutine cancellation must not trigger another download.
+                downloadContext.ensureActive()
+                if (metadata.url.startsWith("https://", ignoreCase = true) &&
+                    directFallbackHttpsClient != null && directFallbackHttpsClient !== fallbackHttpsClient) {
+                    downloadOnce(directFallbackHttpsClient, directFallbackHttpsClient)
                 } else {
                     throw firstErr
                 }
@@ -187,7 +210,9 @@ class VerifiedOtaInstaller(private val context: Context) {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build()
-            val response = hopClient.newCall(Request.Builder().url(currentUrl).get().build()).execute()
+            val response = otaNetworkIo {
+                hopClient.newCall(Request.Builder().url(currentUrl).get().build()).execute()
+            }
             if (response.code in setOf(301, 302, 303, 307, 308)) {
                 val loc = response.header("Location")
                 response.close()

@@ -91,4 +91,15 @@ class OtpDeduplicationTest {
         // After 31 minutes: even the same sender sending a fresh code with same digits is allowed
         assertFalse(OtpExtractor.isDuplicateOfRecent(xhs, history, t0 + 31 * 60_000L))
     }
+    @Test
+    fun distinctBrandsWithSameTemplateAndCodeAreNeverMerged() {
+        val now = 1_795_755_937_076L
+        val first = OtpExtractor.extractOtp("【飞书】验证码：192268，5分钟内有效。", null, "com.android.mms")!!
+        val second = OtpExtractor.extractOtp("【小红书】验证码：192268，5分钟内有效。", null, "com.android.mms")!!
+        for (delta in listOf(1_000L, 180_000L)) {
+            assertFalse(OtpExtractor.isDuplicateOfRecent(second, listOf(recordFrom(first, now)), now + delta))
+        }
+        val truncated = OtpExtractor.extractOtp("…验证码：192268，5分钟内有效。", null, "com.android.mms")!!
+        assertTrue(OtpExtractor.isDuplicateOfRecent(truncated, listOf(recordFrom(first, now)), now + 180_000L))
+    }
 }
