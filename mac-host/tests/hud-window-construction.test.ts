@@ -27,6 +27,17 @@ extension OmsMacHudAppDelegate {
         statusSnapshot.mirrorUrl = "http://127.0.0.1:23671/mirror?hud=1"
         precondition(validatedMirrorURL()?.port == 23671)
         statusSnapshot.mirrorUrl = nil
+        for invalidDash in ["http://example.com:19527/dashboard", "file:///tmp/dashboard", "http://127.0.0.1:19527/other", "http://user@127.0.0.1:19527/dashboard"] {
+            statusSnapshot.dashboardUrl = invalidDash
+            precondition(validatedDashboardURL() == nil)
+        }
+        statusSnapshot.dashboardUrl = "http://127.0.0.1:23671/dashboard"
+        precondition(validatedDashboardURL()?.port == 23671)
+        buildWorkbenchWindow()
+        guard let wbWin = workbenchWindow else { fatalError("No workbench window") }
+        precondition(wbWin.titlebarAppearsTransparent && wbWin.minSize.width == 920 && wbWin.minSize.height == 620)
+        precondition(windowShouldClose(wbWin) == false)
+        statusSnapshot.dashboardUrl = nil
         selectDetailTab(0)
         precondition(inboxContent?.isHidden == false)
         rebuildSidebarAndInspector()

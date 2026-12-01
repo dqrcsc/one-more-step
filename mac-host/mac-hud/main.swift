@@ -631,6 +631,10 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var mirrorLoadedURL: URL?
     private var mirrorMessage: NSTextField?
     private var mirrorRetry: NSButton?
+    private var workbenchWindow: NSWindow?
+    private var workbenchWebView: WKWebView?
+    private var workbenchLoadedBaseURL: URL?
+    private var workbenchStatusBanner: NSTextField?
     private var selectedDetailTab = 0
     private var sleepObserver: NSObjectProtocol?
 
@@ -647,10 +651,16 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             self?.handleEnvelope(env)
         }
         ipc.onConnectionChanged = { [weak self] connected in
-            guard let self = self, !connected else { return }
-            self.statusSnapshot.mirrorUrl = nil
-            self.destroyMirrorView()
-            self.mirrorMessage?.stringValue = "Mac 服务已断开，等待重新连接"
+            guard let self = self else { return }
+            if !connected {
+                self.statusSnapshot.mirrorUrl = nil
+                self.destroyMirrorView()
+                self.mirrorMessage?.stringValue = "Mac 服务已断开，等待重新连接"
+                self.workbenchStatusBanner?.stringValue = "Mac 服务已断开，等待自动重连…"
+                self.workbenchStatusBanner?.isHidden = false
+            } else {
+                self.workbenchStatusBanner?.isHidden = true
+            }
         }
         ipc.start()
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -717,7 +727,11 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) || event.modifierFlags.contains(.option) {
             showStatusContextMenu()
         } else {
-            toggleDetailPanel()
+            if validatedDashboardURL() != nil {
+                toggleWorkbenchWindow()
+            } else {
+                toggleDetailPanel()
+            }
         }
     }
 
@@ -742,17 +756,39 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         menu.addItem(wxEntry)
         menu.addItem(NSMenuItem.separator())
 
-        let openItem = NSMenuItem(title: "📬 查看最近投递（\(min(items.count, 25)) 条）", action: #selector(openDetailFromMenu), keyEquivalent: "")
-        openItem.target = self
-        menu.addItem(openItem)
+        let wbOverview = NSMenuItem(title: "🖥️ 打开 OMS 工作台", action: #selector(openWorkbenchOverviewFromMenu), keyEquivalent: "")
+        wbOverview.target = self
+        menu.addItem(wbOverview)
 
-        let wxItem = NSMenuItem(title: "💬 微信尺素伴读收件箱…", action: #selector(openWeChatFromMenu), keyEquivalent: "")
-        wxItem.target = self
-        menu.addItem(wxItem)
+        let wbInbox = NSMenuItem(title: "📬 收件箱（\(min(items.count, 25)) 条）", action: #selector(openWorkbenchInboxFromMenu), keyEquivalent: "")
+        wbInbox.target = self
+        menu.addItem(wbInbox)
 
-        let mirrorItem = NSMenuItem(title: "📱 手机镜像…", action: #selector(openMirrorFromMenu), keyEquivalent: "")
+        let wbAgents = NSMenuItem(title: "🤖 智能体与路由策略…", action: #selector(openWorkbenchAgentsFromMenu), keyEquivalent: "")
+        wbAgents.target = self
+        menu.addItem(wbAgents)
+
+        let wbWeChat = NSMenuItem(title: "💬 微信尺素伴读…", action: #selector(openWorkbenchWeChatFromMenu), keyEquivalent: "")
+        wbWeChat.target = self
+        menu.addItem(wbWeChat)
+
+        let wbKnowledge = NSMenuItem(title: "📚 记忆与知识台…", action: #selector(openWorkbenchKnowledgeFromMenu), keyEquivalent: "")
+        wbKnowledge.target = self
+        menu.addItem(wbKnowledge)
+
+        let wbSettings = NSMenuItem(title: "⚙️ 系统设置与诊断…", action: #selector(openWorkbenchSettingsFromMenu), keyEquivalent: "")
+        wbSettings.target = self
+        menu.addItem(wbSettings)
+
+        menu.addItem(NSMenuItem.separator())
+
+        let mirrorItem = NSMenuItem(title: "📱 手机独立镜像…", action: #selector(openMirrorFromMenu), keyEquivalent: "")
         mirrorItem.target = self
         menu.addItem(mirrorItem)
+
+        let quickHudItem = NSMenuItem(title: "⚡ 轻量悬浮收件箱…", action: #selector(openDetailFromMenu), keyEquivalent: "")
+        quickHudItem.target = self
+        menu.addItem(quickHudItem)
 
         let markAllItem = NSMenuItem(title: "✓ 清除菜单栏未读角标", action: #selector(clearUnreadBadges), keyEquivalent: "")
         markAllItem.target = self
@@ -768,6 +804,13 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
     }
+
+    @objc private func openWorkbenchOverviewFromMenu() { openWorkbenchWindow(route: "overview") }
+    @objc private func openWorkbenchInboxFromMenu() { openWorkbenchWindow(route: "inbox") }
+    @objc private func openWorkbenchAgentsFromMenu() { openWorkbenchWindow(route: "agents") }
+    @objc private func openWorkbenchWeChatFromMenu() { openWorkbenchWindow(route: "wechat") }
+    @objc private func openWorkbenchKnowledgeFromMenu() { openWorkbenchWindow(route: "knowledge") }
+    @objc private func openWorkbenchSettingsFromMenu() { openWorkbenchWindow(route: "settings") }
 
     @objc private func openDetailFromMenu() {
         openDetailPanel(selectingItemId: items.first?.itemId)
@@ -2117,6 +2160,107 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         return c.url
     }
 
+    private func validatedDashboardURL() -> URL? {
+        guard let raw = statusSnapshot.dashboardUrl, let c = URLComponents(string: raw),
+              c.scheme == "http", c.host == "127.0.0.1", c.user == nil, c.password == nil,
+              let port = c.port, (1...65535).contains(port), c.path == "/dashboard", c.fragment == nil
+        else { return nil }
+        return c.url
+    }
+
+    private func buildWorkbenchWindow() {
+        if workbenchWindow != nil { return }
+        let frame = NSRect(x: 0, y: 0, width: 1180, height: 780)
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        let win = NSWindow(contentRect: frame, styleMask: style, backing: .buffered, defer: false)
+        win.title = "青简 · 咫尺 OMS 工作台"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.minSize = NSSize(width: 920, height: 620)
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.setFrameAutosaveName("OmsWorkbenchWindow")
+        win.delegate = self
+
+        let root = NSView(frame: frame)
+        root.translatesAutoresizingMaskIntoConstraints = false
+        win.contentView = root
+
+        let config = WKWebViewConfiguration()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(web)
+
+        let banner = NSTextField(labelWithString: "")
+        banner.isHidden = true
+        banner.alignment = .center
+        banner.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        banner.textColor = .white
+        banner.wantsLayer = true
+        banner.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.92).cgColor
+        banner.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(banner)
+
+        NSLayoutConstraint.activate([
+            web.topAnchor.constraint(equalTo: root.topAnchor),
+            web.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            web.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            banner.topAnchor.constraint(equalTo: root.topAnchor),
+            banner.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            banner.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            banner.heightAnchor.constraint(equalToConstant: 26),
+        ])
+
+        workbenchWindow = win
+        workbenchWebView = web
+        workbenchStatusBanner = banner
+    }
+
+    private func toggleWorkbenchWindow() {
+        if let win = workbenchWindow, win.isVisible && win.isKeyWindow {
+            win.orderOut(nil)
+            return
+        }
+        openWorkbenchWindow(route: "overview")
+    }
+
+    private func openWorkbenchWindow(route: String = "overview") {
+        guard let baseURL = validatedDashboardURL() else {
+            openDetailPanel(selectingItemId: items.first?.itemId)
+            return
+        }
+        buildWorkbenchWindow()
+        guard let win = workbenchWindow, let web = workbenchWebView else { return }
+        let safeRoute = ["overview", "inbox", "agents", "wechat", "knowledge", "settings"].contains(route) ? route : "overview"
+
+        if workbenchLoadedBaseURL == baseURL, web.url != nil {
+            web.evaluateJavaScript("window.omsNavigate && window.omsNavigate('\(safeRoute)')", completionHandler: nil)
+        } else {
+            var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            comps?.queryItems = [URLQueryItem(name: "embed", value: "hud")]
+            comps?.fragment = safeRoute
+            if let targetURL = comps?.url {
+                workbenchLoadedBaseURL = baseURL
+                web.load(URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10))
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        clearUnreadBadges()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === workbenchWindow {
+            sender.orderOut(nil)
+            return false
+        }
+        return true
+    }
+
     @objc private func reloadMirrorView() {
         destroyMirrorView()
         if selectedDetailTab == 1 { loadMirrorView() }
@@ -2171,6 +2315,26 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if webView === workbenchWebView {
+            guard let url = navigationAction.request.url else {
+                decisionHandler(.cancel)
+                return
+            }
+            if url.absoluteString == "about:blank" {
+                decisionHandler(.allow)
+                return
+            }
+            let sameOrigin = url.scheme == "http" && url.host == "127.0.0.1" && url.port == workbenchLoadedBaseURL?.port
+            if sameOrigin && navigationAction.targetFrame?.isMainFrame == true {
+                decisionHandler(.allow)
+                return
+            }
+            if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                NSWorkspace.shared.open(url)
+            }
+            decisionHandler(.cancel)
+            return
+        }
         if webView === wxReaderWebView {
             if navigationAction.navigationType == .linkActivated,
                let url = navigationAction.request.url,
@@ -2191,7 +2355,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if webView === wxReaderWebView {
+        if webView === workbenchWebView || webView === wxReaderWebView {
             decisionHandler(.allow)
             return
         }
@@ -2202,18 +2366,34 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if webView === workbenchWebView {
+            workbenchStatusBanner?.stringValue = "无法连接 OMS 工作台，请确认 Mac 服务已启动"
+            workbenchStatusBanner?.isHidden = false
+            return
+        }
         mirrorPageFailed(webView, message: "无法连接本机镜像页面，请重新加载")
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if webView === workbenchWebView { return }
         mirrorPageFailed(webView, message: "镜像页面加载中断，请重新加载")
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === workbenchWebView {
+            workbenchLoadedBaseURL = nil
+            return
+        }
         mirrorPageFailed(webView, message: "镜像页面已退出，请重新加载后手动开始")
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if webView === workbenchWebView,
+           let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            NSWorkspace.shared.open(url)
+        }
         return nil
     }
 
