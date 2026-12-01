@@ -45,6 +45,7 @@ struct HudStatusSnapshot: Codable {
     let phoneName: String?
     let inboxDir: String?
     var mirrorUrl: String? = nil
+    var dashboardUrl: String? = nil
     var wechatRunning: Bool? = nil
     var wechatConfigured: Bool? = nil
     var wechatLastPoll: String? = nil

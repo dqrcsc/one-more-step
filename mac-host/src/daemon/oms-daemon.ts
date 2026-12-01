@@ -573,6 +573,217 @@ export class OmsDaemon {
     return this.setStayAwakePolicy(enabled ? "always" : "off");
   }
 
+  public getWorkbenchSettingsSnapshot() {
+    const wxSnap = this.wechat.getCachedSnapshot();
+    let macControlStatus: {
+      accessibilityTrusted?: boolean;
+      screenLocked?: boolean;
+      frontmostApp?: string;
+      helperInstalled?: boolean;
+    } = {};
+    try {
+      const snap = this.macControl.getStatusSnapshot(this.buildMacControlContext(), false);
+      macControlStatus = {
+        accessibilityTrusted: snap.accessibilityTrusted,
+        screenLocked: snap.screenLocked,
+        frontmostApp: snap.frontmostApp,
+        helperInstalled: true,
+      };
+    } catch {
+      macControlStatus = { accessibilityTrusted: false, helperInstalled: false };
+    }
+    const wanCfg = this.config.wanRelay;
+    const dingtalkCfg = this.config.dingtalk || { enabled: false };
+    return {
+      lanPort: this.config.lanPort,
+      wanRelayWssUrl: wanCfg?.wssUrl || this.config.wanRelayWssUrl || "",
+      wanRelayEnabled: Boolean(wanCfg?.enabled ?? (wanCfg?.wssUrl || this.config.wanRelayWssUrl)),
+      wanRelayAuthTokenConfigured: Boolean(wanCfg?.authToken),
+      wanRelayCaCertConfigured: Boolean(wanCfg?.caCertPem),
+      wanOtaDownloadUrl: this.config.wanOtaDownloadUrl || "",
+      stayAwakePolicy: this.getStayAwakePolicy(),
+      stayAwakeStatus: this.getStayAwakeStatus(),
+      enableBluetoothBridge: this.config.enableBluetoothBridge !== false,
+      enableWeChatBridge: this.config.enableWeChatBridge !== false,
+      wechatInternalPort: this.config.wechatInternalPort || 19529,
+      wechatStatus: {
+        running: wxSnap.running,
+        configured: wxSnap.credentialsConfigured,
+        lastPoll: wxSnap.lastPoll ?? null,
+      },
+      autoCopyTextToClipboard: this.config.autoCopyTextToClipboard !== false,
+      autoPreviewImageOnMac: this.config.autoPreviewImageOnMac !== false,
+      autoSyncOtpToMac: this.config.autoSyncOtpToMac !== false,
+      autoSyncWeChatToPhone: this.config.autoSyncWeChatToPhone !== false,
+      autoSwitchAirpods: this.config.autoSwitchAirpods !== false,
+      pauseOtherOnAirpodsSwitch: this.config.pauseOtherOnAirpodsSwitch !== false,
+      preferredAirpodsMac: this.config.preferredAirpodsMac || "",
+      preferredTtsVoice: this.resolveNeuralTtsVoice().alias,
+      preferredTtsVoiceInfo: this.resolveNeuralTtsVoice(),
+      ttsVoiceCatalog: NEURAL_TTS_VOICE_CATALOG,
+      preferredSimSlot: this.config.preferredSimSlot || "",
+      contacts: this.config.contacts || {},
+      unlockPinConfigured: Boolean(this.config.unlockPin),
+      unlockPatternConfigured: Boolean(this.config.unlockPattern),
+      unlockBounds: this.config.unlockBounds || "",
+      dingtalk: {
+        enabled: Boolean(dingtalkCfg.enabled),
+        webhookUrl: dingtalkCfg.webhookUrl || "",
+        secretConfigured: Boolean(dingtalkCfg.secret),
+      },
+      macControlStatus,
+    };
+  }
+
+  public async updateWorkbenchSettings(patch: Record<string, unknown>) {
+    if (typeof patch.autoCopyTextToClipboard === "boolean") {
+      this.config.autoCopyTextToClipboard = patch.autoCopyTextToClipboard;
+    }
+    if (typeof patch.autoPreviewImageOnMac === "boolean") {
+      this.config.autoPreviewImageOnMac = patch.autoPreviewImageOnMac;
+    }
+    if (typeof patch.autoSyncOtpToMac === "boolean") {
+      this.config.autoSyncOtpToMac = patch.autoSyncOtpToMac;
+    }
+    if (typeof patch.autoSyncWeChatToPhone === "boolean") {
+      this.config.autoSyncWeChatToPhone = patch.autoSyncWeChatToPhone;
+    }
+    if (typeof patch.autoSwitchAirpods === "boolean") {
+      this.config.autoSwitchAirpods = patch.autoSwitchAirpods;
+    }
+    if (typeof patch.pauseOtherOnAirpodsSwitch === "boolean") {
+      this.config.pauseOtherOnAirpodsSwitch = patch.pauseOtherOnAirpodsSwitch;
+    }
+    if (typeof patch.enableBluetoothBridge === "boolean") {
+      this.config.enableBluetoothBridge = patch.enableBluetoothBridge;
+    }
+    if (typeof patch.enableWeChatBridge === "boolean") {
+      this.config.enableWeChatBridge = patch.enableWeChatBridge;
+    }
+    if (typeof patch.preferredAirpodsMac === "string") {
+      this.config.preferredAirpodsMac = patch.preferredAirpodsMac.trim().toUpperCase() || undefined;
+    }
+    if (typeof patch.preferredTtsVoice === "string") {
+      this.config.preferredTtsVoice = patch.preferredTtsVoice.trim() || undefined;
+    }
+    if (typeof patch.preferredSimSlot === "string") {
+      const slot = patch.preferredSimSlot.trim();
+      this.config.preferredSimSlot = slot === "1" || slot === "2" ? slot : undefined;
+    }
+    if (typeof patch.unlockBounds === "string") {
+      this.config.unlockBounds = patch.unlockBounds.trim() || undefined;
+    }
+    if (typeof patch.unlockPin === "string") {
+      const trimmed = patch.unlockPin.trim();
+      if (trimmed) this.config.unlockPin = trimmed;
+    } else if (patch.clearUnlockPin === true) {
+      this.config.unlockPin = undefined;
+    }
+    if (typeof patch.unlockPattern === "string") {
+      const trimmed = patch.unlockPattern.trim();
+      if (trimmed) this.config.unlockPattern = trimmed;
+    } else if (patch.clearUnlockPattern === true) {
+      this.config.unlockPattern = undefined;
+    }
+    if (patch.contacts && typeof patch.contacts === "object" && !Array.isArray(patch.contacts)) {
+      const sanitized: Record<string, { number: string; sim?: string; note?: string }> = {};
+      for (const [name, entry] of Object.entries(patch.contacts as Record<string, any>)) {
+        const cleanName = String(name || "").trim();
+        const cleanNum = String(entry?.number || "").trim();
+        if (!cleanName || !cleanNum) continue;
+        sanitized[cleanName] = {
+          number: cleanNum,
+          ...(entry?.sim ? { sim: String(entry.sim).trim() } : {}),
+          ...(entry?.note ? { note: String(entry.note).trim() } : {}),
+        };
+      }
+      this.config.contacts = sanitized;
+    }
+    if (
+      patch.stayAwakePolicy === "auto_away" ||
+      patch.stayAwakePolicy === "always" ||
+      patch.stayAwakePolicy === "off"
+    ) {
+      this.config.stayAwakePolicy = patch.stayAwakePolicy;
+      this.config.stayAwakeEnabled = patch.stayAwakePolicy !== "off";
+      this.applyStayAwakeState(true);
+    }
+    if (typeof patch.wanRelayWssUrl === "string" || typeof patch.wanRelayAuthToken === "string" || typeof patch.wanRelayEnabled === "boolean") {
+      const current = this.config.wanRelay || {
+        enabled: false,
+        wssUrl: this.config.wanRelayWssUrl || "",
+        authToken: "",
+      };
+      const nextUrl =
+        typeof patch.wanRelayWssUrl === "string" ? patch.wanRelayWssUrl.trim() : current.wssUrl;
+      const nextToken =
+        typeof patch.wanRelayAuthToken === "string" && patch.wanRelayAuthToken.trim()
+          ? patch.wanRelayAuthToken.trim()
+          : current.authToken;
+      const nextEnabled =
+        typeof patch.wanRelayEnabled === "boolean" ? patch.wanRelayEnabled : Boolean(nextUrl);
+      this.config.wanRelayWssUrl = nextUrl || undefined;
+      this.config.wanRelay = {
+        ...current,
+        enabled: nextEnabled,
+        wssUrl: nextUrl,
+        authToken: nextToken,
+      };
+    }
+    if (patch.dingtalk && typeof patch.dingtalk === "object" && !Array.isArray(patch.dingtalk)) {
+      const dt = patch.dingtalk as Record<string, unknown>;
+      const prev = this.config.dingtalk || { enabled: false };
+      const nextSecret =
+        typeof dt.secret === "string" && dt.secret.trim()
+          ? dt.secret.trim()
+          : dt.clearSecret === true
+            ? undefined
+            : prev.secret;
+      const nextDingTalk: DingTalkConfig = {
+        enabled: typeof dt.enabled === "boolean" ? dt.enabled : prev.enabled,
+        webhookUrl: typeof dt.webhookUrl === "string" ? dt.webhookUrl.trim() || undefined : prev.webhookUrl,
+        ...(nextSecret ? { secret: nextSecret } : {}),
+      };
+      this.config.dingtalk = nextDingTalk;
+      this.dingtalk.updateConfig(nextDingTalk);
+    }
+    this.saveConfig();
+    this.syncAirpodsConfigToBridgeAndPhone();
+    this.syncMacHudState();
+    return this.getWorkbenchSettingsSnapshot();
+  }
+
+  public getDiagnosticsSnapshot() {
+    const wxSnap = this.wechat.getCachedSnapshot();
+    let macControlStatus: Record<string, unknown> = {};
+    try {
+      const snap = this.macControl.getStatusSnapshot(this.buildMacControlContext(), false);
+      macControlStatus = {
+        accessibilityTrusted: snap.accessibilityTrusted,
+        screenLocked: snap.screenLocked,
+        frontmostApp: snap.frontmostApp,
+      };
+    } catch {
+      macControlStatus = { accessibilityTrusted: false };
+    }
+    return {
+      activeTier: this.session.getActiveTier(),
+      phoneStatus: this.session.getPhoneStatus(),
+      connectionDiagnostics: this.session.getConnectionDiagnostics(),
+      wanRelay: this.session.getWanRelayStatus(),
+      stayAwake: this.getStayAwakeStatus(),
+      airpods: this.getAirpodsStatusSnapshot(),
+      wechat: {
+        running: wxSnap.running,
+        configured: wxSnap.credentialsConfigured,
+        lastPoll: wxSnap.lastPoll ?? null,
+      },
+      macControl: macControlStatus,
+      lanPort: this.config.lanPort,
+      timestampMs: Date.now(),
+    };
+  }
+
   private buildMacControlContext(): MacControlRuntimeContext {
     return {
       macId: this.identity.deviceId,
@@ -2170,6 +2381,7 @@ export class OmsDaemon {
       phoneName: this.session.getPhoneStatus()?.deviceModel,
       inboxDir: this.inbox.inboxRootDir,
       mirrorUrl: `http://127.0.0.1:${this.config.lanPort}/mirror?hud=1`,
+      dashboardUrl: `http://127.0.0.1:${this.config.lanPort}/dashboard`,
       wechatRunning: wxSnap.running,
       wechatConfigured: wxSnap.credentialsConfigured,
       wechatLastPoll: wxSnap.lastPoll ?? undefined,

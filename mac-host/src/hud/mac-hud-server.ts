@@ -26,6 +26,7 @@ export interface HudStatusPayload {
   phoneName?: string;
   inboxDir: string;
   mirrorUrl?: string;
+  dashboardUrl?: string;
   wechatRunning?: boolean;
   wechatConfigured?: boolean;
   wechatLastPoll?: string;
