@@ -168,7 +168,7 @@ const HELP_SECTIONS: Record<string, string> = {
     • oms wan doctor                              全链路诊断 HTTPS /health ➔ WebSocket 101 Upgrade ➔ v2 信箱轮询及反代修复建议
     • oms wan on | off                            启用或停用跨网远程加密通道
     • oms wan set --url <wss> --token <t> [--ca <pem>]  更新中继配置并自动加密同步至手机
-  oms stay-awake [status|auto|on|off]           Mac 离家驻守防休眠（托管 caffeinate -i -s：auto 离家自动驻守/回桌自动释放）
+  oms stay-awake [status|auto|on|off]           Mac 离家驻守防休眠（托管 caffeinate -i：允许锁屏不闲置休眠，且不阻止主动睡眠）
   oms pair [--json]                             生成 10 分钟有效的安全 v2 完整配对 URI 与本地无线安装页 (/install)
   oms ota                                       校验 SHA-256 与签名，向手机推送最新 APK 覆盖升级
   oms prefs [--auto-copy|--auto-preview|--auto-otp|--auto-wx-phone|--tts-voice|--unlock-pattern|--unlock-pin]

@@ -557,7 +557,7 @@ export class OmsDaemon {
       reason: this.stayAwakeLastReason,
       running,
       pid: running ? this.stayAwakeProc?.pid ?? null : null,
-      mode: "caffeinate -i -s (允许锁屏息屏，防止系统与网络休眠)",
+      mode: "caffeinate -i (允许锁屏息屏，防止闲置自动休眠，不阻止主动睡眠)",
     };
   }
 
@@ -637,7 +637,7 @@ export class OmsDaemon {
       return;
     }
     try {
-      const child = spawn("/usr/bin/caffeinate", ["-i", "-s", "-w", String(process.pid)], {
+      const child = spawn("/usr/bin/caffeinate", ["-i", "-w", String(process.pid)], {
         stdio: "ignore",
       });
       child.on("error", () => {
