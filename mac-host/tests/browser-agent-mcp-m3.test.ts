@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { OMS_MCP_TOOLS, OmsMcpServer } from "../src/mcp/server.js";
@@ -7,6 +8,7 @@ import { OmsDaemon } from "../src/daemon/oms-daemon.js";
 import {
   MAX_BROWSER_DOWNLOAD_BYTES,
   saveBrowserDownloadToMacInbox,
+  commitBrowserDownloadStream,
 } from "../src/inbox/browser-download-receiver.js";
 
 function makeTempDir(prefix = "oms-browser-m3-"): string {
@@ -204,6 +206,37 @@ describe("saveBrowserDownloadToMacInbox", () => {
   });
 });
 
+describe("verified browser Inbox streams", () => {
+  test("publishes the verified file once, checks caller and intent, and preserves colliding files", () => {
+    const dir = makeTempDir();
+    const downloads = path.join(dir, "browser_downloads");
+    fs.mkdirSync(downloads);
+    fs.writeFileSync(path.join(downloads, "report.pdf"), "previous download");
+    for (const size of [2, 25]) {
+      const data = Buffer.alloc(size * 1024 * 1024, size);
+      const sha256 = createHash("sha256").update(data).digest("hex");
+      const staged = path.join(dir, String(size));
+      fs.writeFileSync(staged, data);
+      const stream = { savedAbsPath: staged, sha256Actual: sha256, phoneId: "paired",
+        header: { fileName: "report.pdf", mimeType: "application/pdf", streamId: String(size), totalBytes: data.length,
+          chunkSize: 65536, totalChunks: data.length / 65536, sha256, intentTag: "browser_download" as const } };
+      expect(commitBrowserDownloadStream(stream, "other", "", downloads).ok).toBe(false);
+      expect(commitBrowserDownloadStream({ ...stream, header: { ...stream.header, intentTag: "default_inbox" } },
+        "paired", "", downloads).ok).toBe(false);
+      const receipt = commitBrowserDownloadStream(stream, "paired", "", downloads);
+      expect(receipt.ok).toBe(true);
+      expect(receipt.sha256).toBe(sha256);
+      expect(fs.existsSync(staged)).toBe(false);
+      expect(createHash("sha256").update(fs.readFileSync(receipt.savedPath!)).digest("hex")).toBe(sha256);
+      const retried = commitBrowserDownloadStream(stream, "paired", "", downloads);
+      expect(retried.savedPath).toBe(receipt.savedPath);
+      expect(retried.alreadySaved).toBe(true);
+    }
+    expect(fs.readFileSync(path.join(downloads, "report.pdf"), "utf8")).toBe("previous download");
+    expect(fs.readdirSync(downloads)).toHaveLength(3);
+  });
+});
+
 describe("OmsDaemon M3 browser IPC handlers", () => {
   test("validates URL schemes, forwards explore/handoff/download_to_mac to phone RPC, and falls back cleanly on older client", async () => {
     process.env.OMS_DISABLE_OSASCRIPT = "1";
@@ -267,9 +300,11 @@ describe("OmsDaemon M3 browser IPC handlers", () => {
     const dlRes = await daemon.handleIpcAction("phone_browser_download_to_mac", {
       url: "https://example.com/report.pdf",
       filename: "report.pdf",
+      sessionApproval: "one-time-test",
     });
     expect(dlRes.ok).toBe(true);
     expect(dlRes.echoMethod).toBe("browser.download_to_mac");
+    expect(dlRes.echoParams.sessionApproval).toBe("one-time-test");
 
     // Clean fallback on older Android client
     simulateOldClient = true;

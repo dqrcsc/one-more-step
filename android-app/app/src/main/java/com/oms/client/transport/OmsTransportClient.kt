@@ -93,6 +93,8 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.DataInputStream
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.net.DatagramPacket
@@ -1938,8 +1940,9 @@ class OmsTransportClient(
         return drainBleWriteQueue(gatt)
     }
 
-    private fun sendOnSource(frameBytes: ByteArray, source: FrameSource): Boolean {
+    private fun sendOnSource(frameBytes: ByteArray, source: FrameSource, expectedMacId: String? = null): Boolean {
         val link = secureLinks[source] ?: return false
+        if (expectedMacId != null && link.config.macId != expectedMacId) return false
         return synchronized(link.lock) {
             try {
                 check(sourceAuthenticated(source)) { "Secure connection is unavailable" }
@@ -2037,12 +2040,13 @@ class OmsTransportClient(
     fun sendRawFrame(frameBytes: ByteArray): Boolean =
         runCatching { sendOnSource(frameBytes, activeSource()) }.getOrDefault(false)
 
-    private suspend fun requestHost(request: JSONObject, source: FrameSource, timeoutMs: Long = 30_000): JSONObject {
+    private suspend fun requestHost(request: JSONObject, source: FrameSource, timeoutMs: Long = 30_000,
+                                    expectedMacId: String? = null): JSONObject {
         val id = request.getString("id")
         val pending = PendingReply(source, CompletableDeferred())
         check(pendingReplies.putIfAbsent(id, pending) == null)
         try {
-            check(sendOnSource(OmsFrameProtocol.encodeJsonRpc(request), source)) { "Connection unavailable" }
+            check(sendOnSource(OmsFrameProtocol.encodeJsonRpc(request), source, expectedMacId)) { "Connection unavailable" }
             val response = withTimeoutOrNull(timeoutMs) { pending.result.await() }
                 ?: throw IllegalStateException("Host acknowledgement timed out")
             response.optJSONObject("error")?.let { throw IllegalStateException(it.optString("message", "Host rejected request")) }
@@ -2957,16 +2961,56 @@ class OmsTransportClient(
         source: FrameSource = activeSource()
     ): String {
         require(bytes.size <= DeliveryPolicy.MAX_BYTES) { "File exceeds 64 MiB" }
+        return sendBinaryStream(fileName, mimeType, bytes.inputStream(), bytes.size, OmsFrameProtocol.sha256Hex(bytes), intentTag, source)
+    }
+
+    /** The same descriptor is used for both passes. The desktop verifies length and SHA-256 before commit. */
+    suspend fun pushBrowserDownload(input: FileInputStream, metadata: JSONObject): JSONObject {
+        fun error(code: String, retryable: Boolean) = OmsHostBridgeRouter.errorJson(code, retryable)
+        val size = input.channel.size()
+        if (size !in 1L..25L * 1024 * 1024) return error("INVALID_FILE_SIZE", false)
+        val source = runCatching { activeSource() }.getOrNull() ?: return error("MAC_OFFLINE", true)
+        val macId = secureLinks[source]?.config?.macId ?: return error("MAC_OFFLINE", true)
+        val expected = if (metadata.has("expectedMacId")) metadata.optString("expectedMacId") else null
+        if (!OmsHostBridgeRouter.permitsDownloadPeer(expected, macId)) return error("PEER_CHANGED", false)
+        // Known to older Macs, which reject a payload without file data.
+        val capability = callHostRpc("mac.inbox.push_file", JSONObject().put("operation", "stream_info"), 8_000L, expectedMacId = macId)
+            ?: return error("MAC_OFFLINE", true)
+        if (capability.optInt("version") != 1) return error("UNSUPPORTED_VERSION", false)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(64 * 1024)
+        input.channel.position(0)
+        var total = 0L
+        while (total < size) {
+            val n = input.read(buf, 0, minOf(buf.size.toLong(), size - total).toInt())
+            if (n < 0) return error("FILE_CHANGED", false)
+            digest.update(buf, 0, n)
+            total += n
+        }
+        if (input.read() != -1) return error("FILE_CHANGED", false)
+        val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+        input.channel.position(0)
+        val name = metadata.getString("fileName")
+        val mime = metadata.optString("mimeType", "application/octet-stream")
+        val id = sendBinaryStream(name, mime, input, size.toInt(), sha256, "browser_download", source, expectedMacId = macId)
+        return callHostRpc("mac.inbox.commit_stream", JSONObject()
+            .put("streamId", id)
+            .put("sourceUrl", metadata.optString("sourceUrl")), 20_000L, expectedMacId = macId)
+            ?: error("TRANSFER_UNCONFIRMED", true)
+    }
+
+    private fun sendBinaryStream(fileName: String, mimeType: String, input: InputStream, size: Int,
+                                 sha256: String, intentTag: String?, source: FrameSource, expectedMacId: String? = null): String {
         val streamId = OmsFrameProtocol.generateUuidV7()
         val chunkSize = if (source.tier == "BT_RFCOMM") 8192 else 65536
-        val totalChunks = ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
-        val sha256 = OmsFrameProtocol.sha256Hex(bytes)
+        val totalChunks = ((size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+        val reader = DataInputStream(input)
 
         val startHeader = JSONObject().apply {
             put("streamId", streamId)
             put("fileName", fileName)
             put("mimeType", mimeType)
-            put("totalBytes", bytes.size)
+            put("totalBytes", size)
             put("chunkSize", chunkSize)
             put("totalChunks", totalChunks)
             put("sha256", sha256)
@@ -2977,7 +3021,7 @@ class OmsTransportClient(
             OmsCoreForegroundService.setLowLatencyWifiNeeded("outgoing_stream", true)
         }
         try {
-            check(sendOnSource(OmsFrameProtocol.encodeStreamStart(startHeader), source)) { "Stream start send failed" }
+            check(sendOnSource(OmsFrameProtocol.encodeStreamStart(startHeader), source, expectedMacId)) { "Stream start send failed" }
 
             for (i in 0 until totalChunks) {
                 val ws = source.socket
@@ -2989,9 +3033,9 @@ class OmsTransportClient(
                     }
                 }
                 val start = i * chunkSize
-                val end = (start + chunkSize).coerceAtMost(bytes.size)
-                val slice = bytes.copyOfRange(start, end)
-                check(sendOnSource(OmsFrameProtocol.encodeStreamChunk(streamId, i, slice), source)) { "Stream chunk send failed" }
+                val slice = ByteArray(minOf(chunkSize, size - start))
+                reader.readFully(slice)
+                check(sendOnSource(OmsFrameProtocol.encodeStreamChunk(streamId, i, slice), source, expectedMacId)) { "Stream chunk send failed" }
             }
             return streamId
         } finally {
@@ -3610,7 +3654,7 @@ class OmsTransportClient(
             .put("method", method)
             .put("params", params)
         val effectiveTimeout = if (activeSrc.tier == "BT_RFCOMM") maxOf(timeoutMs, 15_000L) else timeoutMs
-        val resp = try { requestHost(rpcReq, activeSrc, effectiveTimeout) }
+        val resp = try { requestHost(rpcReq, activeSrc, effectiveTimeout, expectedMacId) }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { return null }
         return resp.optJSONObject("result") ?: resp

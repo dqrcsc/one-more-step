@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.Message
 import android.os.Messenger
 import com.oms.client.OmsApplication
@@ -35,6 +36,9 @@ object OmsHostBridgeRouter {
         "mac.chrome.open_url",
         "mac.chrome.enqueue_offline"
     )
+
+    internal fun permitsDownloadPeer(expectedMacId: String?, activeMacId: String): Boolean =
+        activeMacId.isNotBlank() && (expectedMacId == null || expectedMacId == activeMacId)
 
     fun isValidHttpUrl(rawUrl: String?): Boolean {
         val trimmed = rawUrl?.trim() ?: return false
@@ -139,6 +143,7 @@ class OmsHostBridgeService : Service() {
         const val ACTION_BIND_HOST_BRIDGE = "com.oms.client.action.BIND_HOST_BRIDGE"
         const val ALLOWED_CALLER_PACKAGE = "com.oms.browser"
         const val MSG_HOST_RPC = 301
+        const val MSG_HOST_FILE = 302
         const val MSG_HOST_REPLY = 400
         const val EXTRA_PAYLOAD = "payload"
     }
@@ -174,6 +179,31 @@ class OmsHostBridgeService : Service() {
                 return
             }
 
+            if (what == MSG_HOST_FILE) {
+                @Suppress("DEPRECATION")
+                val fd = msg.data.getParcelable<ParcelFileDescriptor>("file")
+                if (fd == null) {
+                    sendReply(replyTo, OmsHostBridgeRouter.errorJson("INVALID_FILE", false))
+                    return
+                }
+                val job = serviceScope.launch {
+                    val response = try {
+                        val params = JSONObject(rawPayload.orEmpty()).getJSONObject("params")
+                        val client = OmsApplication.instance?.transportClient
+                        if (client == null) OmsHostBridgeRouter.errorJson("MAC_OFFLINE", true)
+                        else ParcelFileDescriptor.AutoCloseInputStream(fd).use { input ->
+                            client.pushBrowserDownload(input, params)
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (e: Exception) {
+                        OmsHostBridgeRouter.errorJson("TRANSFER_FAILED", true, e.message)
+                    }
+                    sendReply(replyTo, response)
+                }
+                job.invokeOnCompletion { runCatching { fd.close() } }
+                return
+            }
             if (what != MSG_HOST_RPC) {
                 sendReply(replyTo, OmsHostBridgeRouter.errorJson("UNSUPPORTED_MESSAGE", retryable = false))
                 return
@@ -196,7 +226,10 @@ class OmsHostBridgeService : Service() {
                         client?.activeTierFlow?.value ?: "DISCONNECTED"
                     },
                     callHostRpc = { method, params, timeoutMs ->
-                        client?.callHostRpc(method, params, timeoutMs)
+                        val expected = if (method == "mac.inbox.push_file" && params.has("expectedMacId")) {
+                            params.optString("expectedMacId")
+                        } else null
+                        client?.callHostRpc(method, params, timeoutMs, expectedMacId = expected)
                     }
                 )
                 sendReply(replyTo, response)

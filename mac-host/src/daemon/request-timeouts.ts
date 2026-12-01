@@ -16,6 +16,7 @@ export function boundedControlDeadline(requested: unknown, maximumMs: number, no
 
 export function ipcTimeoutForAction(action: string, params: Record<string, any>): number {
   if (action === "airpods.switch_to_mac" || action === "airpods.switch_to_phone") return 35000;
+  if (action === "phone_browser_download_to_mac") return 230000;
   if (action === "phone_ota_update") return 155000;
   if (action === "phone_request_approval") return (approvalTimeoutSec(params.timeoutSec ?? 1800) + 20) * 1000;
   if (

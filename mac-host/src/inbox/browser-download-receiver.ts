@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { CompletedFileTransfer } from "../transport/session-manager.js";
 
 export const MAX_BROWSER_DOWNLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
 
@@ -25,6 +26,7 @@ export interface BrowserDownloadSaveResult {
     | "EMPTY_CONTENT"
     | "INVALID_BASE64"
     | "FILE_TOO_LARGE"
+    | "INVALID_STREAM"
     | "WRITE_FAILED";
   message?: string;
 }
@@ -187,4 +189,51 @@ export function saveBrowserDownloadToMacInbox(
       ? { mimeType: payload.mimeType.trim() }
       : {}),
   };
+}
+
+/** Publish a verified stream by linking the immutable staged file into the Inbox on the same volume. */
+export function commitBrowserDownloadStream(
+  stream: CompletedFileTransfer | undefined,
+  phoneId: string | undefined,
+  sourceUrl: unknown,
+  downloadsDir: string
+): BrowserDownloadSaveResult & { sha256?: string; alreadySaved?: boolean } {
+  if (!phoneId || !stream || stream.phoneId !== phoneId || stream.header.intentTag !== "browser_download") {
+    return { ok: false, code: "INVALID_STREAM" };
+  }
+  const { header, sha256Actual, savedAbsPath } = stream;
+  const name = sanitizeDownloadFileName(header.fileName);
+  if (!name) return { ok: false, code: "INVALID_FILENAME" };
+  if (header.totalBytes <= 0 || header.totalBytes > MAX_BROWSER_DOWNLOAD_BYTES) {
+    return { ok: false, code: "INVALID_STREAM" };
+  }
+  try {
+    const src = fs.statSync(savedAbsPath);
+    if (src.size !== header.totalBytes) return { ok: false, code: "INVALID_STREAM" };
+    fs.mkdirSync(downloadsDir, { recursive: true, mode: 0o700 });
+    const ext = path.extname(name);
+    const stem = ext ? name.slice(0, -ext.length) : name;
+    for (let n = 1; ; n++) {
+      const fileName = n === 1 ? name : `${stem}_${n}${ext}`;
+      const savedPath = path.join(downloadsDir, fileName);
+      let alreadySaved = false;
+      try {
+        fs.linkSync(savedAbsPath, savedPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        const existing = fs.lstatSync(savedPath);
+        if (existing.ino !== src.ino || existing.dev !== src.dev) continue;
+        alreadySaved = true;
+      }
+      if (savedAbsPath !== savedPath) {
+        // The verified source and Inbox are under the same OMS home. Keep just the published name.
+        fs.unlinkSync(savedAbsPath);
+        stream.savedAbsPath = savedPath;
+      }
+      return { ok: true, savedPath, fileName, sizeBytes: src.size, sha256: sha256Actual,
+        mimeType: header.mimeType, ...(typeof sourceUrl === "string" && sourceUrl ? { sourceUrl } : {}), alreadySaved };
+    }
+  } catch (err) {
+    return { ok: false, code: "WRITE_FAILED", message: String(err) };
+  }
 }

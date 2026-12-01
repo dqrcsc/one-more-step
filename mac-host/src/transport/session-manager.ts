@@ -74,6 +74,7 @@ export interface IncomingFileTransfer {
 }
 
 export interface CompletedFileTransfer {
+  phoneId?: string;
   header: StreamStartHeader;
   savedAbsPath: string;
   sha256Actual: string;
@@ -1870,7 +1871,7 @@ export class PhoneSessionManager extends EventEmitter {
       try {
         fs.chmodSync(savedAbsPath, 0o600);
       } catch {}
-      const completed: CompletedFileTransfer = { header: h, savedAbsPath, sha256Actual: actualSha256 };
+      const completed: CompletedFileTransfer = { header: h, savedAbsPath, sha256Actual: actualSha256, phoneId: pipe.phoneId };
       this.incomingStreams.delete(streamId);
       while (this.completedStreams.size >= 128) {
         const oldestKey = this.completedStreams.keys().next().value;

@@ -117,7 +117,7 @@ internal object BrowserVerificationBridge {
         if (operation !in UTILITY_OPERATIONS || macId.isBlank()) return failure("INVALID_ARGUMENT")
         val code = resolveExploreOpCode(operation) ?: return failure("INVALID_ARGUMENT")
         val payload = buildUtilityPayload(operation, params, macId, macName)
-        val timeoutMs = if (operation == "download_to_mac") 20_000L else 6_000L
+        val timeoutMs = if (operation == "download_to_mac") 210_000L else 6_000L
         return sendToBrowserService(context, code, payload, timeoutMs = timeoutMs)
     }
 }
