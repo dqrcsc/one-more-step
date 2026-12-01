@@ -151,7 +151,10 @@ final class MacAirPodsController {
     private let ipc: UnixSocketLineClient
     private let btWorkQueue = DispatchQueue(label: "com.oms.airpods.bt", qos: .userInitiated)
 
-    var autoSwitchEnabled: Bool = true
+    // Stay disabled until the daemon sends the persisted configuration.
+    var autoSwitchEnabled: Bool = false {
+        didSet { if !autoSwitchEnabled { autoGrabGate.invalidate() } }
+    }
     var pauseOtherOnSwitch: Bool = true
     var preferredMac: String? = nil
     var phoneAirpodsConnected: Bool = false
@@ -162,7 +165,8 @@ final class MacAirPodsController {
 
     private var lastActiveAirpodsMac: String? = nil
     private var suppressAutoGrabUntil: Date = .distantPast
-    private var wasNonAirpodsAudioRunning: Bool = false
+    private let autoGrabGate = AirPodsMediaGate()
+    private var lastAutoGrabDecision = ""
     private var lastNonAirpodsOutputDeviceId: AudioDeviceID = 0
     private var tempMutedDeviceId: AudioDeviceID = 0
     private var tempMuteRestoreTimer: DispatchWorkItem? = nil
@@ -703,6 +707,7 @@ final class MacAirPodsController {
 
     func pauseForSleep() {
         systemSleeping = true
+        autoGrabGate.invalidate()
         cancelAirpodsOperation()
         restoreTempMute()
     }
@@ -724,58 +729,39 @@ final class MacAirPodsController {
             let isDefAirpods = defName.localizedCaseInsensitiveContains("airpods")
             let running = isDeviceRunning(defId)
 
-            if isDefAirpods {
-                wasNonAirpodsAudioRunning = false
-                restoreTempMute()
-                reportStatusIfNeeded(force: forceBtRefresh || outputChanged)
-                return
+            let eligible = { [weak self] in
+                guard let self = self else { return false }
+                return self.autoSwitchEnabled && !self.systemSleeping && !self.phoneInCall &&
+                    Date() >= self.suppressAutoGrabUntil && self.getDefaultOutputDevice() == defId &&
+                    !self.getDeviceName(defId).localizedCaseInsensitiveContains("airpods") && self.isDeviceRunning(defId)
             }
-
-            // Check rising edge on non-AirPods output (e.g., MacBook Pro Speakers or Monitor)
-            let risingEdge = (!wasNonAirpodsAudioRunning && running)
-            wasNonAirpodsAudioRunning = running
-
-            if risingEdge && autoSwitchEnabled && Date() >= suppressAutoGrabUntil && !phoneInCall {
-                let paired = listPairedAirpods(forceRefresh: false)
-                if !paired.isEmpty {
-                    // If AirPods are currently connected on Phone, mute Mac speaker at 0ms to prevent speaker blast
-                    if phoneAirpodsConnected {
-                        tempMuteDeviceIfNeeded(defId, maxDurationSec: 3.8)
-                    }
-
-                    // Debounce 320ms to ignore short system notification clicks/beeps
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
-                        guard let self = self else { return }
-                        let curDefId = self.getDefaultOutputDevice()
-                        let curDefName = self.getDeviceName(curDefId)
-                        let stillNonAirpods = !curDefName.localizedCaseInsensitiveContains("airpods")
-                        let stillRunning = self.isDeviceRunning(curDefId)
-
-                        guard self.autoSwitchEnabled,
-                              stillNonAirpods,
-                              stillRunning,
-                              Date() >= self.suppressAutoGrabUntil,
-                              !self.phoneInCall else {
-                            self.restoreTempMute()
-                            return
-                        }
-
-                        guard let target = self.selectTargetAirpods(explicitMac: self.phoneAirpodsMac, forceRefresh: true) else {
-                            self.restoreTempMute()
-                            return
-                        }
-
-                        self.suppressAutoGrabUntil = Date().addingTimeInterval(4.5)
-                        self.ipc.sendJson([
-                            "type": "airpods_mac_claim_triggered",
-                            "targetMac": target.mac,
-                            "targetName": target.name,
-                            "reason": "mac_audio_started"
-                        ])
-                        self.connectAirpodsToMac(targetMac: target.mac, reqId: nil)
-                    }
-                }
+            let readPlaying: AirPodsMediaGate.ReadPlaying? = mediaRemoteGetIsPlaying.map { query in
+                { completion in query(DispatchQueue.main) { playing in completion(playing) } }
             }
+            autoGrabGate.observe(outputId: !isDefAirpods && running ? defId : nil,
+                readPlaying: readPlaying, eligible: eligible,
+                decision: { [weak self] reason in
+                    guard let self = self, self.lastAutoGrabDecision != reason else { return }
+                    self.lastAutoGrabDecision = reason
+                    self.ipc.sendJson(["type": "airpods_diagnostics", "diagnostics": [
+                        "operationId": "auto_probe", "action": "auto_claim", "finished": true,
+                        "atMs": Int(Date().timeIntervalSince1970 * 1000), "elapsedMs": 0,
+                        "events": [["stage": "media_gate", "reason": reason,
+                                    "outputName": defName, "elapsedMs": 0]]
+                    ]])
+                }, claim: { [weak self] in
+                    guard let self = self, eligible(),
+                          let target = self.selectTargetAirpods(explicitMac: self.phoneAirpodsMac, forceRefresh: true) else { return }
+                    // Do not mute speakers or disconnect the phone until playback is confirmed.
+                    if self.phoneAirpodsConnected { self.tempMuteDeviceIfNeeded(defId, maxDurationSec: 3.8) }
+                    self.suppressAutoGrabUntil = Date().addingTimeInterval(4.5)
+                    self.ipc.sendJson([
+                        "type": "airpods_mac_claim_triggered", "targetMac": target.mac,
+                        "targetName": target.name, "reason": "mac_media_started"
+                    ])
+                    self.connectAirpodsToMac(targetMac: target.mac, reqId: nil)
+                })
+            if isDefAirpods { restoreTempMute() }
 
             reportStatusIfNeeded(force: forceBtRefresh || outputChanged)
         }

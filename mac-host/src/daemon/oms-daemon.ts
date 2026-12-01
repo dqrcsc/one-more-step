@@ -3048,17 +3048,18 @@ export class OmsDaemon {
       const btSrc = path.join(macHostRoot, "bluetooth-bridge", "main.swift");
       const btOperationSrc = path.join(macHostRoot, "bluetooth-bridge", "AirPodsOperation.swift");
       const btNativeRequestSrc = path.join(macHostRoot, "bluetooth-bridge", "AirPodsNativeRequest.swift");
+      const btMediaGateSrc = path.join(macHostRoot, "bluetooth-bridge", "AirPodsMediaGate.swift");
       const btStat = fs.existsSync(btBin) ? fs.statSync(btBin) : null;
       const srcStat = fs.existsSync(btSrc) ? fs.statSync(btSrc) : null;
       if (
         this.config.enableBluetoothBridge &&
         process.platform === "darwin" &&
         srcStat &&
-        (!btStat || srcStat.mtimeMs > btStat.mtimeMs || fs.statSync(btOperationSrc).mtimeMs > btStat.mtimeMs || fs.statSync(btNativeRequestSrc).mtimeMs > btStat.mtimeMs)
+        (!btStat || srcStat.mtimeMs > btStat.mtimeMs || fs.statSync(btOperationSrc).mtimeMs > btStat.mtimeMs || fs.statSync(btNativeRequestSrc).mtimeMs > btStat.mtimeMs || fs.statSync(btMediaGateSrc).mtimeMs > btStat.mtimeMs)
       ) {
         try {
           fs.mkdirSync(path.dirname(btBin), { recursive: true });
-          execFileSync("swiftc", [btOperationSrc, btNativeRequestSrc, btSrc, "-o", btBin], { timeout: 30000, stdio: "ignore" });
+          execFileSync("swiftc", [btMediaGateSrc, btOperationSrc, btNativeRequestSrc, btSrc, "-o", btBin], { timeout: 30000, stdio: "ignore" });
         } catch {
           // ignore if swiftc / Xcode CLT is unavailable
         }
