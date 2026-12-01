@@ -12,6 +12,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -73,6 +74,7 @@ class LoopbackMixedGateway(
         for (conn in activeConnections) {
             val n = conn.node ?: continue
             if (SmartRegionRouter.nodeKey(n) == targetKey) {
+                activeConnections.remove(conn)
                 runCatching { conn.tunnel.close() }
                 runCatching { conn.client.close() }
             }
@@ -81,6 +83,7 @@ class LoopbackMixedGateway(
 
     fun closeAllConnections() {
         for (conn in activeConnections) {
+            activeConnections.remove(conn)
             runCatching { conn.tunnel.close() }
             runCatching { conn.client.close() }
         }
@@ -376,22 +379,39 @@ class LoopbackMixedGateway(
 }
 
 /**
- * High-level lifecycle manager for in-app proxy tunnel + OkHttpClient factory + Screen-On TLS Pre-warming.
+ * High-level lifecycle manager for in-app proxy tunnel + OkHttpClient factory + Screen-On TLS Pre-warming
+ * + Event-driven Self-Healing & Seamless Failover.
  */
 class OmsProxyManager(
     preferRegions: String = DEFAULT_PREFER_REGIONS,
-    maxPreferredLatencyMs: Double = DEFAULT_MAX_PREFER_LATENCY_MS
+    maxPreferredLatencyMs: Double = DEFAULT_MAX_PREFER_LATENCY_MS,
+    private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    @Volatile var isNetworkAvailableProvider: () -> Boolean = { true },
+    @Volatile var subscriptionUrlsProvider: () -> List<String> = { emptyList() },
+    @Volatile var subscriptionRefresher: ((List<String>) -> Int)? = null
 ) : AutoCloseable {
     val router = SmartRegionRouter(
         initialNodes = emptyList(),
         preferRegions = preferRegions,
-        maxPreferredLatencyMs = maxPreferredLatencyMs
+        maxPreferredLatencyMs = maxPreferredLatencyMs,
+        nowMsProvider = nowMsProvider
     )
     val gateway = LoopbackMixedGateway(router)
     val webViewGateway = LoopbackMixedGateway(router, requireAuth = false)
 
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lastPrewarmAtMs = AtomicLong(0L)
+    private val lastNetworkChangeAtMs = AtomicLong(0L)
+    private val lastAutoSubRefreshAtMs = AtomicLong(0L)
+    private val selfHealInFlight = AtomicBoolean(false)
+    private val autoSubRefreshInFlight = AtomicBoolean(false)
+    private val routeListeners = ConcurrentHashMap.newKeySet<() -> Unit>()
+    @Volatile
+    var lastSelfHealReason: String = ""
+        private set
+    @Volatile
+    var lastAutoSubRefreshReason: String = ""
+        private set
     private val directFetchClient = OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY)
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -401,14 +421,31 @@ class OmsProxyManager(
     @Volatile
     private var sharedProxiedClient: OkHttpClient? = null
 
+    init {
+        router.isNetworkAvailableProvider = { isNetworkAvailableProvider() }
+        router.onRouteChanged = { notifyRouteStateChanged() }
+    }
+
     companion object {
-        fun isAiGeoBlockResponse(statusCode: Int, bodyText: String): Boolean {
-            if (statusCode !in listOf(400, 403, 451)) return false
-            val low = bodyText.lowercase()
-            return low.contains("user location is not supported") ||
-                low.contains("unsupported_country_region_territory") ||
-                low.contains("country, region, or territory not supported") ||
-                low.contains("region is not supported")
+        const val DEFAULT_AUTO_SUB_REFRESH_COOLDOWN_MS = 900_000L // 15 minutes
+        const val DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS = 1_500L
+        const val DEFAULT_ACTIVE_AI_LATENCY_WARN_MS = 2_500.0
+
+        fun isAiGeoBlockResponse(statusCode: Int, bodyText: String): Boolean =
+            SmartRegionRouter.isAiGeoBlockResponse(statusCode, bodyText)
+    }
+
+    fun addRouteChangeListener(listener: () -> Unit) {
+        routeListeners.add(listener)
+    }
+
+    fun removeRouteChangeListener(listener: () -> Unit) {
+        routeListeners.remove(listener)
+    }
+
+    private fun notifyRouteStateChanged() {
+        for (listener in routeListeners) {
+            runCatching { listener() }
         }
     }
 
@@ -448,23 +485,42 @@ class OmsProxyManager(
      * handshake is rejected with Close 1007/1008 or times out waiting for setupComplete) so the very
      * next retry routes through a clean candidate node.
      */
-    fun penalizeActiveNodeForHost(host: String, geoBlocked: Boolean = false) {
+    private fun resolveActiveNodeForHost(host: String): ProxyNode? {
         val cleanHost = host.trim().lowercase()
-        val badNode = gateway.findActiveNodeForHost(cleanHost)
-            ?: router.lastUsedNodeForHost(cleanHost)
+        return router.lastUsedNodeForHost(cleanHost)
+            ?: gateway.findActiveNodeForHost(cleanHost)
             ?: router.bestNode
-            ?: return
+    }
+
+    fun penalizeActiveNodeForHost(
+        host: String,
+        geoBlocked: Boolean = false,
+        reason: String = if (geoBlocked) "ai_geo_blocked" else "client_reported"
+    ) {
+        if (!geoBlocked && !isNetworkAvailableProvider()) return
+        val prevKey = router.bestNode?.let(SmartRegionRouter::nodeKey)
+        val badNode = resolveActiveNodeForHost(host) ?: return
         if (geoBlocked) {
             router.markAiGeoBlocked(badNode)
         } else {
-            router.markFailure(badNode)
+            router.markFailure(badNode, reason)
         }
         evictStaleConnections(badNode)
+        val nextKey = router.bestNode?.let(SmartRegionRouter::nodeKey)
+        if (prevKey != nextKey) {
+            notifyRouteStateChanged()
+        }
+        if (!router.hasHealthyReadyAiCandidate()) {
+            triggerSubscriptionRefreshIfDue("penalize_exhausted")
+        } else if (router.healthyAiVerifiedCount() < 2) {
+            ensureHealthyAiPoolAsync("penalize_refill")
+        }
     }
 
     fun setRoutingPolicyAndEvict(mode: String, pinnedKey: String? = router.pinnedNodeKey) {
         router.setRoutingPolicy(mode, pinnedKey)
         evictStaleConnections()
+        notifyRouteStateChanged()
     }
 
     /**
@@ -484,6 +540,7 @@ class OmsProxyManager(
                 val nextKey = router.bestNode?.let(SmartRegionRouter::nodeKey)
                 if (prevKey != nextKey) {
                     evictStaleConnections()
+                    notifyRouteStateChanged()
                 }
             }
         }
@@ -496,6 +553,7 @@ class OmsProxyManager(
                     val nextKey = router.bestNode?.let(SmartRegionRouter::nodeKey)
                     if (prevKey != nextKey) {
                         evictStaleConnections()
+                        notifyRouteStateChanged()
                     }
                 }
             }
@@ -572,36 +630,106 @@ class OmsProxyManager(
                         .build()
                 } else null
             }
-            val geoFailoverInterceptor = Interceptor { chain ->
+            val smartProxyFailoverInterceptor = Interceptor { chain ->
                 val req = chain.request()
+                val host = req.url.host.lowercase()
                 val reqBody = req.body
                 val canReplay = reqBody == null || !reqBody.isOneShot()
-                val autoFailoverAllowed = canReplay &&
-                    !router.routing.equals("direct", ignoreCase = true) &&
-                    !router.routing.equals("manual", ignoreCase = true)
-                val maxAttempts = if (autoFailoverAllowed) 4 else 1
+                val routedThroughProxy = hasAvailableNodes() && !router.shouldUseDirect(host)
+                val autoFailoverAllowed = routedThroughProxy &&
+                    canReplay &&
+                    !router.routing.equals("direct", ignoreCase = true)
+                val maxAttempts = if (autoFailoverAllowed) {
+                    minOf(4, router.allNodesSnapshot().size.coerceAtLeast(1))
+                } else {
+                    1
+                }
 
                 var lastResp: okhttp3.Response? = null
                 for (attempt in 1..maxAttempts) {
-                    val resp = chain.proceed(req)
-                    if (resp.code in listOf(400, 403, 451)) {
+                    val attemptStartNs = System.nanoTime()
+                    val resp = try {
+                        chain.proceed(req)
+                    } catch (ioe: IOException) {
+                        if (chain.call().isCanceled() || !autoFailoverAllowed || !isNetworkAvailableProvider()) {
+                            throw ioe
+                        }
+                        val badNode = resolveActiveNodeForHost(host)
+                        if (badNode != null) {
+                            router.markFailure(badNode, "io_${ioe.javaClass.simpleName}")
+                            evictStaleConnections(badNode)
+                            notifyRouteStateChanged()
+                        }
+                        val now = nowMsProvider()
+                        val hasAlternative = router.orderedCandidates().any {
+                            it !== badNode && it.healthy && !it.aiGeoBlocked && it.cooldownUntilMs <= now
+                        }
+                        if (attempt < maxAttempts && hasAlternative) {
+                            continue
+                        }
+                        if (!router.hasHealthyReadyAiCandidate()) {
+                            triggerSubscriptionRefreshIfDue("io_exhausted")
+                        } else if (router.healthyAiVerifiedCount() < 2) {
+                            ensureHealthyAiPoolAsync("post_io_failure")
+                        }
+                        throw ioe
+                    }
+
+                    if (autoFailoverAllowed && resp.code in listOf(400, 403, 451)) {
                         val preview = runCatching { resp.peekBody(4096).string() }.getOrDefault("")
                         if (isAiGeoBlockResponse(resp.code, preview)) {
-                            val host = req.url.host
-                            val badNode = gateway.findActiveNodeForHost(host)
-                                ?: router.lastUsedNodeForHost(host)
-                                ?: router.bestNode
+                            val badNode = resolveActiveNodeForHost(host)
                             if (badNode != null) {
                                 router.markAiGeoBlocked(badNode)
-                                val hasCleanAlternative = router.orderedCandidates().any { !it.aiGeoBlocked && it.healthy }
+                                evictStaleConnections(badNode)
+                                notifyRouteStateChanged()
+                                val now = nowMsProvider()
+                                val hasCleanAlternative = router.orderedCandidates().any {
+                                    it !== badNode && !it.aiGeoBlocked && it.healthy && it.cooldownUntilMs <= now
+                                }
                                 if (attempt < maxAttempts && hasCleanAlternative) {
                                     resp.close()
-                                    evictStaleConnections(badNode)
                                     continue
+                                }
+                                if (!router.hasHealthyReadyAiCandidate()) {
+                                    triggerSubscriptionRefreshIfDue("geo_exhausted")
                                 }
                             }
                         }
                     }
+
+                    if (autoFailoverAllowed && resp.code in listOf(502, 503, 504)) {
+                        val badNode = resolveActiveNodeForHost(host)
+                        if (badNode != null) {
+                            router.markFailure(badNode, "http_${resp.code}")
+                            evictStaleConnections(badNode)
+                            notifyRouteStateChanged()
+                            val now = nowMsProvider()
+                            val hasAlternative = router.orderedCandidates().any {
+                                it !== badNode && !it.aiGeoBlocked && it.healthy && it.cooldownUntilMs <= now
+                            }
+                            if (attempt < maxAttempts && hasAlternative) {
+                                resp.close()
+                                continue
+                            }
+                            if (!router.hasHealthyReadyAiCandidate()) {
+                                triggerSubscriptionRefreshIfDue("http_5xx_exhausted")
+                            }
+                        }
+                    }
+
+                    if (routedThroughProxy && SmartRegionRouter.isAiApiHost(host) && resp.code in 200..499) {
+                        val usedNode = resolveActiveNodeForHost(host)
+                        if (usedNode != null && !usedNode.aiGeoBlocked) {
+                            val elapsedMs = (System.nanoTime() - attemptStartNs) / 1_000_000.0
+                            router.markSuccess(usedNode, elapsedMs, aiVerifiedHint = true)
+                        }
+                    }
+
+                    if (attempt > 1 && router.healthyAiVerifiedCount() < 2) {
+                        ensureHealthyAiPoolAsync("post_failover_refill")
+                    }
+
                     lastResp = resp
                     break
                 }
@@ -610,7 +738,7 @@ class OmsProxyManager(
             val client = OkHttpClient.Builder()
                 .proxySelector(selector)
                 .proxyAuthenticator(auth)
-                .addInterceptor(geoFailoverInterceptor)
+                .addInterceptor(smartProxyFailoverInterceptor)
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(90, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS)
@@ -638,21 +766,195 @@ class OmsProxyManager(
     }
 
     /**
-     * Triggered upon screen unlock (`ACTION_USER_PRESENT`), debounced by 3 minutes to save battery.
-     * Pre-establishes HTTP/2 TLS sockets to OpenAI & Gemini so the first user turn achieves <800ms TTFT.
+     * Event-driven Single-Flight background self-healing:
+     * validates the active node against the real Google AI TLS endpoint and replenishes Top-K hot standbys.
+     */
+    fun ensureHealthyAiPoolAsync(
+        reason: String,
+        forceProbeActive: Boolean = false,
+        topK: Int = 6,
+        timeoutMs: Int = 4500
+    ): Boolean {
+        if (!hasAvailableNodes() || router.routing.equals("direct", ignoreCase = true)) return false
+        if (!isNetworkAvailableProvider()) return false
+        if (!selfHealInFlight.compareAndSet(false, true)) return false
+        lastSelfHealReason = reason
+        bgScope.launch {
+            try {
+                ensureHealthyAiPoolBlocking(
+                    forceProbeActive = forceProbeActive,
+                    topK = topK,
+                    timeoutMs = timeoutMs
+                )
+            } finally {
+                selfHealInFlight.set(false)
+            }
+        }
+        return true
+    }
+
+    suspend fun ensureHealthyAiPoolNow(
+        forceProbeActive: Boolean = false,
+        topK: Int = 6,
+        timeoutMs: Int = 4500
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!hasAvailableNodes() || router.routing.equals("direct", ignoreCase = true)) return@withContext false
+        if (!isNetworkAvailableProvider()) return@withContext false
+        if (!selfHealInFlight.compareAndSet(false, true)) return@withContext false
+        try {
+            ensureHealthyAiPoolBlocking(forceProbeActive, topK, timeoutMs)
+            true
+        } finally {
+            selfHealInFlight.set(false)
+        }
+    }
+
+    private suspend fun ensureHealthyAiPoolBlocking(
+        forceProbeActive: Boolean,
+        topK: Int,
+        timeoutMs: Int
+    ) {
+        val prevKey = router.bestNode?.let(SmartRegionRouter::nodeKey)
+        val active = router.bestNode
+        var activeNeedsReplacement = active == null || !active.healthy || active.aiGeoBlocked
+
+        if (active != null && (forceProbeActive || !active.aiVerified || router.isActiveNodeStale())) {
+            val ms = router.probeAiEndpointForNodeBlocking(active, timeoutMs = timeoutMs)
+            if (!ms.isFinite() || ms > DEFAULT_ACTIVE_AI_LATENCY_WARN_MS || active.aiGeoBlocked) {
+                activeNeedsReplacement = true
+            }
+        }
+
+        if (activeNeedsReplacement || router.healthyAiVerifiedCount() < 2) {
+            runCatching {
+                router.probeTopAiCandidates(
+                    topK = topK,
+                    concurrency = 4,
+                    timeoutMs = timeoutMs,
+                    includeCoolingIfNeeded = !router.hasHealthyReadyAiCandidate(),
+                    skipFreshlyVerified = !forceProbeActive
+                )
+            }
+        }
+
+        val nextKey = router.bestNode?.let(SmartRegionRouter::nodeKey)
+        if (prevKey != nextKey) {
+            evictStaleConnections()
+            notifyRouteStateChanged()
+        }
+
+        if (!router.hasHealthyReadyAiCandidate()) {
+            refreshSubscriptionsIfDueBlocking("self_heal_exhausted")
+        }
+    }
+
+    /**
+     * Called by Android `ConnectivityManager.NetworkCallback` on Wi-Fi <-> 5G switches or reconnects.
+     * Evicts stale sockets immediately and verifies/heals the active AI route in the background.
+     */
+    fun onHostNetworkChanged(
+        hasInternet: Boolean,
+        debounceMs: Long = DEFAULT_NETWORK_CHANGE_DEBOUNCE_MS
+    ) {
+        if (!hasInternet) return
+        val now = nowMsProvider()
+        val prev = lastNetworkChangeAtMs.get()
+        if (now - prev < debounceMs) return
+        if (!lastNetworkChangeAtMs.compareAndSet(prev, now)) return
+
+        evictStaleConnections()
+        ensureHealthyAiPoolAsync(reason = "network_changed", forceProbeActive = true)
+    }
+
+    /**
+     * Silently refreshes proxy subscriptions when all nodes are exhausted, protected by a 15-minute cooldown
+     * and Single-Flight lock so offline periods never spin in a refresh loop.
+     */
+    fun triggerSubscriptionRefreshIfDue(
+        reason: String,
+        minCooldownMs: Long = DEFAULT_AUTO_SUB_REFRESH_COOLDOWN_MS
+    ): Boolean {
+        if (!isNetworkAvailableProvider()) return false
+        val urls = runCatching { subscriptionUrlsProvider() }.getOrDefault(emptyList())
+        if (urls.isEmpty()) return false
+        val now = nowMsProvider()
+        val prev = lastAutoSubRefreshAtMs.get()
+        if (prev > 0L && now - prev < minCooldownMs) return false
+        if (!autoSubRefreshInFlight.compareAndSet(false, true)) return false
+        if (!lastAutoSubRefreshAtMs.compareAndSet(prev, now)) {
+            autoSubRefreshInFlight.set(false)
+            return false
+        }
+        lastAutoSubRefreshReason = reason
+        bgScope.launch {
+            try {
+                executeSubscriptionRefreshAndHeal(urls)
+            } finally {
+                autoSubRefreshInFlight.set(false)
+            }
+        }
+        return true
+    }
+
+    suspend fun refreshSubscriptionsIfDueBlocking(
+        reason: String,
+        minCooldownMs: Long = DEFAULT_AUTO_SUB_REFRESH_COOLDOWN_MS
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isNetworkAvailableProvider()) return@withContext false
+        val urls = runCatching { subscriptionUrlsProvider() }.getOrDefault(emptyList())
+        if (urls.isEmpty()) return@withContext false
+        val now = nowMsProvider()
+        val prev = lastAutoSubRefreshAtMs.get()
+        if (prev > 0L && now - prev < minCooldownMs) return@withContext false
+        if (!autoSubRefreshInFlight.compareAndSet(false, true)) return@withContext false
+        if (!lastAutoSubRefreshAtMs.compareAndSet(prev, now)) {
+            autoSubRefreshInFlight.set(false)
+            return@withContext false
+        }
+        lastAutoSubRefreshReason = reason
+        try {
+            executeSubscriptionRefreshAndHeal(urls)
+        } finally {
+            autoSubRefreshInFlight.set(false)
+        }
+    }
+
+    private suspend fun executeSubscriptionRefreshAndHeal(urls: List<String>): Boolean {
+        val prevKey = router.bestNode?.let(SmartRegionRouter::nodeKey)
+        val refresher = subscriptionRefresher ?: { u -> refreshFromSubscriptionUrls(u) }
+        val count = runCatching { refresher(urls) }.getOrDefault(0)
+        if (count > 0) {
+            runCatching { router.probeTopAiCandidates(topK = 6, concurrency = 4, timeoutMs = 4500) }
+            evictStaleConnections()
+            if (router.bestNode?.let(SmartRegionRouter::nodeKey) != prevKey || count > 0) {
+                notifyRouteStateChanged()
+            }
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Triggered upon screen unlock (`ACTION_USER_PRESENT`) or foreground return, debounced to save battery.
+     * Verifies/heals stale or unhealthy AI routes before the user sends their first prompt, then pre-warms TLS sockets.
      */
     fun prewarmAiEndpointsIfDue(minIntervalMs: Long = 180_000L) {
-        if (!hasAvailableNodes()) return
-        val now = System.currentTimeMillis()
+        if (!hasAvailableNodes() || router.routing.equals("direct", ignoreCase = true)) return
+        if (!isNetworkAvailableProvider()) return
+        val now = nowMsProvider()
         val prev = lastPrewarmAtMs.get()
         if (now - prev < minIntervalMs) return
         if (!lastPrewarmAtMs.compareAndSet(prev, now)) return
 
         bgScope.launch {
-            val client = getOrCreateOkHttpClient()
+            val active = router.bestNode
+            if (active == null || !active.aiVerified || router.isActiveNodeStale()) {
+                runCatching { ensureHealthyAiPoolNow(forceProbeActive = true, topK = 6, timeoutMs = 4000) }
+            }
+            val client = getOrCreateOkHttpClient(connectTimeoutSec = 8, readTimeoutSec = 10)
             listOf(
-                "https://api.openai.com/v1/models",
-                "https://generativelanguage.googleapis.com/"
+                "https://generativelanguage.googleapis.com/",
+                "https://api.openai.com/v1/models"
             ).forEach { url ->
                 runCatching {
                     val req = Request.Builder().url(url).head().build()
@@ -676,6 +978,7 @@ class OmsProxyManager(
             if (prevKey != nextKey) {
                 evictStaleConnections()
             }
+            notifyRouteStateChanged()
             router.getNodesStatusViews()
         }
 
@@ -685,7 +988,14 @@ class OmsProxyManager(
                 SmartRegionRouter.nodeKey(it) == nodeKey || it.name == nodeKey
             } ?: return@withContext null
             val ms = router.probeSingleNodeBlocking(target, timeoutMs)
-            if (ms.isFinite()) ms.toLong() else null
+            if (ms.isFinite()) {
+                val aiMs = router.probeAiEndpointForNodeBlocking(target, timeoutMs = timeoutMs)
+                notifyRouteStateChanged()
+                if (aiMs.isFinite()) aiMs.toLong() else ms.toLong()
+            } else {
+                notifyRouteStateChanged()
+                null
+            }
         }
 
     suspend fun probeAiEndpointsConnectivity(

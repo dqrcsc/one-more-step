@@ -1,6 +1,10 @@
 package com.oms.client
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import com.oms.client.capability.NotificationExecutor
 import com.oms.client.cockpit.ChatMemoryRepository
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
@@ -50,6 +54,45 @@ class OmsApplication : Application() {
         private set
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var lastDefaultNetworkHandle: Long = -1L
+
+    private fun isDeviceInternetAvailable(): Boolean {
+        return runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
+    }
+
+    private fun registerProxyNetworkMonitor() {
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            lastDefaultNetworkHandle = cm.activeNetwork?.networkHandle ?: -1L
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val handle = network.networkHandle
+                    val changed = lastDefaultNetworkHandle != -1L && lastDefaultNetworkHandle != handle
+                    val recoveredFromOutage = lastDefaultNetworkHandle == -1L
+                    lastDefaultNetworkHandle = handle
+                    if (changed || recoveredFromOutage) {
+                        proxyManager.onHostNetworkChanged(hasInternet = true)
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (network.networkHandle == lastDefaultNetworkHandle) {
+                        val stillOnline = isDeviceInternetAvailable()
+                        if (!stillOnline) {
+                            lastDefaultNetworkHandle = -1L
+                            proxyManager.onHostNetworkChanged(hasInternet = false)
+                        }
+                    }
+                }
+            })
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -64,13 +107,16 @@ class OmsApplication : Application() {
         val (bootNodes, subUrls, regionPrefs) = edgeStore.loadProxyBootstrapConfig()
         proxyManager = OmsProxyManager(
             preferRegions = regionPrefs.first,
-            maxPreferredLatencyMs = regionPrefs.second
+            maxPreferredLatencyMs = regionPrefs.second,
+            isNetworkAvailableProvider = { isDeviceInternetAvailable() },
+            subscriptionUrlsProvider = { edgeStore.loadProxyBootstrapConfig().second }
         )
         val (userProxyMode, userPinnedNode) = edgeStore.loadProxyUserPolicy()
         proxyManager.router.setRoutingPolicy(userProxyMode, userPinnedNode)
         if (bootNodes.isNotEmpty() || subUrls.isNotEmpty()) {
             proxyManager.applySyncedConfig(bootNodes, subUrls, refreshSubscriptionsInBackground = true)
         }
+        registerProxyNetworkMonitor()
 
         llmEngine = DualLlmEngine(
             httpClientProvider = { proxyManager.getOrCreateOkHttpClient() },

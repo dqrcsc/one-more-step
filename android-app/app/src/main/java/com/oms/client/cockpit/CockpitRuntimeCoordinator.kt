@@ -436,6 +436,9 @@ class CockpitRuntimeCoordinator(
                 appContext.registerReceiver(unlockReceiver, filter)
             }
         }
+        proxyManager.addRouteChangeListener {
+            refreshProxyUiState()
+        }
         proxyManager.prewarmAiEndpointsIfDue()
 
         // Hydrate cached model catalog, role selections, proxy views, and cached Mac workspace catalog immediately

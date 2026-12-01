@@ -31,7 +31,11 @@ data class ProxyNode(
     @Volatile var healthy: Boolean = true,
     @Volatile var failCount: Int = 0,
     @Volatile var cooldownUntilMs: Long = 0L,
-    @Volatile var aiGeoBlocked: Boolean = false
+    @Volatile var aiGeoBlocked: Boolean = false,
+    @Volatile var lastCheckedAtMs: Long = 0L,
+    @Volatile var aiVerified: Boolean = false,
+    @Volatile var aiLatencyMs: Double = Double.POSITIVE_INFINITY,
+    @Volatile var lastFailureReason: String = ""
 ) {
     /**
      * Redacted string representation: NEVER exposes server hostname/IP or password in logs.
@@ -40,8 +44,9 @@ data class ProxyNode(
         val lat = if (latencyMs.isFinite()) "${latencyMs.toLong()}ms" else "untested"
         val plg = if (!plugin.isNullOrBlank()) "+$plugin(${pluginOpts["mode"] ?: ""})" else ""
         val geo = if (aiGeoBlocked) " geoBlocked=true" else ""
+        val ai = if (aiVerified) " aiOk=true" else ""
         val src = if (source.isNotBlank()) " src=$source" else ""
-        return "<ProxyNode name='$name' proto=$protocol$plg latency=$lat healthy=$healthy$geo$src>"
+        return "<ProxyNode name='$name' proto=$protocol$plg latency=$lat healthy=$healthy$ai$geo$src>"
     }
 }
 

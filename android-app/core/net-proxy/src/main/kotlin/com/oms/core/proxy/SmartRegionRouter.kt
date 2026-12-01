@@ -7,10 +7,16 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetAddress
+import java.net.Socket
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlin.math.min
-import kotlin.math.pow
 
 const val DEFAULT_PREFER_REGIONS = "新加坡|日本|美国|台湾"
 const val LEGACY_DEFAULT_PREFER_REGIONS = "美国|新加坡"
@@ -18,6 +24,10 @@ const val DEFAULT_MAX_PREFER_LATENCY_MS = 4000.0
 const val DEFAULT_PROBE_HOST = "www.gstatic.com"
 const val DEFAULT_PROBE_PORT = 80
 const val DEFAULT_PROBE_PATH = "/generate_204"
+const val DEFAULT_AI_PROBE_HOST = "generativelanguage.googleapis.com"
+const val DEFAULT_AI_PROBE_PORT = 443
+const val DEFAULT_AI_PROBE_PATH = "/v1beta/models?pageSize=1"
+const val DEFAULT_NODE_STALE_MS = 300_000L // 5 minutes
 
 private val RESTRICTED_AI_REGION_REGEX = Regex(
     """(?:香港|Hong\s*Kong|🇭🇰|(?<![A-Za-z])HK(?![A-Za-z])|(?<![A-Za-z])HKG(?![A-Za-z])|澳门|澳門|Macau|🇲🇴|俄罗斯|Russia|🇷🇺)""",
@@ -224,7 +234,9 @@ data class ProxyNodeStatusView(
     val healthy: Boolean,
     val isActive: Boolean,
     val isPinned: Boolean,
-    val aiGeoBlocked: Boolean = false
+    val aiGeoBlocked: Boolean = false,
+    val aiVerified: Boolean = false,
+    val aiLatencyMs: Long? = null
 )
 
 data class RoutedTunnelResult(
@@ -253,12 +265,38 @@ class SmartRegionRouter(
     var pinnedNodeKey: String? = null
     @Volatile
     var regionTiers: List<RegionTier> = compileRegionTiers(preferRegions)
+    @Volatile
+    var isNetworkAvailableProvider: () -> Boolean = { true }
+    @Volatile
+    var onRouteChanged: (() -> Unit)? = null
+    @Volatile
+    var customAiNodeProber: ((ProxyNode, Int) -> Double)? = null
 
     companion object {
         fun nodeKey(node: ProxyNode): String = "${node.name}@${node.server}:${node.port}"
 
         fun isRestrictedAiRegionName(name: String): Boolean =
             RESTRICTED_AI_REGION_REGEX.containsMatchIn(name)
+
+        fun isAiApiHost(host: String): Boolean {
+            val clean = host.trim().lowercase()
+            return clean == "generativelanguage.googleapis.com" ||
+                clean.endsWith(".googleapis.com") ||
+                clean == "api.openai.com" ||
+                clean.endsWith(".openai.com") ||
+                clean == "api.anthropic.com" ||
+                clean == "openrouter.ai" ||
+                clean.endsWith(".openrouter.ai")
+        }
+
+        fun isAiGeoBlockResponse(statusCode: Int, bodyText: String): Boolean {
+            if (statusCode !in listOf(400, 403, 451)) return false
+            val low = bodyText.lowercase()
+            return low.contains("user location is not supported") ||
+                low.contains("unsupported_country_region_territory") ||
+                low.contains("country, region, or territory not supported") ||
+                low.contains("region is not supported")
+        }
 
         fun detectRegionBadge(name: String): String {
             for ((label, pat) in listOf(
@@ -288,6 +326,10 @@ class SmartRegionRouter(
 
     fun markAiGeoBlocked(node: ProxyNode) {
         node.aiGeoBlocked = true
+        node.aiVerified = false
+        node.aiLatencyMs = Double.POSITIVE_INFINITY
+        node.lastFailureReason = "ai_geo_blocked"
+        node.lastCheckedAtMs = nowMsProvider()
     }
 
     fun lastUsedNodeForHost(host: String): ProxyNode? =
@@ -300,6 +342,13 @@ class SmartRegionRouter(
                 val prev = prevByKey[nodeKey(incoming)]
                 if (prev != null) {
                     if (prev.aiGeoBlocked) incoming.aiGeoBlocked = true
+                    if (!incoming.aiVerified && prev.aiVerified && !incoming.aiGeoBlocked) {
+                        incoming.aiVerified = true
+                        incoming.aiLatencyMs = prev.aiLatencyMs
+                    }
+                    if (incoming.lastCheckedAtMs == 0L && prev.lastCheckedAtMs > 0L) {
+                        incoming.lastCheckedAtMs = prev.lastCheckedAtMs
+                    }
                     if (!incoming.latencyMs.isFinite() && prev.latencyMs.isFinite()) {
                         incoming.latencyMs = prev.latencyMs
                         incoming.healthy = prev.healthy
@@ -342,36 +391,54 @@ class SmartRegionRouter(
 
     private data class SortKey(val group: Int, val tierIdx: Int, val failCount: Int, val latencyMs: Double)
 
+    private fun effectiveLatencyMs(node: ProxyNode): Double =
+        if (node.aiLatencyMs.isFinite()) node.aiLatencyMs else node.latencyMs
+
     private fun priorityKey(node: ProxyNode): SortKey {
         if (!node.healthy) {
-            return SortKey(4, 999, node.failCount, node.latencyMs)
+            return SortKey(5, 999, node.failCount, node.latencyMs)
         }
         if (node.aiGeoBlocked) {
-            return SortKey(3, 999, node.failCount, node.latencyMs)
+            return SortKey(4, 999, node.failCount, node.latencyMs)
         }
         val tIdx = matchRegionTier(node)
-        val isUntestedOrWithinBudget = !node.latencyMs.isFinite() || node.latencyMs <= maxPreferredLatencyMs
+        val effLat = effectiveLatencyMs(node)
+        val isUntestedOrWithinBudget = !effLat.isFinite() || effLat <= maxPreferredLatencyMs
         if (tIdx != null && node.failCount == 0 && isUntestedOrWithinBudget) {
-            return SortKey(0, tIdx, 0, node.latencyMs)
+            val group = if (node.aiVerified) 0 else 1
+            return SortKey(group, tIdx, 0, effLat)
+        }
+        if (node.aiVerified && !isRestrictedAiRegionName(node.name)) {
+            return SortKey(2, 0, node.failCount, effLat)
         }
         if (!node.latencyMs.isFinite() && isRestrictedAiRegionName(node.name)) {
-            return SortKey(2, 0, node.failCount, node.latencyMs)
+            return SortKey(3, 1, node.failCount, node.latencyMs)
         }
-        return SortKey(1, 0, node.failCount, node.latencyMs)
+        return SortKey(3, 0, node.failCount, effLat)
     }
 
     fun orderedCandidates(): List<ProxyNode> {
         val currentNodes = allNodesSnapshot()
         if (currentNodes.isEmpty()) return emptyList()
+        val now = nowMsProvider()
         val pinnedKey = pinnedNodeKey
         if (routing.equals("manual", ignoreCase = true) && !pinnedKey.isNullOrBlank()) {
             val pinned = currentNodes.firstOrNull { nodeKey(it) == pinnedKey || it.name == pinnedKey }
             if (pinned != null) {
-                val others = currentNodes.filter { it !== pinned }.sortedWith(priorityComparator())
-                return listOf(pinned) + others
+                val pinnedUsable = pinned.healthy && !pinned.aiGeoBlocked && pinned.cooldownUntilMs <= now
+                val readyOthers = currentNodes
+                    .filter { it !== pinned && it.cooldownUntilMs <= now }
+                    .sortedWith(priorityComparator())
+                val coolingOthers = currentNodes
+                    .filter { it !== pinned && it.cooldownUntilMs > now }
+                    .sortedWith(priorityComparator())
+                return if (pinnedUsable) {
+                    listOf(pinned) + readyOthers + coolingOthers
+                } else {
+                    readyOthers + listOf(pinned) + coolingOthers
+                }
             }
         }
-        val now = nowMsProvider()
         val ready = currentNodes.filter { it.cooldownUntilMs <= now }.ifEmpty { currentNodes }
         return ready.sortedWith(priorityComparator())
     }
@@ -379,23 +446,50 @@ class SmartRegionRouter(
     val bestNode: ProxyNode?
         get() = if (routing.equals("direct", ignoreCase = true)) null else orderedCandidates().firstOrNull()
 
+    fun hasHealthyReadyAiCandidate(): Boolean {
+        val now = nowMsProvider()
+        return allNodesSnapshot().any { it.healthy && !it.aiGeoBlocked && it.cooldownUntilMs <= now }
+    }
+
+    fun healthyAiVerifiedCount(): Int {
+        val now = nowMsProvider()
+        return allNodesSnapshot().count { it.healthy && !it.aiGeoBlocked && it.aiVerified && it.cooldownUntilMs <= now }
+    }
+
+    fun isActiveNodeStale(staleMs: Long = DEFAULT_NODE_STALE_MS): Boolean {
+        val active = bestNode ?: return true
+        val checkedAt = active.lastCheckedAtMs
+        return checkedAt <= 0L || (nowMsProvider() - checkedAt) >= staleMs
+    }
+
+    fun notifyRouteChanged() {
+        runCatching { onRouteChanged?.invoke() }
+    }
+
     fun describeSelection(): String {
         if (routing.equals("direct", ignoreCase = true)) return "🔗 仅直连模式（已停用代理）"
         val best = bestNode ?: return "无可用节点"
-        val lat = if (best.latencyMs.isFinite()) "${best.latencyMs.toLong()}ms" else "未测速"
+        val effLat = effectiveLatencyMs(best)
+        val lat = if (effLat.isFinite()) "${effLat.toLong()}ms" else "未测速"
         val geoTag = if (best.aiGeoBlocked) " · 🚫AI锁区" else ""
+        val aiTag = if (best.aiVerified && !best.aiGeoBlocked) " · ✨AI直通" else ""
         if (routing.equals("manual", ignoreCase = true) && !pinnedNodeKey.isNullOrBlank()) {
-            return "📌 手动锁定 -> ${best.name} ($lat$geoTag)"
+            val isPinnedBest = pinnedNodeKey == nodeKey(best) || pinnedNodeKey == best.name
+            return if (isPinnedBest) {
+                "📌 手动锁定 -> ${best.name} ($lat$aiTag$geoTag)"
+            } else {
+                "📌 手动降级 -> ${best.name} ($lat$aiTag$geoTag)"
+            }
         }
         val tiers = regionTiers
-        if (tiers.isEmpty()) return "全局最快 -> ${best.name} ($lat$geoTag)"
+        if (tiers.isEmpty()) return "全局最快 -> ${best.name} ($lat$aiTag$geoTag)"
         val tIdx = matchRegionTier(best)
         if (tIdx != null && best.healthy && !best.aiGeoBlocked && best.failCount == 0 &&
-            (!best.latencyMs.isFinite() || best.latencyMs <= maxPreferredLatencyMs)
+            (!effLat.isFinite() || effLat <= maxPreferredLatencyMs)
         ) {
-            return "优先地区 [${tiers[tIdx].label}] -> ${best.name} ($lat)"
+            return "优先地区 [${tiers[tIdx].label}] -> ${best.name} ($lat$aiTag)"
         }
-        return "降级优选 -> ${best.name} ($lat$geoTag)"
+        return "降级优选 -> ${best.name} ($lat$aiTag$geoTag)"
     }
 
     fun getNodesStatusViews(): List<ProxyNodeStatusView> {
@@ -413,15 +507,20 @@ class SmartRegionRouter(
                 healthy = n.healthy,
                 isActive = active != null && nodeKey(active) == key,
                 isPinned = pinKey != null && (pinKey == key || pinKey == n.name),
-                aiGeoBlocked = n.aiGeoBlocked
+                aiGeoBlocked = n.aiGeoBlocked,
+                aiVerified = n.aiVerified,
+                aiLatencyMs = if (n.aiLatencyMs.isFinite()) n.aiLatencyMs.toLong() else null
             )
         }
     }
 
-    fun markSuccess(node: ProxyNode, sampleMs: Double? = null) {
+    fun markSuccess(node: ProxyNode, sampleMs: Double? = null, aiVerifiedHint: Boolean = false) {
+        val now = nowMsProvider()
         node.healthy = true
         node.failCount = 0
         node.cooldownUntilMs = 0L
+        node.lastFailureReason = ""
+        node.lastCheckedAtMs = now
         if (sampleMs != null && sampleMs.isFinite()) {
             node.latencyMs = if (!node.latencyMs.isFinite()) {
                 sampleMs
@@ -429,13 +528,34 @@ class SmartRegionRouter(
                 node.latencyMs * 0.7 + sampleMs * 0.3
             }
         }
+        if (aiVerifiedHint) {
+            node.aiVerified = true
+            node.aiGeoBlocked = false
+            if (sampleMs != null && sampleMs.isFinite()) {
+                node.aiLatencyMs = if (!node.aiLatencyMs.isFinite()) {
+                    sampleMs
+                } else {
+                    node.aiLatencyMs * 0.7 + sampleMs * 0.3
+                }
+            }
+        }
     }
 
-    fun markFailure(node: ProxyNode) {
+    fun markFailure(node: ProxyNode, reason: String = "transport_error") {
+        val now = nowMsProvider()
         val nextFails = node.failCount + 1
         node.failCount = nextFails
-        val cooldownSec = min(60.0, 5.0 * 2.0.pow(min(nextFails - 1, 4).toDouble()))
-        node.cooldownUntilMs = nowMsProvider() + (cooldownSec * 1000.0).toLong()
+        node.aiVerified = false
+        node.aiLatencyMs = Double.POSITIVE_INFINITY
+        node.lastFailureReason = reason
+        node.lastCheckedAtMs = now
+        val cooldownSec = when (nextFails) {
+            1 -> 30.0
+            2 -> 60.0
+            3 -> 180.0
+            else -> 300.0
+        }
+        node.cooldownUntilMs = now + (cooldownSec * 1000.0).toLong()
         if (nextFails >= 2) {
             node.healthy = false
         }
@@ -479,17 +599,245 @@ class SmartRegionRouter(
             node.healthy = true
             node.failCount = 0
             node.cooldownUntilMs = 0L
+            node.lastFailureReason = ""
+            node.lastCheckedAtMs = nowMsProvider()
             ms
         } catch (_: Throwable) {
             node.healthy = false
+            node.aiVerified = false
+            node.aiLatencyMs = Double.POSITIVE_INFINITY
             node.latencyMs = Double.POSITIVE_INFINITY
+            node.lastFailureReason = "probe_204_failed"
+            node.lastCheckedAtMs = nowMsProvider()
             Double.POSITIVE_INFINITY
         } finally {
             runCatching { tunnel?.close() }
         }
     }
 
-    suspend fun healthCheckAll(concurrency: Int = 16, timeoutMs: Int = 4500): List<ProxyNode> = coroutineScope {
+    private class ProxyTunnelSocket(private val tunnel: ProxyTunnel) : Socket() {
+        private val closedFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val inStream = object : InputStream() {
+            private var buf: ByteArray = ByteArray(0)
+            private var pos = 0
+
+            override fun read(): Int {
+                val one = ByteArray(1)
+                val n = read(one, 0, 1)
+                return if (n <= 0) -1 else (one[0].toInt() and 0xFF)
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len <= 0) return 0
+                if (pos >= buf.size) {
+                    val next = tunnel.read()
+                    if (next.isEmpty()) return -1
+                    buf = next
+                    pos = 0
+                }
+                val avail = min(len, buf.size - pos)
+                System.arraycopy(buf, pos, b, off, avail)
+                pos += avail
+                return avail
+            }
+
+            override fun close() = this@ProxyTunnelSocket.close()
+        }
+
+        private val outStream = object : OutputStream() {
+            override fun write(b: Int) {
+                tunnel.write(byteArrayOf(b.toByte()))
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (len <= 0) return
+                tunnel.write(b.copyOfRange(off, off + len))
+            }
+
+            override fun close() = this@ProxyTunnelSocket.close()
+        }
+
+        override fun getInputStream(): InputStream = inStream
+        override fun getOutputStream(): OutputStream = outStream
+        override fun setSoTimeout(timeout: Int) = tunnel.setReadTimeoutMs(timeout)
+        override fun isConnected(): Boolean = !closedFlag.get()
+        override fun isClosed(): Boolean = closedFlag.get()
+        override fun close() {
+            if (closedFlag.compareAndSet(false, true)) {
+                runCatching { tunnel.close() }
+            }
+        }
+    }
+
+    /**
+     * Stage-2 real Google AI endpoint probe: validates actual TLS 443 handshake + non-geo-blocked
+     * HTTP response against `generativelanguage.googleapis.com` through this specific proxy node.
+     */
+    fun probeAiEndpointForNodeBlocking(
+        node: ProxyNode,
+        timeoutMs: Int = 5000,
+        targetHost: String = DEFAULT_AI_PROBE_HOST,
+        targetPort: Int = DEFAULT_AI_PROBE_PORT,
+        path: String = DEFAULT_AI_PROBE_PATH,
+        useTls: Boolean = true
+    ): Double {
+        customAiNodeProber?.let { custom ->
+            return custom(node, timeoutMs)
+        }
+        val t0 = System.nanoTime()
+        var tunnel: ProxyTunnel? = null
+        var sslSocket: SSLSocket? = null
+        return try {
+            val probeReq = (
+                "GET $path HTTP/1.1\r\n" +
+                    "Host: $targetHost\r\n" +
+                    "User-Agent: oms-ai-probe/4.2\r\n" +
+                    "Accept: application/json\r\n" +
+                    "Connection: close\r\n\r\n"
+                ).toByteArray(Charsets.US_ASCII)
+
+            val rawResponse: String = if (useTls) {
+                tunnel = ProxyTunnelConnector.openNodeTunnel(
+                    node = node,
+                    targetHost = targetHost,
+                    targetPort = targetPort,
+                    initialPayload = ByteArray(0),
+                    clockOffsetSec = clockOffsetSec,
+                    connectTimeoutMs = timeoutMs,
+                    readTimeoutMs = timeoutMs
+                )
+                val baseSock = ProxyTunnelSocket(tunnel)
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val sock = factory.createSocket(baseSock, targetHost, targetPort, true) as SSLSocket
+                sslSocket = sock
+                sock.soTimeout = timeoutMs
+                if (!PoisonFreeDnsResolver.isIpLiteral(targetHost)) {
+                    val params = sock.sslParameters
+                    params.serverNames = listOf(SNIHostName(targetHost))
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    sock.sslParameters = params
+                }
+                sock.startHandshake()
+                sock.outputStream.write(probeReq)
+                sock.outputStream.flush()
+                readProbeHttpPrefix(sock.inputStream, maxBytes = 4096)
+            } else {
+                tunnel = ProxyTunnelConnector.openNodeTunnel(
+                    node = node,
+                    targetHost = targetHost,
+                    targetPort = targetPort,
+                    initialPayload = probeReq,
+                    clockOffsetSec = clockOffsetSec,
+                    connectTimeoutMs = timeoutMs,
+                    readTimeoutMs = timeoutMs
+                )
+                val out = ByteArrayOutputStream()
+                val first = tunnel.read()
+                if (first.isNotEmpty()) out.write(first)
+                if (out.size() < 2048) {
+                    val second = runCatching { tunnel.read() }.getOrNull()
+                    if (second != null && second.isNotEmpty()) out.write(second)
+                }
+                String(out.toByteArray(), Charsets.UTF_8)
+            }
+
+            val statusCode = parseHttpStatusCode(rawResponse)
+                ?: throw EOFException("Invalid AI probe HTTP status")
+            val bodyPart = rawResponse.substringAfter("\r\n\r\n", "")
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
+            when {
+                isAiGeoBlockResponse(statusCode, bodyPart) -> {
+                    markAiGeoBlocked(node)
+                    Double.POSITIVE_INFINITY
+                }
+                statusCode in listOf(502, 503, 504) || statusCode !in 200..499 -> {
+                    markFailure(node, "ai_probe_http_$statusCode")
+                    Double.POSITIVE_INFINITY
+                }
+                else -> {
+                    markSuccess(node, elapsedMs, aiVerifiedHint = true)
+                    elapsedMs
+                }
+            }
+        } catch (t: Throwable) {
+            if (isNetworkAvailableProvider()) {
+                markFailure(node, "ai_probe_${t.javaClass.simpleName}")
+            }
+            Double.POSITIVE_INFINITY
+        } finally {
+            runCatching { sslSocket?.close() }
+            runCatching { tunnel?.close() }
+        }
+    }
+
+    private fun readProbeHttpPrefix(input: InputStream, maxBytes: Int): String {
+        val out = ByteArrayOutputStream(1024)
+        val buf = ByteArray(1024)
+        while (out.size() < maxBytes) {
+            val n = try {
+                input.read(buf, 0, min(buf.size, maxBytes - out.size()))
+            } catch (_: java.net.SocketTimeoutException) {
+                if (out.size() > 0) break else throw java.net.SocketTimeoutException("AI probe read timeout")
+            }
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            val cur = out.toString(Charsets.ISO_8859_1.name())
+            val sep = cur.indexOf("\r\n\r\n")
+            if (sep > 0 && cur.length >= sep + 4 + 256) break
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
+    private fun parseHttpStatusCode(rawHttp: String): Int? {
+        val firstLine = rawHttp.lineSequence().firstOrNull()?.trim() ?: return null
+        if (!firstLine.startsWith("HTTP/")) return null
+        val parts = firstLine.split(' ')
+        if (parts.size < 2) return null
+        return parts[1].toIntOrNull()
+    }
+
+    suspend fun probeTopAiCandidates(
+        topK: Int = 6,
+        concurrency: Int = 4,
+        timeoutMs: Int = 4500,
+        includeCoolingIfNeeded: Boolean = false,
+        skipFreshlyVerified: Boolean = false,
+        staleMs: Long = DEFAULT_NODE_STALE_MS
+    ): List<ProxyNode> = coroutineScope {
+        val now = nowMsProvider()
+        val all = allNodesSnapshot()
+        if (all.isEmpty()) return@coroutineScope emptyList()
+        val basePool = all
+            .filter { node ->
+                val ready = node.healthy && !node.aiGeoBlocked && (includeCoolingIfNeeded || node.cooldownUntilMs <= now)
+                val freshlyVerified = skipFreshlyVerified &&
+                    node.aiVerified &&
+                    node.lastCheckedAtMs > 0L &&
+                    (now - node.lastCheckedAtMs) < staleMs
+                ready && !freshlyVerified
+            }
+            .ifEmpty {
+                if (skipFreshlyVerified) emptyList()
+                else all.filter { !it.aiGeoBlocked }
+            }
+            .sortedWith(priorityComparator())
+            .take(topK.coerceAtLeast(1))
+        val sem = Semaphore(concurrency.coerceAtLeast(1))
+        basePool.map { node ->
+            async(Dispatchers.IO) {
+                sem.withPermit {
+                    probeAiEndpointForNodeBlocking(node, timeoutMs = timeoutMs)
+                }
+            }
+        }.awaitAll()
+        orderedCandidates()
+    }
+
+    suspend fun healthCheckAll(
+        concurrency: Int = 16,
+        timeoutMs: Int = 4500,
+        verifyTopAiCount: Int = 6
+    ): List<ProxyNode> = coroutineScope {
         val current = allNodesSnapshot()
         if (current.isEmpty()) return@coroutineScope emptyList()
         val sem = Semaphore(concurrency.coerceAtLeast(1))
@@ -500,6 +848,9 @@ class SmartRegionRouter(
                 }
             }
         }.awaitAll()
+        if (verifyTopAiCount > 0) {
+            probeTopAiCandidates(topK = verifyTopAiCount, concurrency = min(4, concurrency), timeoutMs = timeoutMs)
+        }
         orderedCandidates()
     }
 
@@ -539,6 +890,7 @@ class SmartRegionRouter(
             throw IllegalStateException("未配置可用的代理节点")
         }
         val attempts = minOf(candidates.size, maxFailoverAttempts.coerceAtLeast(1))
+        val prevBestKey = bestNode?.let(Companion::nodeKey)
         var lastErr: Throwable? = null
 
         for (idx in 0 until attempts) {
@@ -563,12 +915,21 @@ class SmartRegionRouter(
                 val elapsedMs = (System.nanoTime() - t0) / 1_000_000.0
                 markSuccess(node, if (initialPayload.isNotEmpty()) elapsedMs else null)
                 lastUsedNodeByHost[cleanHost] = node
+                if (bestNode?.let(Companion::nodeKey) != prevBestKey) {
+                    notifyRouteChanged()
+                }
                 return RoutedTunnelResult(tunnel, firstChunk, node, cleanHost)
             } catch (t: Throwable) {
                 lastErr = t
-                markFailure(node)
+                if (isNetworkAvailableProvider()) {
+                    markFailure(node, "tunnel_${t.javaClass.simpleName}")
+                }
                 runCatching { tunnel?.close() }
+                if (!isNetworkAvailableProvider()) break
             }
+        }
+        if (bestNode?.let(Companion::nodeKey) != prevBestKey) {
+            notifyRouteChanged()
         }
         throw IllegalStateException(
             "代理连接 $targetHost:$targetPort 失败（已自动尝试 $attempts 个节点）: ${lastErr?.message}",
