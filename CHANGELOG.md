@@ -1,5 +1,26 @@
 # Changelog · 更新日志
 
+## 4.4.0 - 2026-12-01 · Mac 端全新原生窗口工作台与全量配置诊断中心
+
+### 新功能
+- **Mac 端原生菜单栏壳 + 现代化独立工作台合一（`oms-mac-hud` / `workbench-server` / `workbench/ui`）**：
+  - **macOS 原生精致工作台视觉系统**：基于零外部构建依赖的模块化 CSS Design System 与 ES Module 前端，自动跟随 macOS 系统浅色/深色外观（支持手动切换），配备 220px 毛玻璃侧边栏、右侧滑出详情抽屉与 `⌘K` 全局命令面板。
+  - **六大功能工作区全覆盖**：
+    - **总览与手机**：手机连接通道、电量/前台 App、AirPods 一键切换、Mac 遥控 TCC 权限状态、嵌入式同屏/独立同屏窗、分组快捷操控、反向推送与快捷通讯录拨号。
+    - **收件箱**：验证码大号一键复制、全标签筛选（含浏览器直传）、关键词搜索、图片灯箱预览、Finder 定位与本地 AI 语音转写。
+    - **智能体与路由**：Antigravity / Codex / WorkBuddy / OpenCode 四端配额水位与会话流、右侧抽屉实时查看对话轨迹与 Unified Git Diff、原位续聊/派单/中止、一键修复桌面可见性，以及可视化 `routing_policy.json` 编辑器（默认后端、配额回退阈值、任务类别表、项目硬绑定增删改）。
+    - **微信尺素**：文章收件箱 / 微信速记 / 定时早报三合一、双栏富文本与 Markdown 源码阅读器、粘贴链接抓取及一键推到手机朗读。
+    - **记忆与知识**：今日简报、待办/承诺 CRUD、Living Memory V2 长期画像与 L1 工作记忆编辑、Vault 全文检索与重建索引、EPUB 电子书架与本地导入。
+    - **设置与诊断**：Apple 系统设置风格分组表单，集中管理 LAN/BLE/WAN 三通道状态与一键 `WAN Doctor`、防休眠策略、同步自动化、AirPods 与 9 种神经 TTS 音色、默认 SIM/通讯录/远程解锁、微信尺素与钉钉 Webhook 配置。
+  - **原生窗口与菜单栏深链（`mac-host/mac-hud/main.swift`）**：升级为透明标题栏可缩放原生 `NSWindow` + `WKWebView`（自动记忆窗口尺寸位置、关闭仅隐藏秒开、外链自动交由默认浏览器打开）；左键点击菜单栏图标直开工作台，右键菜单可无刷新直达任意工作区。
+  - **安全与回归保障**：新增 `/api/workbench/*` 分层 REST API，严格限制本机回环（`127.0.0.1` / `::1`）与 `sec-fetch-site` 同源访问、强制 CSP 与静态资产路径防穿越，并对解锁 PIN、WAN Token 与钉钉密钥实行响应脱敏。
+
+### 修复
+- **防休眠策略不阻止主动睡眠（`oms-daemon`）**：将 `stay-awake` 守护改为 `caffeinate -i`，仅防止闲置自动休眠，不再阻止合盖或手动触发 Mac 睡眠。
+
+### 测试
+- 新增 [workbench-api.test.ts](mac-host/tests/workbench-api.test.ts)、[workbench-ui-security.test.ts](mac-host/tests/workbench-ui-security.test.ts)，并扩展 [hud-native-ipc.test.ts](mac-host/tests/hud-native-ipc.test.ts) 与 [hud-window-construction.test.ts](mac-host/tests/hud-window-construction.test.ts)，241 项 `mac-host` & `shared-protocol` 自动化测试全量通过。详见 `docs/plans/2026-12-01-mac-workbench-ui-upgrade-design.md`。
+
 ## 4.3.0 - 2026-12-01 · 内置代理自动化感知与无感故障转移自愈
 
 ### 新功能

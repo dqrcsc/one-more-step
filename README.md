@@ -1,6 +1,6 @@
 # <img src="./docs/assets/icon-qingjian-zhichi.png" width="36" height="36" align="top" alt="QingJian Icon" /> 青简 · OneMoreStep (`oms` · 咫尺 + 尺素) — macOS 本地 AI ⇄ 小米 Android 认知座舱与双脑协同底座
 
-[![Version: v4.3.0](https://img.shields.io/badge/Version-v4.3.0-10b981?style=flat-square)](./CHANGELOG.md)
+[![Version: v4.4.0](https://img.shields.io/badge/Version-v4.4.0-10b981?style=flat-square)](./CHANGELOG.md)
 [![Runtime: Bun >= 1.1](https://img.shields.io/badge/Runtime-Bun_%E2%89%A51.1-f472b6?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
 [![macOS Host](https://img.shields.io/badge/macOS_Host-TypeScript_%2B_Swift_(AppKit_HUD_%2F_CoreBluetooth)-0284c7?style=flat-square&logo=apple&logoColor=white)](./mac-host)
 [![Xiaomi Android](https://img.shields.io/badge/Xiaomi_Android-Kotlin_%2B_Compose_(HyperOS_%2F_MIUI)-ff6900?style=flat-square&logo=xiaomi&logoColor=white)](./android-app)
@@ -12,7 +12,7 @@
 > **青简载思，咫尺通达 (`One More Step`) —— 集「随身第一现场认知座舱（咫尺）」、「微信活上下文网关（尺素）」与「跨网双脑重任调度中枢」于一体的个人 AI 操作系统底座。**  
 > 在家或工位走 `1ms` 局域网与近场蓝牙直连；走出家门切 5G 自动无缝接入自建零信任加密中继（`Tier 3 WAN`），**不占手机系统 VPN 槽位、云端零明文零密钥留存**——随时随地在手机上远程唤醒并指挥家里的 Mac 运行 `Codex` 与 `Antigravity`、流式监控工具调用、远程拍板高危操作审批、无脑裂接管微信文章深读、秒同步锁屏验证码与剪贴板、无感流转 AirPods。
 
-**最新特性版 v4.3.0**（Android 端重点升级）：内置代理模块全面升级为**双层闭环无感自愈架构**——新增 Google AI TLS 443 两级真实探活（过滤“204 通但 Gemini 不通”的假活节点）、请求热路径传输异常/502-504/锁区自动换节点静默重放（含手动锁定节点故障兜底）、Wi-Fi ↔ 5G 切网与亮屏 Single-Flight 轻探活、断网防误杀保护及全部节点不可用时的 15 分钟冷却自动静默刷新订阅。[更新说明](docs/releases/v4.3.0.md)。Mac 端保持 v4.2.0 即可，Android 端请通过应用内 OTA 或 `oms ota` 升级。
+**最新特性版 v4.4.0**（Mac 端重磅升级）：全新推出「原生菜单栏壳 + 透明标题栏独立桌面窗口 + 零依赖模块化现代 Web 工作台」合一形态（自动跟随 macOS 浅/深色主题），将多智能体会话与可视化路由策略、Unified Git Diff、微信尺素阅读器、活记忆 V2 / 简报待办 / Vault 检索 / EPUB 书架、以及全量系统配置与三通道连接诊断（含 `WAN Doctor`）全面可视化；同时修复防休眠改用 `caffeinate -i`，绝不阻止主动合盖或手动睡眠。[更新说明](docs/releases/v4.4.0.md)。Android 端保持 v4.3.0 即可，Mac 端请拉取最新代码并重启 `com.oms.daemon`。
 
 ---
 
