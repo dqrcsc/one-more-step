@@ -1,5 +1,18 @@
 # Changelog · 更新日志
 
+## 4.3.0 - 2026-12-01 · 内置代理自动化感知与无感故障转移自愈
+
+### 新功能
+- **Android 内置代理双层闭环自愈（`SmartRegionRouter` / `OmsProxyManager` / `OmsApplication` / `CockpitRuntimeCoordinator`）**：
+  - **两级真实 Google AI 端点探活**：在快速 HTTP 204 初筛之外，新增经代理隧道直连 `generativelanguage.googleapis.com:443` 的真实 TLS 探活（`probeAiEndpointForNodeBlocking` / `probeTopAiCandidates`），精准识别“204 通但 Gemini 不通或锁区”的假活节点并优先路由至 `aiVerified` 节点。
+  - **请求热路径全异常无感切换重放（`SmartProxyFailoverInterceptor`）**：除区域封锁（`400/403/451`）外，对连接超时、TLS/EOF 断连等 `IOException` 及 `502/503/504` 自动拉黑坏节点、立即清理活跃连接表与连接池，并在不重复扣费的安全边界内静默切到下一健康节点重放请求；`401`/`429` 业务状态码直接透传不误伤节点。
+  - **手动锁定节点故障自动兜底与恢复**：`manual` 模式下锁定节点健康时严格优先，一旦失效或锁区自动降级切到健康候补节点（状态静默更新为 `📌 手动降级 -> ...`），待冷却恢复后自动回归手动节点。
+  - **事件驱动 Single-Flight 轻探活与全灭订阅兜底**：接入 Android `ConnectivityManager.NetworkCallback`，在 Wi-Fi ↔ 5G 切网、断网恢复或亮屏预热节点过时（>5 分钟）时自动清旧连接并后台补库探活（跳过刚验证通过的活跃节点）；断网期间不误杀健康节点；当全部候选不可用时，按 15 分钟冷却静默自动刷新订阅并重选。
+  - **完全无感状态同步**：节点自动切换或后台换优时通过 `routeListeners` 静默刷新界面状态栏与代理页，不弹出打断性提示。
+
+### 测试
+- 新增 [AutoFailoverSelfHealingTest.kt](android-app/core/net-proxy/src/test/kotlin/com/oms/core/proxy/AutoFailoverSelfHealingTest.kt)，完整覆盖传输断连/503 无感切换、`401/429` 保护、手动模式降级恢复、假活 204 vs 真实 AI 探活、断网防误杀及 15 分钟冷却自动拉订阅场景。详见 `docs/plans/2026-12-01-auto-proxy-failover-design.md`。
+
 ## 4.2.0 - 2026-12-01 · 手机浏览器下载直传 Mac Inbox、AirPods 媒体门控防误抢占与收藏/OTP/BLE/OTA 全链路加固
 
 ### 新功能
