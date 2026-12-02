@@ -107,7 +107,9 @@ class RealtimeVoiceSessionEngine(
     private val roleSelectionProvider: (ModelRoleCategory) -> String = { it.defaultSelection },
     private val webSearchExecutor: (suspend (String) -> String)? = null,
     private val onNodeHandshakeFailed: ((host: String, geoBlocked: Boolean) -> Unit)? = null,
-    private val setupTimeoutMs: Long = 9000L
+    private val setupTimeoutMs: Long = 9000L,
+    private val roleRouteProvider: ((ModelRoleCategory) -> ModelRoleRoute)? = null,
+    private val quotaTracker: ProviderQuotaHealthTracker = ProviderQuotaHealthTracker()
 ) {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -122,105 +124,121 @@ class RealtimeVoiceSessionEngine(
 
     fun isActive(): Boolean = isConnected.get() && activeWebSocket != null
 
+    private fun resolveRoute(category: ModelRoleCategory): ModelRoleRoute {
+        roleRouteProvider?.invoke(category)?.takeIf { it.primary.isNotBlank() }?.let { return it }
+        val primary = roleSelectionProvider(category).ifBlank { category.defaultSelection }
+        return ModelRoleRoute(primary, category.defaultFallback?.takeIf { it != primary })
+    }
+
+    private fun buildRealtimeCandidates(
+        requestedMode: RealtimeBackendMode,
+        cfg: EdgeAiRuntimeConfig
+    ): List<Pair<RealtimeBackendMode, String>> {
+        val category = if (requestedMode == RealtimeBackendMode.OPENAI_WALK_TALK) {
+            ModelRoleCategory.LIVE_WALK_TALK
+        } else {
+            ModelRoleCategory.LIVE_GLASS_CAMERA
+        }
+        val route = resolveRoute(category)
+        val out = LinkedHashMap<String, Pair<RealtimeBackendMode, String>>()
+
+        fun addSelection(sel: String) {
+            val prov = sel.substringBefore(':', "").lowercase()
+            val mod = sel.substringAfter(':', sel).removePrefix("models/").trim()
+            if (requestedMode == RealtimeBackendMode.GEMINI_GLASS_LIVE && prov != "gemini") return
+            if (prov == "openai" && cfg.openai?.apiKey?.isNotBlank() == true) {
+                val safeMod = if (mod.contains("realtime") || mod.contains("live")) mod
+                else cfg.openai.liveModel.ifBlank { AiModelCatalog.OPENAI_REALTIME }
+                out.putIfAbsent("openai:$safeMod", RealtimeBackendMode.OPENAI_WALK_TALK to safeMod)
+            } else if (prov == "gemini" && cfg.gemini?.apiKey?.isNotBlank() == true) {
+                val safeMod = if (mod.contains("live") && !mod.contains("transcribe")) mod
+                else cfg.gemini.liveModel.removePrefix("models/").ifBlank { AiModelCatalog.GEMINI_LIVE }
+                out.putIfAbsent("gemini:$safeMod", RealtimeBackendMode.GEMINI_GLASS_LIVE to safeMod)
+            }
+        }
+
+        route.orderedSelections(quotaTracker).forEach(::addSelection)
+
+        if (requestedMode == RealtimeBackendMode.OPENAI_WALK_TALK) {
+            if (cfg.openai?.apiKey?.isNotBlank() == true) {
+                addSelection("openai:${cfg.openai.liveModel.ifBlank { AiModelCatalog.OPENAI_REALTIME }}")
+            }
+            if (cfg.gemini?.apiKey?.isNotBlank() == true) {
+                addSelection("gemini:${cfg.gemini.liveModel.removePrefix("models/").ifBlank { AiModelCatalog.GEMINI_LIVE }}")
+            }
+        } else if (cfg.gemini?.apiKey?.isNotBlank() == true) {
+            addSelection("gemini:${cfg.gemini.liveModel.removePrefix("models/").ifBlank { AiModelCatalog.GEMINI_LIVE }}")
+        }
+
+        val all = out.values.toList()
+        val healthy = all.filterNot { (mode, _) ->
+            quotaTracker.isInCooldown(if (mode == RealtimeBackendMode.OPENAI_WALK_TALK) "openai" else "gemini")
+        }
+        val cooled = all.filter { (mode, _) ->
+            quotaTracker.isInCooldown(if (mode == RealtimeBackendMode.OPENAI_WALK_TALK) "openai" else "gemini")
+        }
+        return healthy + cooled
+    }
+
     fun startSession(options: RealtimeSessionOptions, listener: RealtimeSessionListener) {
         stopSession()
         handledToolCallIds.clear()
         val cfg = runtimeConfigProvider()
-        val effectiveMode = when (options.mode) {
-            RealtimeBackendMode.OPENAI_WALK_TALK -> {
-                if (cfg.openai?.apiKey?.isNotBlank() == true) RealtimeBackendMode.OPENAI_WALK_TALK
-                else if (cfg.gemini?.apiKey?.isNotBlank() == true) RealtimeBackendMode.GEMINI_GLASS_LIVE
-                else {
-                    listener.onError("尚未配置 OpenAI 或 Gemini API Key")
-                    return
-                }
-            }
-            RealtimeBackendMode.GEMINI_GLASS_LIVE -> {
-                if (cfg.gemini?.apiKey?.isNotBlank() == true) RealtimeBackendMode.GEMINI_GLASS_LIVE
-                else {
-                    listener.onError("尚未同步 Gemini API Key，请连接 Mac 同步密钥后再使用实时镜头")
-                    return
-                }
-            }
+        val candidates = buildRealtimeCandidates(options.mode, cfg)
+        if (candidates.isEmpty()) {
+            listener.onError(
+                if (options.mode == RealtimeBackendMode.GEMINI_GLASS_LIVE)
+                    "尚未同步 Gemini API Key，请连接 Mac 同步密钥后再使用实时镜头"
+                else
+                    "尚未配置 OpenAI 或 Gemini API Key"
+            )
+            return
         }
-        activeMode = effectiveMode
-        val instructions = buildLiveInstructions(effectiveMode, options)
-        connectAttempt(
-            effectiveMode = effectiveMode,
+        if (options.mode == RealtimeBackendMode.OPENAI_WALK_TALK &&
+            candidates.first().first == RealtimeBackendMode.GEMINI_GLASS_LIVE &&
+            quotaTracker.isInCooldown("openai")
+        ) {
+            listener.onStatusHint("OpenAI 语音主模型配额冷却中，已自动切换 Gemini Live 备选…")
+        }
+        connectCandidate(
+            candidates = candidates,
+            candidateIndex = 0,
             cfg = cfg,
             options = options,
-            instructions = instructions,
             listener = listener,
             attempt = 1,
             maxAttempts = 2
         )
     }
 
-    private fun resolveRealtimeModel(mode: RealtimeBackendMode, cfg: EdgeAiRuntimeConfig): String {
-        return if (mode == RealtimeBackendMode.OPENAI_WALK_TALK) {
-            val sel = roleSelectionProvider(ModelRoleCategory.LIVE_WALK_TALK)
-            val selModel = if (sel.startsWith("openai:")) sel.removePrefix("openai:").trim() else ""
-            if (selModel.isNotEmpty() && (selModel.contains("realtime") || selModel.contains("live"))) {
-                selModel
-            } else {
-                cfg.openai?.liveModel?.ifBlank { AiModelCatalog.OPENAI_REALTIME } ?: AiModelCatalog.OPENAI_REALTIME
-            }
-        } else {
-            val sel = roleSelectionProvider(ModelRoleCategory.LIVE_GLASS_CAMERA)
-            val selModel = if (sel.startsWith("gemini:")) sel.removePrefix("gemini:").removePrefix("models/").trim() else ""
-            if (selModel.isNotEmpty() && selModel.contains("live") && !selModel.contains("transcribe")) {
-                selModel
-            } else {
-                cfg.gemini?.liveModel?.removePrefix("models/")?.ifBlank { AiModelCatalog.GEMINI_LIVE }
-                    ?: AiModelCatalog.GEMINI_LIVE
-            }
-        }
-    }
-
-    private fun connectAttempt(
-        effectiveMode: RealtimeBackendMode,
+    private fun connectCandidate(
+        candidates: List<Pair<RealtimeBackendMode, String>>,
+        candidateIndex: Int,
         cfg: EdgeAiRuntimeConfig,
         options: RealtimeSessionOptions,
-        instructions: String,
         listener: RealtimeSessionListener,
         attempt: Int,
         maxAttempts: Int
     ) {
+        val (effectiveMode, model) = candidates[candidateIndex]
+        activeMode = effectiveMode
+        val instructions = buildLiveInstructions(effectiveMode, options)
         val myGen = sessionGen.incrementAndGet()
         isConnected.set(false)
         setupWatchdogJob?.cancel()
 
-        val model = resolveRealtimeModel(effectiveMode, cfg)
-        val targetHost: String
-        val req: Request
-
-        if (effectiveMode == RealtimeBackendMode.OPENAI_WALK_TALK) {
+        val providerId = if (effectiveMode == RealtimeBackendMode.OPENAI_WALK_TALK) "openai" else "gemini"
+        val req: Request = if (effectiveMode == RealtimeBackendMode.OPENAI_WALK_TALK) {
             val oai = cfg.openai!!
             val base = oai.baseUrl.trimEnd('/').ifBlank { "https://api.openai.com/v1" }
             val wsBase = base
                 .replaceFirst(Regex("^https://", RegexOption.IGNORE_CASE), "wss://")
                 .replaceFirst(Regex("^http://", RegexOption.IGNORE_CASE), "ws://")
             val wsUrl = "$wsBase/realtime?model=$model"
-            req = Request.Builder()
+            Request.Builder()
                 .url(wsUrl)
                 .header("Authorization", "Bearer ${oai.apiKey}")
                 .build()
-            targetHost = req.url.host
-            activeWebSocket = httpClientProvider().newWebSocket(
-                req,
-                createOpenAiListener(
-                    myGen = myGen,
-                    model = model,
-                    instructions = instructions,
-                    voice = RealtimeVoiceCatalog.resolveVoice(RealtimeBackendMode.OPENAI_WALK_TALK, options.voiceName).id,
-                    listener = listener,
-                    onRetryBeforeReady = if (attempt < maxAttempts) { _, isGeo ->
-                        onNodeHandshakeFailed?.invoke(targetHost, isGeo)
-                        listener.onStatusHint("正在自动切换优质语音线路重连…")
-                        connectAttempt(effectiveMode, cfg, options, instructions, listener, attempt + 1, maxAttempts)
-                    } else null
-                )
-            )
         } else {
             val gem = cfg.gemini!!
             val base = gem.baseUrl.trimEnd('/').ifBlank { "https://generativelanguage.googleapis.com/v1beta" }
@@ -229,8 +247,55 @@ class RealtimeVoiceSessionEngine(
                 .replaceFirst(Regex("^https://", RegexOption.IGNORE_CASE), "wss://")
                 .replaceFirst(Regex("^http://", RegexOption.IGNORE_CASE), "ws://")
             val wsUrl = "$hostBase/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${gem.apiKey}"
-            req = Request.Builder().url(wsUrl).build()
-            targetHost = req.url.host
+            Request.Builder().url(wsUrl).build()
+        }
+        val targetHost = req.url.host
+
+        val handlePreReadyFailure: (reason: String, isGeo: Boolean) -> Unit = { reason, isGeo ->
+            val failureKind = ProviderQuotaHealthTracker.classifyError(reason)
+            if (failureKind != QuotaFailureKind.TRANSIENT_ERROR) {
+                quotaTracker.recordFailureKind(providerId, failureKind, reason.take(160))
+                if (candidateIndex + 1 < candidates.size) {
+                    listener.onStatusHint("主语音模型额度受限，正在自动切换备选模型…")
+                    connectCandidate(candidates, candidateIndex + 1, cfg, options, listener, attempt = 1, maxAttempts = maxAttempts)
+                } else {
+                    sessionGen.incrementAndGet()
+                    listener.onError("实时语音配额受限且无可用备选：$reason")
+                    listener.onClosed()
+                }
+            } else if (attempt < maxAttempts) {
+                onNodeHandshakeFailed?.invoke(targetHost, isGeo)
+                listener.onStatusHint(
+                    if (effectiveMode == RealtimeBackendMode.OPENAI_WALK_TALK) "正在自动切换优质语音线路重连…"
+                    else "正在自动切换低延迟视觉线路重连…"
+                )
+                connectCandidate(candidates, candidateIndex, cfg, options, listener, attempt + 1, maxAttempts)
+            } else if (candidateIndex + 1 < candidates.size) {
+                listener.onStatusHint("主语音线路不可用，正在自动切换备选模型…")
+                connectCandidate(candidates, candidateIndex + 1, cfg, options, listener, attempt = 1, maxAttempts = maxAttempts)
+            } else {
+                sessionGen.incrementAndGet()
+                listener.onError(
+                    if (isGeo) "当前代理节点地区暂不支持实时语音，请切换美国/新加坡/日本节点"
+                    else "实时语音连接失败: ${reason.ifBlank { "unknown" }}"
+                )
+                listener.onClosed()
+            }
+        }
+
+        if (effectiveMode == RealtimeBackendMode.OPENAI_WALK_TALK) {
+            activeWebSocket = httpClientProvider().newWebSocket(
+                req,
+                createOpenAiListener(
+                    myGen = myGen,
+                    model = model,
+                    instructions = instructions,
+                    voice = RealtimeVoiceCatalog.resolveVoice(RealtimeBackendMode.OPENAI_WALK_TALK, options.voiceName).id,
+                    listener = listener,
+                    onRetryBeforeReady = handlePreReadyFailure
+                )
+            )
+        } else {
             activeWebSocket = httpClientProvider().newWebSocket(
                 req,
                 createGeminiLiveListener(
@@ -239,11 +304,7 @@ class RealtimeVoiceSessionEngine(
                     instructions = instructions,
                     voice = RealtimeVoiceCatalog.resolveVoice(RealtimeBackendMode.GEMINI_GLASS_LIVE, options.voiceName).id,
                     listener = listener,
-                    onRetryBeforeReady = if (attempt < maxAttempts) { _, isGeo ->
-                        onNodeHandshakeFailed?.invoke(targetHost, isGeo)
-                        listener.onStatusHint("正在自动切换低延迟视觉线路重连…")
-                        connectAttempt(effectiveMode, cfg, options, instructions, listener, attempt + 1, maxAttempts)
-                    } else null
+                    onRetryBeforeReady = handlePreReadyFailure
                 )
             )
         }
@@ -258,7 +319,10 @@ class RealtimeVoiceSessionEngine(
                 if (attempt < maxAttempts) {
                     onNodeHandshakeFailed?.invoke(targetHost, false)
                     listener.onStatusHint("当前节点握手超时，正在自动切换备用线路…")
-                    connectAttempt(effectiveMode, cfg, options, instructions, listener, attempt + 1, maxAttempts)
+                    connectCandidate(candidates, candidateIndex, cfg, options, listener, attempt + 1, maxAttempts)
+                } else if (candidateIndex + 1 < candidates.size) {
+                    listener.onStatusHint("主线路超时，正在自动切换备选语音模型…")
+                    connectCandidate(candidates, candidateIndex + 1, cfg, options, listener, attempt = 1, maxAttempts = maxAttempts)
                 } else {
                     sessionGen.incrementAndGet()
                     listener.onError("实时通道建立超时，请检查代理节点或网络状态")
@@ -364,6 +428,7 @@ class RealtimeVoiceSessionEngine(
             setupWatchdogJob?.cancel()
             readyAcked.set(true)
             isConnected.set(true)
+            quotaTracker.recordSuccess("openai")
             listener.onStatusHint("")
             webSocket.send(
                 MiniJson.stringify(
@@ -752,6 +817,7 @@ class RealtimeVoiceSessionEngine(
                 setupWatchdogJob?.cancel()
                 readyAcked.set(true)
                 isConnected.set(true)
+                quotaTracker.recordSuccess("gemini")
             },
             listener = listener
         )

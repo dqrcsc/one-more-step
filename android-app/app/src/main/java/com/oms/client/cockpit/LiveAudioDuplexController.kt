@@ -63,14 +63,18 @@ class LiveAudioDuplexController(
     runtimeConfigProvider: () -> EdgeAiRuntimeConfig,
     roleSelectionProvider: (com.oms.core.ai.ModelRoleCategory) -> String = { it.defaultSelection },
     webSearchExecutor: (suspend (String) -> String)? = null,
-    onNodeHandshakeFailed: ((host: String, geoBlocked: Boolean) -> Unit)? = null
+    onNodeHandshakeFailed: ((host: String, geoBlocked: Boolean) -> Unit)? = null,
+    roleRouteProvider: ((com.oms.core.ai.ModelRoleCategory) -> com.oms.core.ai.ModelRoleRoute)? = null,
+    quotaTracker: com.oms.core.ai.ProviderQuotaHealthTracker = com.oms.core.ai.ProviderQuotaHealthTracker()
 ) {
     private val engine = RealtimeVoiceSessionEngine(
         httpClientProvider = httpClientProvider,
         runtimeConfigProvider = runtimeConfigProvider,
         roleSelectionProvider = roleSelectionProvider,
         webSearchExecutor = webSearchExecutor,
-        onNodeHandshakeFailed = onNodeHandshakeFailed
+        onNodeHandshakeFailed = onNodeHandshakeFailed,
+        roleRouteProvider = roleRouteProvider,
+        quotaTracker = quotaTracker
     )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 

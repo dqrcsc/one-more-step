@@ -36,6 +36,9 @@ import com.oms.core.ai.ModelCatalogItem
 import com.oms.core.ai.ModelCatalogRefreshResult
 import com.oms.core.ai.ModelCatalogRegistry
 import com.oms.core.ai.ModelRoleCategory
+import com.oms.core.ai.ModelRoleRoute
+import com.oms.core.ai.ProviderHealthStatus
+import com.oms.core.ai.ProviderQuotaSnapshot
 import com.oms.core.ai.ProposedAlarmAction
 import com.oms.core.ai.ProposedCalendarAction
 import com.oms.core.ai.ProposedPhoneToolAction
@@ -387,8 +390,14 @@ class CockpitRuntimeCoordinator(
     private val _modelRefreshedAtFlow = MutableStateFlow(0L)
     val modelRefreshedAtFlow: StateFlow<Long> = _modelRefreshedAtFlow
 
+    private val _roleRoutesFlow = MutableStateFlow(ModelCatalogRegistry.defaultRoleRoutes())
+    val roleRoutesFlow: StateFlow<Map<ModelRoleCategory, ModelRoleRoute>> = _roleRoutesFlow
+
     private val _roleSelectionsFlow = MutableStateFlow(ModelCatalogRegistry.defaultRoleSelections())
     val roleSelectionsFlow: StateFlow<Map<ModelRoleCategory, String>> = _roleSelectionsFlow
+
+    private val _providerQuotaFlow = MutableStateFlow(llmEngine.quotaTracker.snapshot())
+    val providerQuotaFlow: StateFlow<ProviderQuotaSnapshot> = _providerQuotaFlow
 
     val liveVoiceController = LiveAudioDuplexController(
         appContext = appContext,
@@ -400,14 +409,18 @@ class CockpitRuntimeCoordinator(
         onNodeHandshakeFailed = { host, geoBlocked ->
             proxyManager.penalizeActiveNodeForHost(host, geoBlocked)
             refreshProxyUiState()
-        }
+        },
+        roleRouteProvider = { cat -> _roleRoutesFlow.value[cat] ?: cat.defaultRoute() },
+        quotaTracker = llmEngine.quotaTracker
     )
 
     val creativeEngine = CreativeMediaEngine(
         // 600s read timeout for unary Lyria 3.5 music & Gemini Omni 1.2 Flash 5s HD video synthesis
         httpClientProvider = { proxyManager.getOrCreateOkHttpClient(connectTimeoutSec = 20, readTimeoutSec = 600, writeTimeoutSec = 60) },
         runtimeConfigProvider = { llmEngine.runtimeConfig },
-        roleSelectionProvider = { cat -> _roleSelectionsFlow.value[cat] ?: cat.defaultSelection }
+        roleSelectionProvider = { cat -> _roleSelectionsFlow.value[cat] ?: cat.defaultSelection },
+        roleRouteProvider = { cat -> _roleRoutesFlow.value[cat] ?: cat.defaultRoute() },
+        quotaTracker = llmEngine.quotaTracker
     )
 
     val studioPlanner = CreativeStudioPlanner(llmEngine)
@@ -441,13 +454,12 @@ class CockpitRuntimeCoordinator(
         }
         proxyManager.prewarmAiEndpointsIfDue()
 
-        // Hydrate cached model catalog, role selections, proxy views, and cached Mac workspace catalog immediately
+        // Hydrate cached model catalog, role routes, quota health, proxy views, and cached Mac workspace catalog immediately
         val (cachedModels, cachedRefreshedAt) = edgeStore.loadCachedModelCatalog()
         _modelCatalogFlow.value = cachedModels
         _modelRefreshedAtFlow.value = cachedRefreshedAt
-        val roleSel = edgeStore.loadModelRoleSelections()
-        _roleSelectionsFlow.value = roleSel
-        llmEngine.roleOverrides = roleSel
+        reloadModelRoleSelectionsFromStore()
+        _providerQuotaFlow.value = llmEngine.quotaTracker.snapshot()
         refreshProxyUiState()
 
         loadCachedCatalogForMac(currentMacId())
@@ -2966,13 +2978,74 @@ class CockpitRuntimeCoordinator(
         proxyManager.router.allNodesSnapshot().size
     }
 
+    fun reloadModelRoleSelectionsFromStore() {
+        val routes = edgeStore.loadModelRoleRoutes()
+        _roleRoutesFlow.value = routes
+        val primaries = routes.mapValues { it.value.primary }
+        _roleSelectionsFlow.value = primaries
+        llmEngine.roleRoutes = routes
+        llmEngine.roleOverrides = primaries
+    }
+
     fun setModelRoleSelection(category: ModelRoleCategory, selectionKey: String) {
-        val updated = _roleSelectionsFlow.value.toMutableMap()
-        updated[category] = selectionKey
-        _roleSelectionsFlow.value = updated
-        edgeStore.saveModelRoleSelections(updated)
-        llmEngine.roleOverrides = updated
+        setModelRolePrimary(category, selectionKey)
+    }
+
+    fun setModelRolePrimary(category: ModelRoleCategory, selectionKey: String) {
+        val updated = _roleRoutesFlow.value.toMutableMap()
+        val prev = updated[category] ?: category.defaultRoute()
+        val adjustedFallback = when {
+            prev.fallback != null && prev.fallback != selectionKey -> prev.fallback
+            prev.primary != selectionKey -> prev.primary
+            else -> category.defaultFallback?.takeIf { it != selectionKey }
+        }
+        updated[category] = ModelRoleRoute(primary = selectionKey, fallback = adjustedFallback)
+        persistRoleRoutes(updated)
         vibrateTick()
+    }
+
+    fun setModelRoleFallback(category: ModelRoleCategory, fallbackKey: String?) {
+        val updated = _roleRoutesFlow.value.toMutableMap()
+        val prev = updated[category] ?: category.defaultRoute()
+        val cleanFb = fallbackKey?.trim()?.takeIf { it.isNotEmpty() && it != prev.primary }
+        updated[category] = prev.copy(fallback = cleanFb)
+        persistRoleRoutes(updated)
+        vibrateTick()
+    }
+
+    private fun persistRoleRoutes(routes: Map<ModelRoleCategory, ModelRoleRoute>) {
+        _roleRoutesFlow.value = routes
+        val primaries = routes.mapValues { it.value.primary }
+        _roleSelectionsFlow.value = primaries
+        edgeStore.saveModelRoleRoutes(routes)
+        llmEngine.roleRoutes = routes
+        llmEngine.roleOverrides = primaries
+    }
+
+    fun onProviderQuotaChanged(snapshot: ProviderQuotaSnapshot) {
+        _providerQuotaFlow.value = snapshot
+    }
+
+    fun isProviderInQuotaCooldown(providerId: String): Boolean =
+        llmEngine.quotaTracker.isInCooldown(providerId)
+
+    fun remainingProviderCooldownMs(providerId: String): Long =
+        llmEngine.quotaTracker.remainingCooldownMs(providerId)
+
+    fun setProviderBillingResetDay(providerId: String, dayOfMonth: Int?) {
+        llmEngine.quotaTracker.setBillingResetDay(providerId, dayOfMonth)
+        _providerQuotaFlow.value = llmEngine.quotaTracker.snapshot()
+        vibrateTick()
+    }
+
+    fun resetProviderQuotaHealth(providerId: String? = null) {
+        if (providerId.isNullOrBlank()) {
+            llmEngine.quotaTracker.resetAll()
+        } else {
+            llmEngine.quotaTracker.resetProvider(providerId)
+        }
+        _providerQuotaFlow.value = llmEngine.quotaTracker.snapshot()
+        vibrateConfirm()
     }
 
     suspend fun refreshLiveProviderModels(): ModelCatalogRefreshResult {

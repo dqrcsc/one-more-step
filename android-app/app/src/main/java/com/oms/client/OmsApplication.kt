@@ -15,6 +15,7 @@ import com.oms.client.edge.EdgeWeChatStandbyEngine
 import com.oms.client.share.ShareReceiverActivity
 import com.oms.client.transport.OmsTransportClient
 import com.oms.core.ai.DualLlmEngine
+import com.oms.core.ai.ProviderQuotaHealthTracker
 import com.oms.core.proxy.OmsProxyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -118,10 +119,24 @@ class OmsApplication : Application() {
         }
         registerProxyNetworkMonitor()
 
+        val quotaTracker = ProviderQuotaHealthTracker(
+            onStateChanged = { snapshot ->
+                edgeStore.saveProviderQuotaSnapshot(snapshot)
+                if (::cockpitCoordinator.isInitialized) {
+                    cockpitCoordinator.onProviderQuotaChanged(snapshot)
+                }
+            }
+        ).apply {
+            restore(edgeStore.loadProviderQuotaSnapshot())
+        }
+
+        val initialRoutes = edgeStore.loadModelRoleRoutes()
         llmEngine = DualLlmEngine(
             httpClientProvider = { proxyManager.getOrCreateOkHttpClient() },
             runtimeConfig = edgeStore.loadAiRuntimeConfig(),
-            roleOverrides = edgeStore.loadModelRoleSelections()
+            roleOverrides = initialRoutes.mapValues { it.value.primary },
+            roleRoutes = initialRoutes,
+            quotaTracker = quotaTracker
         )
 
         transportClient = OmsTransportClient(this, repository)
@@ -170,7 +185,7 @@ class OmsApplication : Application() {
             proxyManager.applySyncedConfig(bootNodes, subUrls, refreshSubscriptionsInBackground = true)
         }
         llmEngine.runtimeConfig = edgeStore.loadAiRuntimeConfig()
-        llmEngine.roleOverrides = edgeStore.loadModelRoleSelections()
+        cockpitCoordinator.reloadModelRoleSelectionsFromStore()
         transportClient.onWanRelayConfigUpdated()
         cockpitCoordinator.refreshProxyUiState()
         wechatStandby.refreshState()

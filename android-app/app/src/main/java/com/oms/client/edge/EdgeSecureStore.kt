@@ -11,7 +11,10 @@ import com.oms.core.ai.MiniJson
 import com.oms.core.ai.ModelCatalogItem
 import com.oms.core.ai.ModelCatalogRegistry
 import com.oms.core.ai.ModelRoleCategory
+import com.oms.core.ai.ModelRoleRoute
 import com.oms.core.ai.ProviderEndpointConfig
+import com.oms.core.ai.ProviderQuotaHealthTracker
+import com.oms.core.ai.ProviderQuotaSnapshot
 import com.oms.core.ai.ProxyNodeCodec
 import com.oms.core.ai.VaultCandidateNote
 import com.oms.core.proxy.DEFAULT_MAX_PREFER_LATENCY_MS
@@ -439,29 +442,106 @@ class EdgeSecureStore(context: Context) {
             .apply()
     }
 
-    fun loadModelRoleSelections(): Map<ModelRoleCategory, String> {
-        val defaults = ModelCatalogRegistry.defaultRoleSelections().toMutableMap()
-        val raw = prefs.getString("model_role_selections_v1", null) ?: return defaults
+    private fun isValidSelectionKey(raw: String): Boolean {
+        val v = raw.trim()
+        if (v.isEmpty()) return false
+        val prov = v.substringBefore(':', "")
+        val mod = v.substringAfter(':', v)
+        return !ModelCatalogRegistry.shouldHideLegacyOrDatedModel(prov, mod)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun loadModelRoleRoutes(): Map<ModelRoleCategory, ModelRoleRoute> {
+        val defaults = ModelCatalogRegistry.defaultRoleRoutes().toMutableMap()
+        val rawV2 = prefs.getString("model_role_routes_v2", null)
+        if (!rawV2.isNullOrBlank()) {
+            runCatching {
+                val map = MiniJson.parseObject(rawV2)
+                for (cat in ModelRoleCategory.values()) {
+                    val entry = map[cat.name]
+                    when (entry) {
+                        is Map<*, *> -> {
+                            val prim = entry["primary"]?.toString()?.trim().orEmpty()
+                            val hasFallbackKey = entry.containsKey("fallback")
+                            val rawFb = entry["fallback"]?.toString()?.trim().orEmpty()
+                            val resolvedPrim = if (isValidSelectionKey(prim)) prim else cat.defaultSelection
+                            val resolvedFb = when {
+                                !hasFallbackKey -> cat.defaultFallback?.takeIf { it != resolvedPrim }
+                                rawFb.isEmpty() -> null
+                                isValidSelectionKey(rawFb) && rawFb != resolvedPrim -> rawFb
+                                else -> cat.defaultFallback?.takeIf { it != resolvedPrim }
+                            }
+                            defaults[cat] = ModelRoleRoute(primary = resolvedPrim, fallback = resolvedFb)
+                        }
+                        is String -> {
+                            if (isValidSelectionKey(entry)) {
+                                defaults[cat] = ModelRoleRoute(
+                                    primary = entry.trim(),
+                                    fallback = cat.defaultFallback?.takeIf { it != entry.trim() }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            return defaults
+        }
+
+        // Seamless migration from legacy v1 single-string role selections
+        val rawV1 = prefs.getString("model_role_selections_v1", null) ?: return defaults
         runCatching {
-            val map = MiniJson.parseObject(raw)
+            val map = MiniJson.parseObject(rawV1)
             for (cat in ModelRoleCategory.values()) {
                 val v = map[cat.name]?.toString()?.trim().orEmpty()
-                if (v.isNotEmpty()) {
-                    val prov = v.substringBefore(':', "")
-                    val mod = v.substringAfter(':', v)
-                    if (!ModelCatalogRegistry.shouldHideLegacyOrDatedModel(prov, mod)) {
-                        defaults[cat] = v
-                    }
+                if (isValidSelectionKey(v)) {
+                    defaults[cat] = ModelRoleRoute(
+                        primary = v,
+                        fallback = cat.defaultFallback?.takeIf { it != v }
+                    )
                 }
             }
         }
         return defaults
     }
 
+    fun saveModelRoleRoutes(routes: Map<ModelRoleCategory, ModelRoleRoute>) {
+        val outV2 = LinkedHashMap<String, Any?>()
+        val outV1 = LinkedHashMap<String, Any?>()
+        for ((k, route) in routes) {
+            outV2[k.name] = linkedMapOf(
+                "primary" to route.primary,
+                "fallback" to (route.fallback ?: "")
+            )
+            outV1[k.name] = route.primary
+        }
+        prefs.edit()
+            .putString("model_role_routes_v2", MiniJson.stringify(outV2))
+            .putString("model_role_selections_v1", MiniJson.stringify(outV1))
+            .apply()
+    }
+
+    fun loadModelRoleSelections(): Map<ModelRoleCategory, String> =
+        loadModelRoleRoutes().mapValues { it.value.primary }
+
     fun saveModelRoleSelections(selections: Map<ModelRoleCategory, String>) {
-        val out = LinkedHashMap<String, Any?>()
-        for ((k, v) in selections) out[k.name] = v
-        prefs.edit().putString("model_role_selections_v1", MiniJson.stringify(out)).apply()
+        val current = loadModelRoleRoutes().toMutableMap()
+        for ((k, prim) in selections) {
+            val existingFb = current[k]?.fallback?.takeIf { it != prim }
+            current[k] = ModelRoleRoute(primary = prim, fallback = existingFb)
+        }
+        saveModelRoleRoutes(current)
+    }
+
+    fun loadProviderQuotaSnapshot(): ProviderQuotaSnapshot {
+        val raw = prefs.getString("provider_quota_health_v1", null) ?: return ProviderQuotaSnapshot()
+        return runCatching {
+            ProviderQuotaHealthTracker.snapshotFromJsonMap(MiniJson.parseObject(raw))
+        }.getOrDefault(ProviderQuotaSnapshot())
+    }
+
+    fun saveProviderQuotaSnapshot(snapshot: ProviderQuotaSnapshot) {
+        val json = MiniJson.stringify(ProviderQuotaHealthTracker.snapshotToJsonMap(snapshot))
+        prefs.edit().putString("provider_quota_health_v1", json).apply()
     }
 
     @Suppress("UNCHECKED_CAST")

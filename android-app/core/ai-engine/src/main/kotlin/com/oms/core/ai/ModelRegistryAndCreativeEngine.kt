@@ -15,58 +15,110 @@ import java.util.Base64
 enum class ModelRoleCategory(
     val title: String,
     val subtitle: String,
-    val defaultSelection: String
+    val defaultSelection: String,
+    val defaultFallback: String? = null
 ) {
     CHAT_PRIMARY(
         title = "💬 日常对话主模型",
         subtitle = "默认会话极速响应主力（兼顾推理深度与首字速度）",
-        defaultSelection = "openai:gpt-6.2-sol"
+        defaultSelection = "openai:gpt-6.2-sol",
+        defaultFallback = "gemini:gemini-4-hydrogen"
     ),
     DEEP_REASONING(
         title = "💡 深度思考与架构推演",
         subtitle = "点亮输入框「💡深度思考」时调用的顶级旗舰模型",
-        defaultSelection = "openai:gpt-6.2-astra"
+        defaultSelection = "openai:gpt-6.2-astra",
+        defaultFallback = "gemini:gemini-4-carbon"
     ),
     VISION_UNDERSTANDING(
         title = "🌿 视觉理解与博物识物",
         subtitle = "相机拍植物图鉴、相册识图与多模态细节核查",
-        defaultSelection = "gemini:gemini-4-argon"
+        defaultSelection = "gemini:gemini-4-argon",
+        defaultFallback = "openai:gpt-6.2-sol"
     ),
     WECHAT_TRIAGE(
         title = "📰 早晚尺素文章初筛",
         subtitle = "Mac 休眠时手机自动抓取公众号并生成脱水干货",
-        defaultSelection = "openai:gpt-6.2-sol"
+        defaultSelection = "openai:gpt-6.2-sol",
+        defaultFallback = "gemini:gemini-4-argon"
     ),
     LIVE_WALK_TALK(
         title = "🎧 散步实时语音对谈",
         subtitle = "AirPods 全双工自然打断语音会话与英语口语陪练",
-        defaultSelection = "openai:gpt-realtime-2.1"
+        defaultSelection = "openai:gpt-realtime-2.1",
+        defaultFallback = "gemini:gemini-3.8-live"
     ),
     LIVE_GLASS_CAMERA(
         title = "👓 Google Glass 实时镜头",
         subtitle = "1fps 摄像头连续画面 + 双向语音 + 联网核查",
-        defaultSelection = "gemini:gemini-3.8-live"
+        defaultSelection = "gemini:gemini-3.8-live",
+        defaultFallback = "gemini:gemini-3.8-live-extended-thinking"
     ),
     SPEECH_TRANSCRIBE(
         title = "🎙️ 语音极速听写",
         subtitle = "输入框中英混排语音毫秒级转文字",
-        defaultSelection = "openai:gpt-live-transcribe"
+        defaultSelection = "openai:gpt-live-transcribe",
+        defaultFallback = "gemini:gemini-3.5-transcribe"
     ),
     IMAGE_GENERATION(
         title = "🎨 图片创作与修图",
-        subtitle = "文生图、海报插画与多轮对话改图",
-        defaultSelection = "openai:gpt-image-2.6-sunburst"
+        subtitle = "文生图、海报插画与多轮对话改图（支持主备自动容灾切换）",
+        defaultSelection = "openai:gpt-image-2.6-sunburst",
+        defaultFallback = "gemini:gemini-3-pro-image"
     ),
     VIDEO_GENERATION(
         title = "🎬 视频创作与运镜",
         subtitle = "原生有声短视频生成（Sora API 已下线，默认 Gemini Omni 1.2）",
-        defaultSelection = "gemini:gemini-omni-1.2-flash"
+        defaultSelection = "gemini:gemini-omni-1.2-flash",
+        defaultFallback = null
     ),
     MUSIC_GENERATION(
         title = "🎵 歌曲与配乐创作",
         subtitle = "根据歌词或风格描述生成高品质音乐曲目",
-        defaultSelection = "gemini:lyria-3.5"
+        defaultSelection = "gemini:lyria-3.5",
+        defaultFallback = null
     );
+
+    fun defaultRoute(): ModelRoleRoute = ModelRoleRoute(defaultSelection, defaultFallback)
+}
+
+/**
+ * Primary + optional Fallback model route for a given [ModelRoleCategory].
+ */
+data class ModelRoleRoute(
+    val primary: String,
+    val fallback: String? = null
+) {
+    val primaryProviderId: String get() = primary.substringBefore(':', "gemini").trim().lowercase()
+    val primaryModelId: String get() = primary.substringAfter(':', primary).trim()
+    val fallbackProviderId: String? get() = fallback?.takeIf { it.isNotBlank() }?.substringBefore(':', "gemini")?.trim()?.lowercase()
+    val fallbackModelId: String? get() = fallback?.takeIf { it.isNotBlank() }?.substringAfter(':', fallback)?.trim()
+
+    /**
+     * Returns candidate selection keys ordered by health:
+     * - Healthy / half-open candidates first (preserving Primary before Fallback),
+     * - Cooled-down candidates moved to the tail so callers avoid repeated 429 roundtrips
+     *   during quota exhaustion while still retaining a last-resort attempt if all fail.
+     */
+    fun orderedSelections(quotaTracker: ProviderQuotaHealthTracker? = null): List<String> {
+        val raw = listOfNotNull(
+            primary.trim().takeIf { it.isNotEmpty() },
+            fallback?.trim()?.takeIf { it.isNotEmpty() && it != primary.trim() }
+        )
+        if (quotaTracker == null || raw.size <= 1) return raw
+        val healthy = raw.filterNot { sel -> quotaTracker.isInCooldown(sel.substringBefore(':', "")) }
+        val cooled = raw.filter { sel -> quotaTracker.isInCooldown(sel.substringBefore(':', "")) }
+        return healthy + cooled
+    }
+
+    fun isActivelyUsingFallback(quotaTracker: ProviderQuotaHealthTracker?): Boolean {
+        if (quotaTracker == null) return false
+        val fb = fallback?.trim().orEmpty()
+        if (fb.isEmpty() || fb == primary.trim()) return false
+        val pProv = primaryProviderId
+        val fProv = fallbackProviderId ?: return false
+        return quotaTracker.isInCooldown(pProv) && !quotaTracker.isInCooldown(fProv)
+    }
 }
 
 data class ModelCatalogItem(
@@ -207,6 +259,9 @@ object ModelCatalogRegistry {
 
     fun defaultRoleSelections(): Map<ModelRoleCategory, String> =
         ModelRoleCategory.values().associateWith { it.defaultSelection }
+
+    fun defaultRoleRoutes(): Map<ModelRoleCategory, ModelRoleRoute> =
+        ModelRoleCategory.values().associateWith { it.defaultRoute() }
 
     private val BUILTIN_KEYS: Set<String> by lazy {
         BUILTIN_PRESETS.map { it.selectionKey }.toSet()
@@ -429,45 +484,119 @@ object ModelCatalogRegistry {
 }
 
 /**
- * Executes native creative generation (Image / Video / Music) against the user's selected OpenAI or Gemini model.
+ * Executes native creative generation (Image / Video / Music) with per-scene Primary/Fallback
+ * routing and automatic quota circuit-breaker failover & recovery.
  */
 class CreativeMediaEngine(
     private val httpClientProvider: () -> OkHttpClient,
     private val runtimeConfigProvider: () -> EdgeAiRuntimeConfig,
-    private val roleSelectionProvider: (ModelRoleCategory) -> String
+    private val roleSelectionProvider: (ModelRoleCategory) -> String = { it.defaultSelection },
+    private val roleRouteProvider: ((ModelRoleCategory) -> ModelRoleRoute)? = null,
+    private val quotaTracker: ProviderQuotaHealthTracker = ProviderQuotaHealthTracker()
 ) {
+    companion object {
+        const val DEFAULT_GEMINI_IMAGE_MODEL = "gemini-3-pro-image"
+    }
+
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private fun resolveRoute(category: ModelRoleCategory): ModelRoleRoute {
+        val explicit = roleRouteProvider?.invoke(category)
+        if (explicit != null && explicit.primary.isNotBlank()) return explicit
+        val primary = roleSelectionProvider(category).ifBlank { category.defaultSelection }
+        val fallback = category.defaultFallback?.takeIf { it != primary }
+        return ModelRoleRoute(primary, fallback)
+    }
 
     suspend fun generateCreativeMedia(
         category: ModelRoleCategory,
         prompt: String
     ): GeneratedMediaResult = withContext(Dispatchers.IO) {
-        val sel = roleSelectionProvider(category).ifBlank { category.defaultSelection }
-        val providerId = sel.substringBefore(':', "gemini")
-        val modelId = sel.substringAfter(':', sel)
+        val route = resolveRoute(category)
         val cfg = runtimeConfigProvider()
 
         when (category) {
             ModelRoleCategory.IMAGE_GENERATION -> {
-                if (providerId == "openai") {
-                    val oai = cfg.openai?.takeIf { it.apiKey.isNotBlank() }
-                        ?: error("未配置 OpenAI API Key")
-                    generateOpenAiImage(oai, modelId, prompt)
-                } else {
-                    val gem = cfg.gemini?.takeIf { it.apiKey.isNotBlank() }
-                        ?: error("未配置 Gemini API Key")
-                    generateGeminiInteractionMedia(gem, modelId, prompt, expectedKind = "image")
+                val ordered = LinkedHashSet<String>()
+                ordered.addAll(route.orderedSelections(quotaTracker))
+                // Ensure cross-provider safety net even if user cleared explicit fallback
+                if (cfg.gemini?.apiKey?.isNotBlank() == true && ordered.none { it.startsWith("gemini:") }) {
+                    ordered.add("gemini:$DEFAULT_GEMINI_IMAGE_MODEL")
                 }
+                if (cfg.openai?.apiKey?.isNotBlank() == true && ordered.none { it.startsWith("openai:") }) {
+                    ordered.add(ModelRoleCategory.IMAGE_GENERATION.defaultSelection)
+                }
+
+                // Re-order so healthy providers are tried before cooled-down providers
+                val finalCandidates = ordered.filterNot { quotaTracker.isInCooldown(it.substringBefore(':', "")) } +
+                    ordered.filter { quotaTracker.isInCooldown(it.substringBefore(':', "")) }
+
+                var lastError: Throwable? = null
+                for (sel in finalCandidates) {
+                    val prov = sel.substringBefore(':', "gemini").lowercase()
+                    val mod = sel.substringAfter(':', sel).trim()
+                    try {
+                        val res = when (prov) {
+                            "openai" -> {
+                                val oai = cfg.openai?.takeIf { it.apiKey.isNotBlank() } ?: continue
+                                generateOpenAiImage(oai, mod, prompt)
+                            }
+                            else -> {
+                                val gem = cfg.gemini?.takeIf { it.apiKey.isNotBlank() } ?: continue
+                                generateGeminiImage(gem, mod, prompt)
+                            }
+                        }
+                        quotaTracker.recordSuccess(prov)
+                        return@withContext res
+                    } catch (err: Throwable) {
+                        if (err is kotlinx.coroutines.CancellationException) throw err
+                        quotaTracker.recordFailure(prov, err)
+                        lastError = err
+                    }
+                }
+                throw (lastError ?: IllegalStateException("未配置 Google Gemini 或 OpenAI API Key"))
             }
             ModelRoleCategory.VIDEO_GENERATION -> {
                 val gem = cfg.gemini?.takeIf { it.apiKey.isNotBlank() }
                     ?: error("视频生成需要配置 Google Gemini API Key（OpenAI Sora API 已下线）")
-                generateGeminiInteractionMedia(gem, modelId, prompt, expectedKind = "video")
+                val candidates = route.orderedSelections(quotaTracker)
+                    .filter { it.startsWith("gemini:") }
+                    .ifEmpty { listOf(ModelRoleCategory.VIDEO_GENERATION.defaultSelection) }
+                var lastError: Throwable? = null
+                for (sel in candidates) {
+                    val mod = sel.substringAfter(':', sel).trim()
+                    try {
+                        val res = generateGeminiInteractionMedia(gem, mod, prompt, expectedKind = "video")
+                        quotaTracker.recordSuccess("gemini")
+                        return@withContext res
+                    } catch (err: Throwable) {
+                        if (err is kotlinx.coroutines.CancellationException) throw err
+                        quotaTracker.recordFailure("gemini", err)
+                        lastError = err
+                    }
+                }
+                throw (lastError ?: IOException("视频生成失败"))
             }
             ModelRoleCategory.MUSIC_GENERATION -> {
                 val gem = cfg.gemini?.takeIf { it.apiKey.isNotBlank() }
                     ?: error("歌曲/音乐创作需要配置 Google Gemini API Key (Lyria 3.5)")
-                generateGeminiInteractionMedia(gem, modelId, prompt, expectedKind = "music")
+                val candidates = route.orderedSelections(quotaTracker)
+                    .filter { it.startsWith("gemini:") }
+                    .ifEmpty { listOf(ModelRoleCategory.MUSIC_GENERATION.defaultSelection) }
+                var lastError: Throwable? = null
+                for (sel in candidates) {
+                    val mod = sel.substringAfter(':', sel).trim()
+                    try {
+                        val res = generateGeminiInteractionMedia(gem, mod, prompt, expectedKind = "music")
+                        quotaTracker.recordSuccess("gemini")
+                        return@withContext res
+                    } catch (err: Throwable) {
+                        if (err is kotlinx.coroutines.CancellationException) throw err
+                        quotaTracker.recordFailure("gemini", err)
+                        lastError = err
+                    }
+                }
+                throw (lastError ?: IOException("音乐生成失败"))
             }
             else -> error("不支持的创作类型: $category")
         }
@@ -555,22 +684,36 @@ class CreativeMediaEngine(
         firstFrameUri: String? = null,
         referenceImageUri: String? = null
     ): GeneratedMediaResult = withContext(Dispatchers.IO) {
-        val sel = roleSelectionProvider(ModelRoleCategory.VIDEO_GENERATION)
-            .ifBlank { ModelRoleCategory.VIDEO_GENERATION.defaultSelection }
-        val modelId = sel.substringAfter(':', sel)
+        val route = resolveRoute(ModelRoleCategory.VIDEO_GENERATION)
+        val candidates = route.orderedSelections(quotaTracker)
+            .filter { it.startsWith("gemini:") }
+            .ifEmpty { listOf(ModelRoleCategory.VIDEO_GENERATION.defaultSelection) }
         val gem = runtimeConfigProvider().gemini?.takeIf { it.apiKey.isNotBlank() }
             ?: error("视频生成需要配置 Google Gemini API Key")
-        generateGeminiInteractionMedia(
-            provider = gem,
-            modelId = modelId,
-            prompt = prompt,
-            expectedKind = "video",
-            videoAspectRatio = if (aspectRatio == "16:9") "16:9" else "9:16",
-            videoDurationSec = durationSec.coerceIn(3, 15),
-            videoResolution = resolution.ifBlank { "720p" },
-            firstFrameUri = firstFrameUri,
-            referenceImageUri = referenceImageUri
-        )
+        var lastError: Throwable? = null
+        for (sel in candidates) {
+            val modelId = sel.substringAfter(':', sel).trim()
+            try {
+                val res = generateGeminiInteractionMedia(
+                    provider = gem,
+                    modelId = modelId,
+                    prompt = prompt,
+                    expectedKind = "video",
+                    videoAspectRatio = if (aspectRatio == "16:9") "16:9" else "9:16",
+                    videoDurationSec = durationSec.coerceIn(3, 15),
+                    videoResolution = resolution.ifBlank { "720p" },
+                    firstFrameUri = firstFrameUri,
+                    referenceImageUri = referenceImageUri
+                )
+                quotaTracker.recordSuccess("gemini")
+                return@withContext res
+            } catch (err: Throwable) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                quotaTracker.recordFailure("gemini", err)
+                lastError = err
+            }
+        }
+        throw (lastError ?: IOException("视频镜头生成失败"))
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -914,6 +1057,27 @@ class CreativeMediaEngine(
                 "", "ACTIVE" -> return
                 "FAILED" -> throw IOException("Gemini 媒体文件处理失败 (files/$fileId)")
                 else -> if (attempt < 29) delay(2000L)
+            }
+        }
+    }
+
+    private suspend fun generateGeminiImage(
+        provider: ProviderEndpointConfig,
+        modelId: String,
+        prompt: String
+    ): GeneratedMediaResult {
+        val cleanModelId = modelId.removePrefix("models/").trim().ifBlank { DEFAULT_GEMINI_IMAGE_MODEL }
+        return try {
+            generateGeminiClassicImageFallback(provider, cleanModelId, prompt)
+        } catch (primaryErr: Throwable) {
+            try {
+                generateGeminiInteractionMedia(provider, cleanModelId, prompt, expectedKind = "image")
+            } catch (_: Throwable) {
+                if (cleanModelId != DEFAULT_GEMINI_IMAGE_MODEL) {
+                    generateGeminiClassicImageFallback(provider, DEFAULT_GEMINI_IMAGE_MODEL, prompt)
+                } else {
+                    throw primaryErr
+                }
             }
         }
     }

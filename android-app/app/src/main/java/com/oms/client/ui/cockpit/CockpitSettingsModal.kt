@@ -88,6 +88,9 @@ import com.oms.client.ui.theme.omsBounceClick
 import com.oms.client.xiaomi.XiaomiAdaptationHelper
 import com.oms.core.ai.ModelCatalogRegistry
 import com.oms.core.ai.ModelRoleCategory
+import com.oms.core.ai.ModelRoleRoute
+import com.oms.core.ai.ProviderHealthStatus
+import com.oms.core.ai.ProviderQuotaSnapshot
 import com.oms.core.proxy.ProxyNodeStatusView
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -580,7 +583,8 @@ private fun AiModelMatrixSettingsPane(coordinator: CockpitRuntimeCoordinator) {
     val scope = rememberCoroutineScope()
     val catalog by coordinator.modelCatalogFlow.collectAsState()
     val refreshedAt by coordinator.modelRefreshedAtFlow.collectAsState()
-    val selections by coordinator.roleSelectionsFlow.collectAsState()
+    val routes by coordinator.roleRoutesFlow.collectAsState()
+    val quotaSnapshot by coordinator.providerQuotaFlow.collectAsState()
     val quotas by coordinator.agentQuotasFlow.collectAsState()
     var isRefreshing by remember { mutableStateOf(false) }
 
@@ -637,16 +641,28 @@ private fun AiModelMatrixSettingsPane(coordinator: CockpitRuntimeCoordinator) {
             }
         }
 
+        item(key = "settings_provider_quota_health") {
+            ProviderQuotaHealthCard(
+                coordinator = coordinator,
+                quotaSnapshot = quotaSnapshot
+            )
+        }
+
         items(items = ModelRoleCategory.entries, key = { it.name }) { category ->
             val options = remember(catalog, category) {
                 ModelCatalogRegistry.optionsForCategory(category, catalog)
             }
-            val currentSelKey = selections[category] ?: category.defaultSelection
+            val currentRoute = routes[category] ?: category.defaultRoute()
+            val primaryCooled = remember(quotaSnapshot, currentRoute.primary) {
+                coordinator.isProviderInQuotaCooldown(currentRoute.primaryProviderId)
+            }
             ModelCategorySelectorCard(
                 category = category,
-                currentSelectionKey = currentSelKey,
+                route = currentRoute,
+                primaryInCooldown = primaryCooled,
                 options = options,
-                onSelect = { chosenKey -> coordinator.setModelRoleSelection(category, chosenKey) }
+                onSelectPrimary = { chosenKey -> coordinator.setModelRolePrimary(category, chosenKey) },
+                onSelectFallback = { chosenKey -> coordinator.setModelRoleFallback(category, chosenKey) }
             )
         }
     }
@@ -918,32 +934,192 @@ private fun AgentRoutingPolicySettingsCard(coordinator: CockpitRuntimeCoordinato
 }
 
 @Composable
-private fun ModelCategorySelectorCard(
-    category: ModelRoleCategory,
-    currentSelectionKey: String,
-    options: List<com.oms.core.ai.ModelCatalogItem>,
-    onSelect: (String) -> Unit
+private fun ProviderQuotaHealthCard(
+    coordinator: CockpitRuntimeCoordinator,
+    quotaSnapshot: ProviderQuotaSnapshot
 ) {
     val palette = OmsTheme.colors
-    var expanded by remember { mutableStateOf(false) }
-    val selectedItem = options.firstOrNull { it.selectionKey == currentSelectionKey }
-    val providerTag = currentSelectionKey.substringBefore(':', "openai")
-    val modelIdOnly = currentSelectionKey.substringAfter(':', currentSelectionKey)
+    val providers = listOf("openai" to "OpenAI", "gemini" to "Gemini")
+    val anyCooled = providers.any { (id, _) -> coordinator.isProviderInQuotaCooldown(id) }
+
+    OmsSurfaceCard(cornerRadius = 16.dp, modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("主备容灾与订阅周期恢复", color = palette.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    "主模型额度用完自动切备选，冷却到期或进入下个账单日后自动探测切回",
+                    color = palette.textTertiary,
+                    fontSize = 11.5.sp
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            providers.forEach { (provId, label) ->
+                val isCooled = coordinator.isProviderInQuotaCooldown(provId)
+                val remainingMs = coordinator.remainingProviderCooldownMs(provId)
+                val rawState = quotaSnapshot.states[provId]
+                val resetDay = quotaSnapshot.billingResetDays[provId]
+                var dayMenuExpanded by remember(provId) { mutableStateOf(false) }
+
+                val statusText = when {
+                    !isCooled -> "正常 · 主模型优先"
+                    rawState?.status == ProviderHealthStatus.RATE_LIMITED -> {
+                        val mins = ((remainingMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+                        "瞬时限流 · 自动走备选（约 ${mins} 分钟后探测）"
+                    }
+                    else -> {
+                        val hrs = ((remainingMs + 3_599_999L) / 3_600_000L).coerceAtLeast(1L)
+                        "额度冷却中 · 自动走备选（约 ${hrs} 小时后探测）"
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(palette.subtleSurface)
+                        .border(0.6.dp, if (isCooled) palette.warning.copy(alpha = 0.55f) else palette.hairline, RoundedCornerShape(11.dp))
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(if (isCooled) palette.warning else palette.success, CircleShape)
+                            )
+                            Text(label, color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = statusText,
+                            color = if (isCooled) palette.warning else palette.textTertiary,
+                            fontSize = 11.2.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    Box {
+                        OmsSecondaryButton(
+                            label = if (resetDay != null) "每月${resetDay}日刷新" else "账单日: 未设",
+                            height = 29.dp,
+                            contentColor = if (resetDay != null) palette.accent else palette.textSecondary,
+                            onClick = { dayMenuExpanded = true }
+                        )
+                        DropdownMenu(
+                            expanded = dayMenuExpanded,
+                            onDismissRequest = { dayMenuExpanded = false },
+                            modifier = Modifier.background(palette.composer).heightIn(max = 280.dp)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("不设固定账单日（每12h探测）", color = palette.textPrimary, fontSize = 12.5.sp) },
+                                onClick = {
+                                    dayMenuExpanded = false
+                                    coordinator.setProviderBillingResetDay(provId, null)
+                                }
+                            )
+                            (1..28).forEach { day ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "每月 $day 日自动重置探测",
+                                            color = if (resetDay == day) palette.accent else palette.textPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = if (resetDay == day) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        dayMenuExpanded = false
+                                        coordinator.setProviderBillingResetDay(provId, day)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (anyCooled) {
+            Spacer(modifier = Modifier.height(10.dp))
+            OmsSecondaryButton(
+                label = "立即探测并恢复主模型",
+                icon = OmsIcons.Refresh,
+                contentColor = palette.accent,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    coordinator.resetProviderQuotaHealth(null)
+                    OmsFeedbackController.show("已重置配额冷却，下次请求将立即探测主模型", OmsToastKind.SUCCESS)
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModelCategorySelectorCard(
+    category: ModelRoleCategory,
+    route: ModelRoleRoute,
+    primaryInCooldown: Boolean,
+    options: List<com.oms.core.ai.ModelCatalogItem>,
+    onSelectPrimary: (String) -> Unit,
+    onSelectFallback: (String?) -> Unit
+) {
+    val palette = OmsTheme.colors
+    var primaryExpanded by remember { mutableStateOf(false) }
+    var fallbackExpanded by remember { mutableStateOf(false) }
+
+    val primaryKey = route.primary
+    val primaryItem = options.firstOrNull { it.selectionKey == primaryKey }
+    val primaryProviderTag = primaryKey.substringBefore(':', "openai")
+    val primaryModelId = primaryKey.substringAfter(':', primaryKey)
+
+    val fallbackKey = route.fallback?.takeIf { it.isNotBlank() && it != primaryKey }
+    val fallbackItem = fallbackKey?.let { fk -> options.firstOrNull { it.selectionKey == fk } }
+    val fallbackOptions = remember(options, primaryKey) {
+        options.filterNot { it.selectionKey == primaryKey }
+    }
 
     OmsSurfaceCard(cornerRadius = 16.dp, modifier = Modifier.fillMaxWidth()) {
         Text(category.title, color = palette.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
         Spacer(modifier = Modifier.height(2.dp))
         Text(category.subtitle, color = palette.textTertiary, fontSize = 12.sp)
+
+        if (primaryInCooldown && fallbackKey != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "⚡ 主模型配额冷却中 · 当前自动运行于备选模型",
+                color = palette.warning,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+
         Spacer(modifier = Modifier.height(10.dp))
 
+        // Primary model selector
+        Text("主模型", color = palette.textTertiary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Spacer(modifier = Modifier.height(4.dp))
         Box(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .omsBounceClick(scaleDown = 0.98f, shape = RoundedCornerShape(12.dp)) { expanded = true }
+                    .omsBounceClick(scaleDown = 0.98f, shape = RoundedCornerShape(12.dp)) { primaryExpanded = true }
                     .background(palette.subtleSurface, RoundedCornerShape(12.dp))
                     .border(0.6.dp, palette.hairline, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -952,27 +1128,27 @@ private fun ModelCategorySelectorCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    ProviderBadge(providerTag)
+                    ProviderBadge(primaryProviderTag)
                     Column {
                         Text(
-                            text = selectedItem?.label ?: modelIdOnly,
+                            text = primaryItem?.label ?: primaryModelId,
                             color = palette.textPrimary,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium
                         )
-                        Text(modelIdOnly, color = palette.textTertiary, fontSize = 11.sp)
+                        Text(primaryModelId, color = palette.textTertiary, fontSize = 11.sp)
                     }
                 }
                 Icon(OmsIcons.ChevronDown, contentDescription = null, tint = palette.textTertiary, modifier = Modifier.size(16.dp))
             }
 
             DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false },
+                expanded = primaryExpanded,
+                onDismissRequest = { primaryExpanded = false },
                 modifier = Modifier.background(palette.composer).width(310.dp)
             ) {
                 options.forEach { opt ->
-                    val sel = opt.selectionKey == currentSelectionKey
+                    val sel = opt.selectionKey == primaryKey
                     DropdownMenuItem(
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -989,10 +1165,106 @@ private fun ModelCategorySelectorCard(
                             }
                         },
                         onClick = {
-                            expanded = false
-                            onSelect(opt.selectionKey)
+                            primaryExpanded = false
+                            onSelectPrimary(opt.selectionKey)
                         }
                     )
+                }
+            }
+        }
+
+        if (fallbackOptions.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text("备选模型（主模型额度用完自动切换）", color = palette.textTertiary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            Spacer(modifier = Modifier.height(4.dp))
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .omsBounceClick(scaleDown = 0.98f, shape = RoundedCornerShape(12.dp)) { fallbackExpanded = true }
+                        .background(palette.subtleSurface, RoundedCornerShape(12.dp))
+                        .border(
+                            0.6.dp,
+                            if (primaryInCooldown && fallbackKey != null) palette.warning.copy(alpha = 0.6f) else palette.hairline,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (fallbackKey != null) {
+                            ProviderBadge(fallbackKey.substringBefore(':', "gemini"))
+                            Column {
+                                Text(
+                                    text = fallbackItem?.label ?: fallbackKey.substringAfter(':', fallbackKey),
+                                    color = palette.textPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    fallbackKey.substringAfter(':', fallbackKey),
+                                    color = palette.textTertiary,
+                                    fontSize = 10.5.sp
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "自动跨厂兜底 / 未指定",
+                                color = palette.textSecondary,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                    }
+                    Icon(OmsIcons.ChevronDown, contentDescription = null, tint = palette.textTertiary, modifier = Modifier.size(16.dp))
+                }
+
+                DropdownMenu(
+                    expanded = fallbackExpanded,
+                    onDismissRequest = { fallbackExpanded = false },
+                    modifier = Modifier.background(palette.composer).width(310.dp)
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "自动跨厂兜底（不固定备选）",
+                                color = if (fallbackKey == null) palette.accent else palette.textSecondary,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (fallbackKey == null) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        },
+                        onClick = {
+                            fallbackExpanded = false
+                            onSelectFallback(null)
+                        }
+                    )
+                    fallbackOptions.forEach { opt ->
+                        val sel = opt.selectionKey == fallbackKey
+                        DropdownMenuItem(
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        ProviderBadge(opt.providerId)
+                                        Text(
+                                            text = opt.label,
+                                            color = if (sel) palette.accent else palette.textPrimary,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium
+                                        )
+                                    }
+                                    Text(opt.description, color = palette.textTertiary, fontSize = 11.sp)
+                                }
+                            },
+                            onClick = {
+                                fallbackExpanded = false
+                                onSelectFallback(opt.selectionKey)
+                            }
+                        )
+                    }
                 }
             }
         }

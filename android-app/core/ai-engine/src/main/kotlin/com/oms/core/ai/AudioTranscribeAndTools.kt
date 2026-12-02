@@ -81,30 +81,66 @@ class CockpitAiServices(
         val cfg = llmEngine.runtimeConfig
         val oai = cfg.openai?.takeIf { it.apiKey.isNotBlank() }
         val gem = cfg.gemini?.takeIf { it.apiKey.isNotBlank() }
+        val tracker = llmEngine.quotaTracker
+        val route = llmEngine.resolveRoleRoute(ModelRoleCategory.SPEECH_TRANSCRIBE)
 
-        var lastError: Throwable? = null
-        if (oai != null) {
-            val candidateModels = listOf(
-                oai.transcribeModel.ifBlank { AiModelCatalog.OPENAI_LIVE_TRANSCRIBE },
-                AiModelCatalog.OPENAI_TRANSCRIBE,
-                "gpt-4o-mini-transcribe"
-            ).distinct()
-            for (model in candidateModels) {
-                try {
-                    val text = callOpenAiTranscription(oai, audioFile, mimeType, model, languageHint)
-                    if (text.isNotBlank()) return@withContext text.trim()
-                } catch (err: Throwable) {
-                    lastError = err
-                }
-            }
+        val orderedSelections = LinkedHashSet<String>()
+        orderedSelections.addAll(route.orderedSelections(tracker))
+        if (oai != null && orderedSelections.none { it.startsWith("openai:") }) {
+            orderedSelections.add("openai:${oai.transcribeModel.ifBlank { AiModelCatalog.OPENAI_LIVE_TRANSCRIBE }}")
+        }
+        if (gem != null && orderedSelections.none { it.startsWith("gemini:") }) {
+            orderedSelections.add("gemini:${gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }}")
         }
 
-        if (gem != null) {
-            try {
-                val text = callGeminiAudioTranscription(gem, audioFile, mimeType)
-                if (text.isNotBlank()) return@withContext text.trim()
-            } catch (err: Throwable) {
-                lastError = err
+        val finalSelections = orderedSelections.filterNot { tracker.isInCooldown(it.substringBefore(':', "")) } +
+            orderedSelections.filter { tracker.isInCooldown(it.substringBefore(':', "")) }
+
+        var lastError: Throwable? = null
+        for (sel in finalSelections) {
+            val prov = sel.substringBefore(':', "openai").lowercase()
+            val mod = sel.substringAfter(':', sel).trim()
+            if (prov == "openai" && oai != null) {
+                val candidateModels = listOf(
+                    mod.ifBlank { oai.transcribeModel.ifBlank { AiModelCatalog.OPENAI_LIVE_TRANSCRIBE } },
+                    AiModelCatalog.OPENAI_TRANSCRIBE,
+                    "gpt-4o-mini-transcribe"
+                ).distinct()
+                for (model in candidateModels) {
+                    try {
+                        val text = callOpenAiTranscription(oai, audioFile, mimeType, model, languageHint)
+                        if (text.isNotBlank()) {
+                            tracker.recordSuccess("openai")
+                            return@withContext text.trim()
+                        }
+                    } catch (err: Throwable) {
+                        val kind = tracker.recordFailure("openai", err)
+                        lastError = err
+                        if (kind == QuotaFailureKind.QUOTA_EXHAUSTED || kind == QuotaFailureKind.RATE_LIMITED) {
+                            break // Don't retry more OpenAI models once provider quota/rate-limit tripped
+                        }
+                    }
+                }
+            } else if (prov == "gemini" && gem != null) {
+                val candidateModels = listOf(
+                    mod.ifBlank { gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH } },
+                    gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }
+                ).distinct()
+                for (model in candidateModels) {
+                    try {
+                        val text = callGeminiAudioTranscription(gem, audioFile, mimeType, model)
+                        if (text.isNotBlank()) {
+                            tracker.recordSuccess("gemini")
+                            return@withContext text.trim()
+                        }
+                    } catch (err: Throwable) {
+                        val kind = tracker.recordFailure("gemini", err)
+                        lastError = err
+                        if (kind == QuotaFailureKind.QUOTA_EXHAUSTED || kind == QuotaFailureKind.RATE_LIMITED) {
+                            break
+                        }
+                    }
+                }
             }
         }
 
@@ -156,9 +192,10 @@ class CockpitAiServices(
     private fun callGeminiAudioTranscription(
         provider: ProviderEndpointConfig,
         audioFile: File,
-        mimeType: String
+        mimeType: String,
+        modelOverride: String = ""
     ): String {
-        val model = provider.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }
+        val model = modelOverride.ifBlank { provider.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH } }
         val base = provider.baseUrl.trimEnd('/').let {
             if (it.endsWith("/v1beta") || it.endsWith("/v1")) it else "$it/v1beta"
         }

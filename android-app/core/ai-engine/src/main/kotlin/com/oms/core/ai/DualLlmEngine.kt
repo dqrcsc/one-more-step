@@ -33,7 +33,9 @@ data class RouteDecision(
 class DualLlmEngine(
     private val httpClientProvider: () -> OkHttpClient,
     @Volatile var runtimeConfig: EdgeAiRuntimeConfig = EdgeAiRuntimeConfig(),
-    @Volatile var roleOverrides: Map<ModelRoleCategory, String> = emptyMap()
+    @Volatile var roleOverrides: Map<ModelRoleCategory, String> = emptyMap(),
+    @Volatile var roleRoutes: Map<ModelRoleCategory, ModelRoleRoute> = emptyMap(),
+    val quotaTracker: ProviderQuotaHealthTracker = ProviderQuotaHealthTracker()
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val searchTriggerRegex = Regex(
@@ -41,13 +43,25 @@ class DualLlmEngine(
         RegexOption.IGNORE_CASE
     )
 
-    private fun resolveExplicitOverride(
-        category: ModelRoleCategory,
+    fun resolveRoleRoute(category: ModelRoleCategory): ModelRoleRoute {
+        roleRoutes[category]?.takeIf { it.primary.isNotBlank() }?.let { return it }
+        val legacyPrimary = roleOverrides[category]?.trim()?.takeIf { it.isNotEmpty() }
+        if (legacyPrimary != null) {
+            return ModelRoleRoute(
+                primary = legacyPrimary,
+                fallback = category.defaultFallback?.takeIf { it != legacyPrimary }
+            )
+        }
+        return category.defaultRoute()
+    }
+
+    private fun selectionToDecision(
+        selectionKey: String,
         effort: ReasoningEffort,
         enableWebSearch: Boolean
     ): RouteDecision? {
-        val raw = roleOverrides[category]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val providerId = raw.substringBefore(':', "")
+        val raw = selectionKey.trim().takeIf { it.isNotEmpty() } ?: return null
+        val providerId = raw.substringBefore(':', "").lowercase()
         val modelId = raw.substringAfter(':', raw).trim()
         if (modelId.isEmpty()) return null
         val cfg = runtimeConfig
@@ -63,101 +77,147 @@ class DualLlmEngine(
         }
     }
 
-    fun decideRoute(
+    private fun resolveRouteDecisions(
+        category: ModelRoleCategory,
+        effort: ReasoningEffort,
+        enableWebSearch: Boolean,
+        requireWebSearchCapable: Boolean = false
+    ): List<RouteDecision> {
+        val route = resolveRoleRoute(category)
+        val out = mutableListOf<RouteDecision>()
+        for (sel in route.orderedSelections(quotaTracker)) {
+            val dec = selectionToDecision(sel, effort, enableWebSearch) ?: continue
+            if (requireWebSearchCapable && !dec.useWebSearch) continue
+            out.add(dec)
+        }
+        return out
+    }
+
+    private fun hasExplicitRoute(category: ModelRoleCategory): Boolean =
+        roleRoutes.containsKey(category) || !roleOverrides[category].isNullOrBlank()
+
+    private fun prioritizeByQuotaHealth(candidates: List<RouteDecision>): List<RouteDecision> {
+        val dedup = LinkedHashMap<String, RouteDecision>()
+        for (c in candidates) {
+            val key = "${c.provider.providerId.lowercase()}:${c.model}"
+            if (!dedup.containsKey(key)) dedup[key] = c
+        }
+        val list = dedup.values.toList()
+        if (list.size <= 1) return list
+        val healthy = list.filterNot { quotaTracker.isInCooldown(it.provider.providerId) }
+        val cooled = list.filter { quotaTracker.isInCooldown(it.provider.providerId) }
+        return healthy + cooled
+    }
+
+    fun resolveCandidateChain(
         intent: RouteIntent,
         userText: String = "",
         hasImages: Boolean = false,
-        forceWebSearch: Boolean = false
-    ): RouteDecision {
+        forceWebSearch: Boolean = false,
+        jsonMode: Boolean = false
+    ): List<RouteDecision> {
         val cfg = runtimeConfig
         val oai = cfg.openai?.takeIf { it.apiKey.isNotBlank() }
         val gem = cfg.gemini?.takeIf { it.apiKey.isNotBlank() }
         val dom = cfg.domesticFallback?.takeIf { it.apiKey.isNotBlank() }
         val autoNeedsSearch = !hasImages && searchTriggerRegex.containsMatchIn(userText)
-        val wantSearch = forceWebSearch || intent == RouteIntent.WEB_SEARCH_GROUNDED || (intent == RouteIntent.AUTO && autoNeedsSearch)
+        val wantSearch = !jsonMode && (
+            forceWebSearch ||
+                intent == RouteIntent.WEB_SEARCH_GROUNDED ||
+                (intent == RouteIntent.AUTO && autoNeedsSearch)
+            )
+
+        val candidates = mutableListOf<RouteDecision>()
 
         when (intent) {
-            RouteIntent.BOTANICAL_VISION ->
-                resolveExplicitOverride(ModelRoleCategory.VISION_UNDERSTANDING, ReasoningEffort.MEDIUM, true)?.let { return it }
-            RouteIntent.WECHAT_ARTICLE_TRIAGE ->
-                resolveExplicitOverride(ModelRoleCategory.WECHAT_TRIAGE, ReasoningEffort.MEDIUM, false)?.let { return it }
-            RouteIntent.DEEP_THINKING ->
-                resolveExplicitOverride(ModelRoleCategory.DEEP_REASONING, ReasoningEffort.HIGH, wantSearch)?.let { return it }
-            RouteIntent.AUTO -> {
-                if (hasImages) {
-                    resolveExplicitOverride(ModelRoleCategory.VISION_UNDERSTANDING, ReasoningEffort.LOW, wantSearch)?.let { return it }
-                }
-                if (!autoNeedsSearch && !forceWebSearch) {
-                    resolveExplicitOverride(ModelRoleCategory.CHAT_PRIMARY, ReasoningEffort.LOW, false)?.let { return it }
-                }
-            }
-            RouteIntent.WEB_SEARCH_GROUNDED -> {
-                // If user explicitly pinned a Gemini or OpenAI Responses primary model, honor it WITH web search enabled;
-                // otherwise fall through to fast search-grounded routing below.
-                resolveExplicitOverride(ModelRoleCategory.CHAT_PRIMARY, ReasoningEffort.LOW, true)
-                    ?.takeIf { it.useWebSearch }
-                    ?.let { return it }
-            }
-        }
-
-        return when (intent) {
-            RouteIntent.BOTANICAL_VISION -> when {
-                gem != null -> RouteDecision(gem, gem.flagshipModel.ifBlank { AiModelCatalog.GEMINI_ARGON }, ReasoningEffort.MEDIUM, true, "gemini_native")
-                oai != null -> {
+            RouteIntent.BOTANICAL_VISION -> {
+                candidates.addAll(resolveRouteDecisions(ModelRoleCategory.VISION_UNDERSTANDING, ReasoningEffort.MEDIUM, !jsonMode))
+                if (gem != null) candidates.add(RouteDecision(gem, gem.flagshipModel.ifBlank { AiModelCatalog.GEMINI_ARGON }, ReasoningEffort.MEDIUM, !jsonMode, "gemini_native"))
+                if (oai != null) {
                     val m = oai.flagshipModel.ifBlank { AiModelCatalog.OPENAI_SOL }
                     val proto = resolveOpenAiProtocol(oai, m)
-                    RouteDecision(oai, m, ReasoningEffort.MEDIUM, proto == "openai_responses", proto)
+                    candidates.add(RouteDecision(oai, m, ReasoningEffort.MEDIUM, !jsonMode && proto == "openai_responses", proto))
                 }
-                else -> error("未配置多模态模型密钥")
             }
 
-            RouteIntent.WEB_SEARCH_GROUNDED -> when {
-                gem != null -> RouteDecision(gem, gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }, ReasoningEffort.LOW, true, "gemini_native")
-                oai != null -> {
-                    val m = oai.fastModel.ifBlank { AiModelCatalog.OPENAI_SOL }
-                    val proto = resolveOpenAiProtocol(oai, m)
-                    RouteDecision(oai, m, ReasoningEffort.LOW, proto == "openai_responses", proto)
-                }
-                dom != null -> RouteDecision(dom, dom.fastModel, ReasoningEffort.LOW, false, "openai_chat")
-                else -> error("未配置模型密钥")
-            }
-
-            RouteIntent.WECHAT_ARTICLE_TRIAGE -> when {
-                oai != null -> {
+            RouteIntent.WECHAT_ARTICLE_TRIAGE -> {
+                candidates.addAll(resolveRouteDecisions(ModelRoleCategory.WECHAT_TRIAGE, ReasoningEffort.MEDIUM, false))
+                if (oai != null) {
                     val m = oai.flagshipModel.ifBlank { AiModelCatalog.OPENAI_SOL }
-                    RouteDecision(oai, m, ReasoningEffort.MEDIUM, false, resolveOpenAiProtocol(oai, m))
+                    candidates.add(RouteDecision(oai, m, ReasoningEffort.MEDIUM, false, resolveOpenAiProtocol(oai, m)))
                 }
-                gem != null -> RouteDecision(gem, gem.flagshipModel.ifBlank { AiModelCatalog.GEMINI_ARGON }, ReasoningEffort.MEDIUM, false, "gemini_native")
-                dom != null -> RouteDecision(dom, dom.flagshipModel, ReasoningEffort.MEDIUM, false, "openai_chat")
-                else -> error("未配置初筛模型密钥")
+                if (gem != null) candidates.add(RouteDecision(gem, gem.flagshipModel.ifBlank { AiModelCatalog.GEMINI_ARGON }, ReasoningEffort.MEDIUM, false, "gemini_native"))
+                if (dom != null) candidates.add(RouteDecision(dom, dom.flagshipModel, ReasoningEffort.MEDIUM, false, "openai_chat"))
             }
 
-            RouteIntent.DEEP_THINKING -> when {
-                oai != null -> {
+            RouteIntent.DEEP_THINKING -> {
+                candidates.addAll(resolveRouteDecisions(ModelRoleCategory.DEEP_REASONING, ReasoningEffort.HIGH, wantSearch))
+                if (oai != null) {
                     val m = oai.reasoningModel.ifBlank { AiModelCatalog.OPENAI_ASTRA }
                     val proto = resolveOpenAiProtocol(oai, m)
-                    RouteDecision(oai, m, ReasoningEffort.HIGH, wantSearch && proto == "openai_responses", proto)
+                    candidates.add(RouteDecision(oai, m, ReasoningEffort.HIGH, wantSearch && proto == "openai_responses", proto))
                 }
-                gem != null -> RouteDecision(gem, gem.flagshipModel.ifBlank { AiModelCatalog.GEMINI_ARGON }, ReasoningEffort.HIGH, wantSearch, "gemini_native")
-                dom != null -> RouteDecision(dom, dom.reasoningModel.ifBlank { dom.flagshipModel }, ReasoningEffort.HIGH, false, "openai_chat")
-                else -> error("未配置深度推理模型密钥")
+                if (gem != null) candidates.add(RouteDecision(gem, gem.flagshipModel.ifBlank { AiModelCatalog.GEMINI_ARGON }, ReasoningEffort.HIGH, wantSearch, "gemini_native"))
+                if (dom != null) candidates.add(RouteDecision(dom, dom.reasoningModel.ifBlank { dom.flagshipModel }, ReasoningEffort.HIGH, false, "openai_chat"))
+            }
+
+            RouteIntent.WEB_SEARCH_GROUNDED -> {
+                if (hasExplicitRoute(ModelRoleCategory.CHAT_PRIMARY)) {
+                    candidates.addAll(
+                        resolveRouteDecisions(
+                            ModelRoleCategory.CHAT_PRIMARY,
+                            ReasoningEffort.LOW,
+                            !jsonMode,
+                            requireWebSearchCapable = !jsonMode
+                        )
+                    )
+                }
+                if (gem != null) candidates.add(RouteDecision(gem, gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }, ReasoningEffort.LOW, !jsonMode, "gemini_native"))
+                if (oai != null) {
+                    val m = oai.fastModel.ifBlank { AiModelCatalog.OPENAI_SOL }
+                    val proto = resolveOpenAiProtocol(oai, m)
+                    candidates.add(RouteDecision(oai, m, ReasoningEffort.LOW, !jsonMode && proto == "openai_responses", proto))
+                }
+                if (dom != null) candidates.add(RouteDecision(dom, dom.fastModel, ReasoningEffort.LOW, false, "openai_chat"))
             }
 
             RouteIntent.AUTO -> {
-                when {
-                    wantSearch && gem != null -> RouteDecision(gem, gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }, ReasoningEffort.LOW, true, "gemini_native")
-                    oai != null -> {
-                        val m = oai.fastModel.ifBlank { AiModelCatalog.OPENAI_SOL }
-                        val proto = resolveOpenAiProtocol(oai, m)
-                        RouteDecision(oai, m, ReasoningEffort.LOW, wantSearch && proto == "openai_responses", proto)
-                    }
-                    gem != null -> RouteDecision(gem, gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }, ReasoningEffort.LOW, wantSearch, "gemini_native")
-                    dom != null -> RouteDecision(dom, dom.fastModel, ReasoningEffort.LOW, false, "openai_chat")
-                    else -> error("尚未配置 OpenAI 或 Gemini API Key")
+                if (hasImages) {
+                    candidates.addAll(resolveRouteDecisions(ModelRoleCategory.VISION_UNDERSTANDING, ReasoningEffort.LOW, wantSearch))
+                } else if (!autoNeedsSearch && !forceWebSearch) {
+                    candidates.addAll(resolveRouteDecisions(ModelRoleCategory.CHAT_PRIMARY, ReasoningEffort.LOW, false))
                 }
+                if (wantSearch && gem != null) {
+                    candidates.add(RouteDecision(gem, gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }, ReasoningEffort.LOW, true, "gemini_native"))
+                }
+                if (oai != null) {
+                    val m = oai.fastModel.ifBlank { AiModelCatalog.OPENAI_SOL }
+                    val proto = resolveOpenAiProtocol(oai, m)
+                    candidates.add(RouteDecision(oai, m, ReasoningEffort.LOW, wantSearch && proto == "openai_responses", proto))
+                }
+                if (gem != null) candidates.add(RouteDecision(gem, gem.fastModel.ifBlank { AiModelCatalog.GEMINI_FLASH }, ReasoningEffort.LOW, wantSearch, "gemini_native"))
+                if (dom != null) candidates.add(RouteDecision(dom, dom.fastModel, ReasoningEffort.LOW, false, "openai_chat"))
             }
         }
+
+        val ordered = prioritizeByQuotaHealth(candidates)
+        if (ordered.isEmpty()) {
+            when (intent) {
+                RouteIntent.BOTANICAL_VISION -> error("未配置多模态模型密钥")
+                RouteIntent.WECHAT_ARTICLE_TRIAGE -> error("未配置初筛模型密钥")
+                RouteIntent.DEEP_THINKING -> error("未配置深度推理模型密钥")
+                else -> error("尚未配置 OpenAI 或 Gemini API Key")
+            }
+        }
+        return ordered
     }
+
+    fun decideRoute(
+        intent: RouteIntent,
+        userText: String = "",
+        hasImages: Boolean = false,
+        forceWebSearch: Boolean = false
+    ): RouteDecision = resolveCandidateChain(intent, userText, hasImages, forceWebSearch, jsonMode = false).first()
 
     private fun resolveOpenAiProtocol(p: ProviderEndpointConfig, model: String): String {
         return if (AiModelCatalog.isOpenAiResponsesModel(model) &&
@@ -174,35 +234,20 @@ class DualLlmEngine(
     ): LlmStreamEvent.Completed = withContext(Dispatchers.IO) {
         val lastUser = turns.lastOrNull()?.content.orEmpty()
         val hasImgs = turns.any { it.images.isNotEmpty() }
-        val primary = decideRoute(intent, lastUser, hasImgs, forceWebSearch)
-        try {
-            executeSyncDecision(primary, developerPrompt, turns, jsonMode)
-        } catch (primaryErr: Throwable) {
-            for (backup in buildBackupDecisions(primary, jsonMode)) {
-                try {
-                    return@withContext executeSyncDecision(backup, developerPrompt, turns, jsonMode)
-                } catch (_: Throwable) {
-                }
+        val candidates = resolveCandidateChain(intent, lastUser, hasImgs, forceWebSearch, jsonMode)
+        var firstError: Throwable? = null
+        for (candidate in candidates) {
+            try {
+                val res = executeSyncDecision(candidate, developerPrompt, turns, jsonMode)
+                quotaTracker.recordSuccess(candidate.provider.providerId)
+                return@withContext res
+            } catch (err: Throwable) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                quotaTracker.recordFailure(candidate.provider.providerId, err)
+                if (firstError == null) firstError = err
             }
-            throw primaryErr
         }
-    }
-
-    private fun buildBackupDecisions(failed: RouteDecision, jsonMode: Boolean): List<RouteDecision> {
-        val out = mutableListOf<RouteDecision>()
-        val cfg = runtimeConfig
-        cfg.gemini?.takeIf { it.apiKey.isNotBlank() && it.providerId != failed.provider.providerId }?.let { g ->
-            out.add(RouteDecision(g, g.flagshipModel.ifBlank { AiModelCatalog.GEMINI_ARGON }, failed.effort, !jsonMode && failed.useWebSearch, "gemini_native"))
-        }
-        cfg.openai?.takeIf { it.apiKey.isNotBlank() && it.providerId != failed.provider.providerId }?.let { o ->
-            val m = o.flagshipModel.ifBlank { AiModelCatalog.OPENAI_SOL }
-            val proto = resolveOpenAiProtocol(o, m)
-            out.add(RouteDecision(o, m, failed.effort, !jsonMode && failed.useWebSearch && proto == "openai_responses", proto))
-        }
-        cfg.domesticFallback?.takeIf { it.apiKey.isNotBlank() && it.providerId != failed.provider.providerId }?.let { d ->
-            out.add(RouteDecision(d, d.flagshipModel.ifBlank { d.fastModel }, ReasoningEffort.LOW, false, "openai_chat"))
-        }
-        return out
+        throw (firstError ?: IOException("All configured AI providers failed"))
     }
 
     private fun executeSyncDecision(
@@ -224,8 +269,7 @@ class DualLlmEngine(
     ): Flow<LlmStreamEvent> = flow {
         val lastUser = turns.lastOrNull()?.content.orEmpty()
         val hasImgs = turns.any { it.images.isNotEmpty() }
-        val primary = decideRoute(intent, lastUser, hasImgs, forceWebSearch)
-        val candidates = listOf(primary) + buildBackupDecisions(primary, jsonMode = false)
+        val candidates = resolveCandidateChain(intent, lastUser, hasImgs, forceWebSearch, jsonMode = false)
         var lastError: Throwable? = null
 
         for ((idx, candidate) in candidates.withIndex()) {
@@ -250,9 +294,11 @@ class DualLlmEngine(
                         emit(res)
                     }
                 }
+                quotaTracker.recordSuccess(candidate.provider.providerId)
                 return@flow
             } catch (err: Throwable) {
                 if (err is kotlinx.coroutines.CancellationException) throw err
+                quotaTracker.recordFailure(candidate.provider.providerId, err)
                 lastError = err
                 if (emittedSubstantialText || idx == candidates.lastIndex) {
                     throw err

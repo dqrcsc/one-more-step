@@ -205,4 +205,113 @@ class CreativeStudioPlannerTest {
         assertEquals("BLUEPRINT", spec.overallStatus)
         assertTrue(spec.shots.size >= 3)
     }
+
+    @Test
+    fun imageGenerationFailsOverFromOpenAiQuotaErrorSkipsDuringCooldownAndRecoversNextCycle() = runBlocking {
+        assertEquals("openai:gpt-image-2.6-sunburst", ModelRoleCategory.IMAGE_GENERATION.defaultSelection)
+        assertEquals("gemini:gemini-3-pro-image", ModelRoleCategory.IMAGE_GENERATION.defaultFallback)
+
+        val fakePng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val openAiHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val geminiHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val openAiQuotaRestored = java.util.concurrent.atomic.AtomicBoolean(false)
+        val capturedGeminiBody = AtomicReference("")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+
+        server.createContext("/v1/images/generations") { ex ->
+            openAiHits.incrementAndGet()
+            if (!openAiQuotaRestored.get()) {
+                val err = """{"error":{"message":"You exceeded your current quota","type":"insufficient_quota"}}""".toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(429, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+            } else {
+                val ok = """{"data":[{"b64_json":"${Base64.getEncoder().encodeToString(fakePng)}","revised_prompt":"Erhu"}]}""".toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, ok.size.toLong())
+                ex.responseBody.use { it.write(ok) }
+            }
+        }
+
+        server.createContext("/v1beta/models/gemini-3-pro-image:generateContent") { ex ->
+            geminiHits.incrementAndGet()
+            capturedGeminiBody.set(ex.requestBody.bufferedReader().readText())
+            val respJson = """
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          {"text": "Scientific exploded view of Chinese Erhu"},
+                          {"inlineData": {"mimeType": "image/png", "data": "${Base64.getEncoder().encodeToString(fakePng)}"}}
+                        ]
+                      }
+                    }
+                  ]
+                }
+            """.trimIndent()
+            val bytes = respJson.toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+
+        server.start()
+        val port = server.address.port
+
+        try {
+            var fakeNowMs = 1_800_000_000_000L
+            val tracker = ProviderQuotaHealthTracker(clockMs = { fakeNowMs })
+            val cfg = EdgeAiRuntimeConfig(
+                openai = ProviderEndpointConfig(
+                    providerId = "openai",
+                    baseUrl = "http://127.0.0.1:$port/v1",
+                    apiKey = "sk-test",
+                    fastModel = "gpt-6.2-sol",
+                    flagshipModel = "gpt-6.2-sol",
+                    reasoningModel = "gpt-6.2-astra"
+                ),
+                gemini = ProviderEndpointConfig(
+                    providerId = "gemini",
+                    baseUrl = "http://127.0.0.1:$port/v1beta",
+                    apiKey = "gem-key",
+                    fastModel = "gemini-3.8-flash",
+                    flagshipModel = "gemini-4-argon"
+                )
+            )
+            val engine = CreativeMediaEngine(
+                httpClientProvider = { OkHttpClient() },
+                runtimeConfigProvider = { cfg },
+                roleRouteProvider = { it.defaultRoute() },
+                quotaTracker = tracker
+            )
+
+            // 1. Primary (OpenAI) hits 429 quota -> seamlessly falls back to Gemini & trips OpenAI cooldown
+            val res1 = engine.generateCreativeMedia(ModelRoleCategory.IMAGE_GENERATION, "二胡结构分解示意图")
+            assertEquals("image", res1.mediaKind)
+            assertEquals("gemini-3-pro-image", res1.modelUsed)
+            assertEquals(1, openAiHits.get())
+            assertEquals(1, geminiHits.get())
+            assertTrue(tracker.isInCooldown("openai"))
+            assertTrue(capturedGeminiBody.get().contains("\"IMAGE\""))
+
+            // 2. While OpenAI is in cooldown -> skips OpenAI completely (0 extra OpenAI hits!)
+            fakeNowMs += 30L * 60L * 1000L
+            val res2 = engine.generateCreativeMedia(ModelRoleCategory.IMAGE_GENERATION, "古琴分解图")
+            assertEquals("gemini-3-pro-image", res2.modelUsed)
+            assertEquals(1, openAiHits.get())
+            assertEquals(2, geminiHits.get())
+
+            // 3. Cooldown elapses (next cycle / 12h) and OpenAI quota is restored -> auto-probes & recovers Primary!
+            openAiQuotaRestored.set(true)
+            fakeNowMs += ProviderQuotaHealthTracker.DEFAULT_QUOTA_COOLDOWN_MS + 1_000L
+            val res3 = engine.generateCreativeMedia(ModelRoleCategory.IMAGE_GENERATION, "琵琶分解图")
+            assertEquals("gpt-image-2.6-sunburst", res3.modelUsed)
+            assertEquals(2, openAiHits.get())
+            assertEquals(2, geminiHits.get())
+            assertTrue(!tracker.isInCooldown("openai"))
+        } finally {
+            server.stop(0)
+        }
+    }
 }
