@@ -1,6 +1,6 @@
 # <img src="./docs/assets/icon-qingjian-zhichi.png" width="36" height="36" align="top" alt="QingJian Icon" /> 青简 · OneMoreStep (`oms` · 咫尺 + 尺素) — macOS 本地 AI ⇄ 小米 Android 认知座舱与双脑协同底座
 
-[![Version: v4.4.1](https://img.shields.io/badge/Version-v4.4.1-10b981?style=flat-square)](./CHANGELOG.md)
+[![Version: v4.4.2](https://img.shields.io/badge/Version-v4.4.2-10b981?style=flat-square)](./CHANGELOG.md)
 [![Runtime: Bun >= 1.1](https://img.shields.io/badge/Runtime-Bun_%E2%89%A51.1-f472b6?style=flat-square&logo=bun&logoColor=white)](https://bun.sh)
 [![macOS Host](https://img.shields.io/badge/macOS_Host-TypeScript_%2B_Swift_(AppKit_HUD_%2F_CoreBluetooth)-0284c7?style=flat-square&logo=apple&logoColor=white)](./mac-host)
 [![Xiaomi Android](https://img.shields.io/badge/Xiaomi_Android-Kotlin_%2B_Compose_(HyperOS_%2F_MIUI)-ff6900?style=flat-square&logo=xiaomi&logoColor=white)](./android-app)
@@ -12,7 +12,9 @@
 > **青简载思，咫尺通达 (`One More Step`) —— 集「随身第一现场认知座舱（咫尺）」、「微信活上下文网关（尺素）」与「跨网双脑重任调度中枢」于一体的个人 AI 操作系统底座。**  
 > 在家或工位走 `1ms` 局域网与近场蓝牙直连；走出家门切 5G 自动无缝接入自建零信任加密中继（`Tier 3 WAN`），**不占手机系统 VPN 槽位、云端零明文零密钥留存**——随时随地在手机上远程唤醒并指挥家里的 Mac 运行 `Codex` 与 `Antigravity`、流式监控工具调用、远程拍板高危操作审批、无脑裂接管微信文章深读、秒同步锁屏验证码与剪贴板、无感流转 AirPods。
 
-**最新特性版 v4.4.1**（Android 全场景主备容灾升级）：为全部 10 个 AI 场景引入「主模型 + 备选模型」双槽位路由与持久化配额熔断器（`ProviderQuotaHealthTracker`）——主模型触发额度耗尽（如 429 `insufficient_quota`）时自动无缝切至备选模型、冷却期内零撞墙直走备选，并在冷却到期或进入每月订阅账单重置日后自动半开探测并切回主模型；设置页新增服务商健康状态、每月账单日配置与一键探测恢复按钮。[更新说明](docs/releases/v4.4.1.md)。Android 端请更新至 v4.4.1（`oms ota`）。
+**最新特性版 v4.4.2**（AirPods 误抢占/断连根治 + Google Flow 创作台嵌入）：彻底修复手机静音浏览微信订阅号/信息流或 AudioFlinger 待机尾音误抢占并导致 Mac 耳机断开且双端孤儿断连的根因问题（新增 900ms 稳定复检、活跃未静音播放器+可听音量双校验、双端所有权守卫与 `airpods.rollbackToMac` 失败自动回滚重连）；同时在 Mac OMS 工作台与 Android 视频工坊中原生嵌入 **Google Flow 创作台**，零额外 API 费用直用 Google 订阅 Flow 额度，支持 Chrome `--app` 独立应用窗送镜、手机 Chrome Custom Tabs 复用登录态、`~/Downloads` 自动回流素材库、FFmpeg 多段一键拼片及推送回手机。[更新说明](docs/releases/v4.4.2.md)。Android 端请更新至 v4.4.2（`oms ota`）。
+
+> 历史亮点（v4.4.1）：为 Android 端全部 10 个 AI 场景引入「主模型 + 备选模型」双槽位路由与持久化配额熔断器（`ProviderQuotaHealthTracker`）。[更新说明](docs/releases/v4.4.1.md)。
 
 ---
 

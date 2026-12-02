@@ -1,5 +1,18 @@
 # Changelog · 更新日志
 
+## 4.4.2 - 2026-12-02 · AirPods 静音信息流防误抢占/断连自愈与 Google Flow 创作台嵌入
+
+### 修复
+- **AirPods 双端自动切换误抢占与孤儿断连根治（`AirPodsMediaActivity` / `AirPodsAutoClaim` / `AirPodsAutoSwitchManager` / `oms-daemon` / `oms-bt-bridge`）**：
+  - 修复手机静音（`volumeMusicPct == 0`）浏览微信订阅号信息流 / 朋友圈 / 小红书等内嵌静音视频预览或 AudioFlinger 1.5s 待机尾音触发 `isMusicActive` 误判，导致 Mac 耳机被强行断开的根因问题；无 `MediaSession` 的纯 `isMusicActive` 信号现在必须同时满足「手机媒体音量可听 + 存在活跃未静音的 `MEDIA/GAME/VOICE_COMMUNICATION` 播放器 + 持续 900ms 稳定确认」才允许发起抢占（通话与显式 `MediaSession` 仍保持 350ms 快速切换）。
+  - 补齐双端所有权守卫：手机仅在 Mac 实际连着 AirPods 时自动发起 `claimByPhone`，Mac 仅在手机实际连着 AirPods 时自动触发接管（消除耳机在充电盒中时的无效蓝牙连接超时）。
+  - 新增 **`airpods.rollbackToMac`** 原子回滚机制：若 Mac 已释放耳机但手机音频旋即停止或蓝牙 A2DP 握手未能确认，自动通知 Mac 立即回滚重连，杜绝“两边都断开”的孤儿状态，并将 `release_mac` / `rollbackToMac` 全程写入 `airpods-operations.jsonl` 诊断日志。
+
+### 新功能
+- **Google Flow 创作台深度嵌入 OMS（`GoogleFlowBridge` / `api-flow` / Workbench `flow` 视图 / `GoogleFlowHandoff` / `CreativeStudioCards`）**：
+  - **Mac 端独立应用窗口 + 自动回流素材库**：OMS Workbench 新增「Google Flow」专属工作区，支持复用本机 Chrome 已登录的 Google 订阅 Flow 额度，一键以 Chrome `--app` 独立窗口打开 `labs.google/fx/tools/flow` 并自动写入 Mac 剪贴板；开启 `~/Downloads` 自动回流监听后，Flow 下载的 MP4/PNG 会自动收入 OMS 素材库，支持在线预览、多段勾选调用 Mac FFmpeg 拼片及一键推送回小米手机。
+  - **Android 端创意工坊一键送镜**：视频分镜卡片（总项目 + 单镜行）新增「🎬 手机 Flow（用订阅额度）」与「🖥️ 送 Mac Flow 窗」入口，自动整合分镜运镜、角色与画风生成可直接粘贴的英文 Prompt，支持通过 Chrome Custom Tabs 复用手机 Chrome 登录态或直接联动 Mac 独立 Flow 窗口与回流监听。
+
 ## 4.4.1 - 2026-12-02 · 全场景主备模型自动切换与配额熔断周期自愈
 
 ### 新功能
