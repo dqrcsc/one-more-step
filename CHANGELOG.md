@@ -1,5 +1,21 @@
 # Changelog · 更新日志
 
+## 4.4.1 - 2026-12-02 · 全场景主备模型自动切换与配额熔断周期自愈
+
+### 新功能
+- **10 场景主备模型双槽位路由（`ModelRoleRoute` / `EdgeSecureStore` / `CockpitSettingsModal`）**：
+  - 将全场景模型矩阵从单值升级为「主模型 + 备选模型」双槽位配置，覆盖日常对话、深度思考、博物识物、尺素初筛、散步语音、Glass 实时镜头、语音听写、图片创作、视频创作与音乐创作，并无损兼容迁移旧版单模型存储。
+- **服务商配额熔断与订阅周期自动恢复（`ProviderQuotaHealthTracker`）**：
+  - 精准区分额度/账单耗尽（`QUOTA_EXHAUSTED`，冷却 12 小时或截断至月度账单重置日 00:00）、瞬时频控（`RATE_LIMITED`，短冷却 2 分钟）与偶发 5xx/网络故障（仅单次降级不拉黑）。
+  - 冷却期内自动跳过已耗尽主模型直走备选，彻底消除重复 429 撞墙等待；到期、跨过月度订阅账单日或手动点击恢复后自动半开探测，主模型恢复可用后立刻自动切回。
+- **四大 AI 引擎统一接入主备容灾**：
+  - `DualLlmEngine`、`CreativeMediaEngine`（含 Google Gemini `:generateContent` 优先直连生图与多级兜底）、`CockpitAiServices`（语音听写）与 `RealtimeVoiceSessionEngine`（实时语音）全面接入主备路由与配额熔断状态机。
+- **Android 设置页配额面板与主备选择器**：
+  - 模型矩阵顶部新增「主备容灾与订阅周期恢复」状态卡，支持查看 OpenAI / Gemini 实时配额健康度、配置每月 `1~28 日` 账单重置日与一键「立即探测并恢复主模型」；全部 10 张场景卡片支持独立配置主模型与备选模型并展示冷却态自动切换提示。
+
+### 测试
+- 新增 [ProviderQuotaAndFailoverTest.kt](android-app/core/ai-engine/src/test/kotlin/com/oms/core/ai/ProviderQuotaAndFailoverTest.kt) 并扩展 [CreativeStudioPlannerTest.kt](android-app/core/ai-engine/src/test/kotlin/com/oms/core/ai/CreativeStudioPlannerTest.kt)，完整验证错误分类、跨月账单日自动解封、JSON 持久化回环以及对话 / 语音听写 / 图片创作的「429 切备选 → 冷却期跳过 → 周期恢复切回主模型」闭环。详见 `docs/plans/2026-12-02-model-primary-fallback-circuit-breaker-design.md`。
+
 ## 4.4.0 - 2026-12-01 · Mac 端全新原生窗口工作台与全量配置诊断中心
 
 ### 新功能
