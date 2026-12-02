@@ -62,6 +62,7 @@ data class PairedAirPodsEntry(
 class AirPodsAutoSwitchManager(
     private val context: Context,
     private val onClaimByPhone: suspend (targetMac: String, targetName: String, reason: String) -> (() -> Boolean),
+    private val onRollbackToMac: suspend (targetMac: String, targetName: String, reason: String) -> Unit = { _, _, _ -> },
     private val onStatusChanged: (JSONObject) -> Unit
 ) {
     companion object {
@@ -130,6 +131,7 @@ class AirPodsAutoSwitchManager(
     private val connectGeneration = AtomicInteger(0)
     private var lastReportedSignature: String = ""
     private var started = false
+    private var pendingDebounceRunnable: Runnable? = null
 
     private val tempUnmuteRunnable = Runnable {
         restoreTempMuteOnPhone()
@@ -366,9 +368,33 @@ class AirPodsAutoSwitchManager(
         return false
     }
 
+    private fun isMediaStreamAudible(): Boolean {
+        if (tempMutedMusicStream) return true
+        return try {
+            val vol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            vol > 0 && !audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
     private fun hasActiveMediaPlaybackConfig(configs: List<AudioPlaybackConfiguration>?): Boolean {
         val list = configs ?: try { audioManager.activePlaybackConfigurations } catch (_: Throwable) { emptyList() }
         if (list.isEmpty()) return false
+        val stateMethod = try {
+            AudioPlaybackConfiguration::class.java.getDeclaredMethod("getPlayerState").apply {
+                isAccessible = true
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        val mutedMethod = try {
+            AudioPlaybackConfiguration::class.java.getDeclaredMethod("isMuted").apply {
+                isAccessible = true
+            }
+        } catch (_: Throwable) {
+            null
+        }
         for (cfg in list) {
             try {
                 val attr = cfg.audioAttributes ?: continue
@@ -376,24 +402,21 @@ class AirPodsAutoSwitchManager(
                 val isMediaOrVoiceUsage =
                     usage == AudioAttributes.USAGE_MEDIA ||
                         usage == AudioAttributes.USAGE_GAME ||
-                        usage == AudioAttributes.USAGE_VOICE_COMMUNICATION ||
-                        usage == AudioAttributes.USAGE_UNKNOWN
+                        usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
                 if (!isMediaOrVoiceUsage) continue
 
-                // Check player state via reflection (PLAYER_STATE_STARTED == 2) if available
-                val stateMethod = try {
-                    AudioPlaybackConfiguration::class.java.getDeclaredMethod("getPlayerState").apply {
-                        isAccessible = true
-                    }
-                } catch (_: Throwable) {
-                    null
+                if (!tempMutedMusicStream && mutedMethod != null) {
+                    val isMuted = runCatching { mutedMethod.invoke(cfg) as? Boolean }.getOrNull()
+                    if (isMuted == true) continue
                 }
+
+                // Check player state via reflection (PLAYER_STATE_STARTED == 2; -1 == anonymized active copy)
                 if (stateMethod != null) {
                     val playerState = stateMethod.invoke(cfg) as? Int ?: -1
-                    if (playerState == 2) {
+                    if (playerState == 2 || playerState == -1) {
                         return true
                     }
-                } else if (audioManager.isMusicActive) {
+                } else {
                     return true
                 }
             } catch (_: Throwable) {
@@ -405,8 +428,12 @@ class AirPodsAutoSwitchManager(
     fun isPhoneMediaOrCallActive(): Boolean {
         // Never treat our own Find-My-Phone or TTS voice broadcast as a reason to grab AirPods from Mac!
         return AirPodsMediaActivity.isActive(
-            NotificationExecutor.isSpeakingFlow.value, isPhoneInCall(),
-            hasActiveMediaSessionPlaying(), audioManager.isMusicActive
+            speaking = NotificationExecutor.isSpeakingFlow.value,
+            inCall = isPhoneInCall(),
+            sessionPlaying = hasActiveMediaSessionPlaying(),
+            musicActive = runCatching { audioManager.isMusicActive }.getOrDefault(false),
+            playbackConfigActive = hasActiveMediaPlaybackConfig(null),
+            mediaAudible = isMediaStreamAudible()
         )
     }
 
@@ -437,11 +464,18 @@ class AirPodsAutoSwitchManager(
         }
     }
 
+    private fun cancelPendingDebounce() {
+        pendingDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingDebounceRunnable = null
+    }
+
     private fun autoSwitchDiagnostics(): JSONObject = JSONObject().apply {
         put("sampledAtMs", System.currentTimeMillis())
         put("mediaSessionPlaying", hasActiveMediaSessionPlaying())
         put("playbackConfigActive", hasActiveMediaPlaybackConfig(null))
         put("musicActive", runCatching { audioManager.isMusicActive }.getOrDefault(false))
+        put("mediaAudible", isMediaStreamAudible())
+        put("streamMusicVolume", runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(-1))
         put("inCall", isPhoneInCall())
         put("omsSpeaking", NotificationExecutor.isSpeakingFlow.value)
         put("callbackCount", playbackCallbackCount)
@@ -462,13 +496,21 @@ class AirPodsAutoSwitchManager(
             })
         } catch (e: Exception) { put("sessionReadError", e.javaClass.simpleName) }
         try {
+            val stateMethod = runCatching {
+                AudioPlaybackConfiguration::class.java.getDeclaredMethod("getPlayerState").apply { isAccessible = true }
+            }.getOrNull()
+            val mutedMethod = runCatching {
+                AudioPlaybackConfiguration::class.java.getDeclaredMethod("isMuted").apply { isAccessible = true }
+            }.getOrNull()
             put("players", JSONArray().apply {
                 audioManager.activePlaybackConfigurations.take(16).forEach { cfg -> put(JSONObject().apply {
                     put("usage", cfg.audioAttributes.usage)
-                    try {
-                        val method = AudioPlaybackConfiguration::class.java.getDeclaredMethod("getPlayerState").apply { isAccessible = true }
-                        put("state", method.invoke(cfg) as? Int ?: -1)
-                    } catch (e: Exception) { put("stateReadError", e.javaClass.simpleName) }
+                    if (stateMethod != null) {
+                        runCatching { put("state", stateMethod.invoke(cfg) as? Int ?: -1) }
+                    }
+                    if (mutedMethod != null) {
+                        runCatching { put("muted", mutedMethod.invoke(cfg) as? Boolean ?: false) }
+                    }
                 }) }
             })
         } catch (e: Exception) { put("playerReadError", e.javaClass.simpleName) }
@@ -478,17 +520,30 @@ class AirPodsAutoSwitchManager(
         val currentlyPlaying = isPhoneMediaOrCallActive()
         val risingEdge = (!wasPhonePlayingAudio && currentlyPlaying)
         wasPhonePlayingAudio = currentlyPlaying
+        if (!currentlyPlaying) {
+            cancelPendingDebounce()
+        }
         lastAutoDecision = when {
             !currentlyPlaying -> "not_playing"
             !risingEdge -> "no_rising_edge"
             !autoSwitchEnabled -> "disabled"
             SystemClock.elapsedRealtime() < suppressAutoGrabUntilElapsed -> "suppressed"
+            !macAirpodsConnected -> "mac_not_connected"
             else -> "rising_edge"
         }
-        autoSwitchTrace.record(lastAutoDecision, mapOf("playing" to currentlyPlaying, "callbackCount" to playbackCallbackCount))
+        autoSwitchTrace.record(
+            lastAutoDecision,
+            mapOf(
+                "playing" to currentlyPlaying,
+                "callbackCount" to playbackCallbackCount,
+                "macConnected" to macAirpodsConnected,
+                "mediaAudible" to isMediaStreamAudible()
+            )
+        )
 
         if (risingEdge &&
             autoSwitchEnabled &&
+            macAirpodsConnected &&
             SystemClock.elapsedRealtime() >= suppressAutoGrabUntilElapsed
         ) {
             val paired = listPairedAirpods()
@@ -498,65 +553,135 @@ class AirPodsAutoSwitchManager(
                 autoSwitchTrace.record(lastAutoDecision)
             }
             if (paired.isNotEmpty() && !alreadyConnectedOnPhone) {
-                // If AirPods are currently connected on Mac, immediately mute phone speaker to prevent leakage
-                if (macAirpodsConnected) {
+                cancelPendingDebounce()
+                val inCallAtEdge = isPhoneInCall()
+                val sessionAtEdge = hasActiveMediaSessionPlaying()
+                val highConfidence = inCallAtEdge || sessionAtEdge
+                val confirmDelayMs = AirPodsMediaActivity.confirmationDelayMs(inCallAtEdge, sessionAtEdge)
+                val confirmStartedAt = SystemClock.elapsedRealtime()
+
+                // Only early-mute phone speaker for high-confidence call/MediaSession triggers;
+                // low-confidence raw isMusicActive waits until sustained confirmation succeeds.
+                if (highConfidence) {
                     tempMutePhoneMusicIfNeeded(2800L)
                 }
 
-                // Debounce 320ms to confirm sustained media/call playback (ignores brief notification chimes)
-                mainHandler.postDelayed({
-                    val stillPlaying = isPhoneMediaOrCallActive()
-                    val curPaired = listPairedAirpods()
-                    val nowConnected = curPaired.any { it.connected }
-                    if (!autoSwitchEnabled ||
-                        !stillPlaying ||
-                        nowConnected ||
-                        SystemClock.elapsedRealtime() < suppressAutoGrabUntilElapsed
-                    ) {
-                        lastAutoDecision = "debounce_cancelled"
-                        autoSwitchTrace.record(lastAutoDecision, mapOf("stillPlaying" to stillPlaying, "connected" to nowConnected))
-                        if (!nowConnected) restoreTempMuteOnPhone()
-                        return@postDelayed
-                    }
-
-                    val target = selectTargetAirpods(macAirpodsMac.ifBlank { preferredAirpodsMac })
-                    if (target == null) {
-                        lastAutoDecision = "target_not_found"
-                        autoSwitchTrace.record(lastAutoDecision)
-                        restoreTempMuteOnPhone()
-                        return@postDelayed
-                    }
-
-                    suppressAutoGrabUntilElapsed = SystemClock.elapsedRealtime() + 5000L
-                    val reason = if (isPhoneInCall()) "phone_call_started" else "phone_audio_started"
-                    lastAutoDecision = "claim_sent"
-                    autoSwitchTrace.record(lastAutoDecision, mapOf("reason" to reason))
-                    val claimGeneration = connectGeneration.incrementAndGet()
-                    scope.launch {
-                        try {
-                            val ok = AirPodsAutoClaim.run(
-                                stillWanted = {
-                                    connectGeneration.get() == claimGeneration && autoSwitchEnabled &&
-                                        isPhoneMediaOrCallActive()
-                                },
-                                release = { onClaimByPhone(target.mac, target.name, reason) },
-                                connect = { valid ->
-                                    connectAirpodsOnPhone(target.mac, sessionStillValid = valid,
-                                        reservedGeneration = claimGeneration).first
-                                }
+                val stepMs = 300L
+                val checker = object : Runnable {
+                    override fun run() {
+                        val stillPlaying = isPhoneMediaOrCallActive()
+                        val curPaired = listPairedAirpods()
+                        val nowConnected = curPaired.any { it.connected }
+                        if (!autoSwitchEnabled ||
+                            !macAirpodsConnected ||
+                            !stillPlaying ||
+                            nowConnected ||
+                            SystemClock.elapsedRealtime() < suppressAutoGrabUntilElapsed
+                        ) {
+                            pendingDebounceRunnable = null
+                            lastAutoDecision = "debounce_cancelled"
+                            autoSwitchTrace.record(
+                                lastAutoDecision,
+                                mapOf(
+                                    "stillPlaying" to stillPlaying,
+                                    "connected" to nowConnected,
+                                    "macConnected" to macAirpodsConnected,
+                                    "elapsedConfirmMs" to (SystemClock.elapsedRealtime() - confirmStartedAt)
+                                )
                             )
-                            lastAutoDecision = if (ok) "claim_connected" else "claim_cancelled_or_unconfirmed"
+                            if (!nowConnected) restoreTempMuteOnPhone()
+                            return
+                        }
+
+                        val elapsed = SystemClock.elapsedRealtime() - confirmStartedAt
+                        val promotedHighConfidence = isPhoneInCall() || hasActiveMediaSessionPlaying()
+                        val effectiveDelayMs = if (promotedHighConfidence) {
+                            minOf(confirmDelayMs, AirPodsMediaActivity.confirmationDelayMs(true, true))
+                        } else {
+                            confirmDelayMs
+                        }
+                        if (elapsed < effectiveDelayMs) {
+                            val nextWait = (effectiveDelayMs - elapsed).coerceAtMost(stepMs)
+                            mainHandler.postDelayed(this, nextWait)
+                            return
+                        }
+
+                        pendingDebounceRunnable = null
+                        val target = selectTargetAirpods(macAirpodsMac.ifBlank { preferredAirpodsMac })
+                        if (target == null) {
+                            lastAutoDecision = "target_not_found"
                             autoSwitchTrace.record(lastAutoDecision)
-                        } catch (e: Exception) {
-                            lastAutoDecision = "claim_failed"
-                            autoSwitchTrace.record(lastAutoDecision, mapOf("error" to e.javaClass.simpleName,
-                                "message" to (e.message ?: "").take(200)))
-                            if (e is CancellationException) throw e
-                        } finally {
-                            if (connectGeneration.get() == claimGeneration) restoreTempMuteOnPhone()
+                            restoreTempMuteOnPhone()
+                            return
+                        }
+
+                        if (!highConfidence) {
+                            tempMutePhoneMusicIfNeeded(2800L)
+                        }
+                        suppressAutoGrabUntilElapsed = SystemClock.elapsedRealtime() + 5000L
+                        val reason = if (isPhoneInCall()) "phone_call_started" else "phone_audio_started"
+                        lastAutoDecision = "claim_sent"
+                        autoSwitchTrace.record(
+                            lastAutoDecision,
+                            mapOf(
+                                "reason" to reason,
+                                "confirmMs" to elapsed,
+                                "sessionPlaying" to hasActiveMediaSessionPlaying(),
+                                "playbackConfigActive" to hasActiveMediaPlaybackConfig(null),
+                                "musicActive" to runCatching { audioManager.isMusicActive }.getOrDefault(false),
+                                "mediaAudible" to isMediaStreamAudible()
+                            )
+                        )
+                        val claimGeneration = connectGeneration.incrementAndGet()
+                        scope.launch {
+                            try {
+                                val ok = AirPodsAutoClaim.run(
+                                    stillWanted = {
+                                        connectGeneration.get() == claimGeneration && autoSwitchEnabled &&
+                                            isPhoneMediaOrCallActive()
+                                    },
+                                    stillWantedDuringConnect = {
+                                        connectGeneration.get() == claimGeneration && autoSwitchEnabled
+                                    },
+                                    release = { onClaimByPhone(target.mac, target.name, reason) },
+                                    connect = { valid ->
+                                        val (connected, _, connectDiag) = connectAirpodsOnPhone(
+                                            target.mac,
+                                            sessionStillValid = valid,
+                                            reservedGeneration = claimGeneration
+                                        )
+                                        if (!connected) {
+                                            autoSwitchTrace.record(
+                                                "connect_unconfirmed",
+                                                mapOf("events" to (connectDiag.optJSONArray("events")?.length() ?: 0))
+                                            )
+                                        }
+                                        connected
+                                    },
+                                    onRollbackAfterRelease = { rollbackReason ->
+                                        val stillOwnedGen = connectGeneration.get() == claimGeneration
+                                        val nowConnOnPhone = listPairedAirpods().any { it.connected }
+                                        if (stillOwnedGen && !nowConnOnPhone && !isPhoneInCall()) {
+                                            autoSwitchTrace.record("rollback_to_mac", mapOf("reason" to rollbackReason))
+                                            runCatching { onRollbackToMac(target.mac, target.name, rollbackReason) }
+                                        }
+                                    }
+                                )
+                                lastAutoDecision = if (ok) "claim_connected" else "claim_cancelled_or_unconfirmed"
+                                autoSwitchTrace.record(lastAutoDecision)
+                            } catch (e: Exception) {
+                                lastAutoDecision = "claim_failed"
+                                autoSwitchTrace.record(lastAutoDecision, mapOf("error" to e.javaClass.simpleName,
+                                    "message" to (e.message ?: "").take(200)))
+                                if (e is CancellationException) throw e
+                            } finally {
+                                if (connectGeneration.get() == claimGeneration) restoreTempMuteOnPhone()
+                            }
                         }
                     }
-                }, 320L)
+                }
+                pendingDebounceRunnable = checker
+                mainHandler.postDelayed(checker, confirmDelayMs.coerceAtMost(stepMs))
             }
         }
 
@@ -744,6 +869,7 @@ class AirPodsAutoSwitchManager(
     ): JSONObject {
         val trace = AirPodsAttemptTrace { SystemClock.elapsedRealtime() }
         val gen = connectGeneration.incrementAndGet()
+        cancelPendingDebounce()
         trace.record("handoff_started", mapOf("generation" to gen))
         val deadline = SystemClock.elapsedRealtime() +
             (deadlineMs - System.currentTimeMillis()).coerceIn(0L, 3000L)

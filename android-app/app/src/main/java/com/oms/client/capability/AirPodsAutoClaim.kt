@@ -8,13 +8,23 @@ internal object AirPodsAutoClaim {
     suspend fun run(
         stillWanted: () -> Boolean,
         release: suspend () -> (() -> Boolean),
-        connect: suspend (sessionStillValid: () -> Boolean) -> Boolean
+        connect: suspend (sessionStillValid: () -> Boolean) -> Boolean,
+        stillWantedDuringConnect: () -> Boolean = stillWanted,
+        onRollbackAfterRelease: (suspend (reason: String) -> Unit)? = null
     ): Boolean {
         currentCoroutineContext().ensureActive()
         if (!stillWanted()) return false
         val sessionStillValid = release()
         currentCoroutineContext().ensureActive()
-        if (!stillWanted() || !sessionStillValid()) return false
-        return connect { stillWanted() && sessionStillValid() }
+        if (!stillWanted() || !sessionStillValid()) {
+            val reason = if (!sessionStillValid()) "session_invalid_after_release" else "playback_stopped_after_release"
+            onRollbackAfterRelease?.invoke(reason)
+            return false
+        }
+        val connected = connect { stillWantedDuringConnect() && sessionStillValid() }
+        if (!connected) {
+            onRollbackAfterRelease?.invoke("phone_connect_unconfirmed")
+        }
+        return connected
     }
 }

@@ -732,6 +732,7 @@ final class MacAirPodsController {
             let eligible = { [weak self] in
                 guard let self = self else { return false }
                 return self.autoSwitchEnabled && !self.systemSleeping && !self.phoneInCall &&
+                    self.phoneAirpodsConnected &&
                     Date() >= self.suppressAutoGrabUntil && self.getDefaultOutputDevice() == defId &&
                     !self.getDeviceName(defId).localizedCaseInsensitiveContains("airpods") && self.isDeviceRunning(defId)
             }

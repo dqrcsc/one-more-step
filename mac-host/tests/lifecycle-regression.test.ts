@@ -368,6 +368,39 @@ test("automatic release excludes concurrent automatic and manual handoffs and un
   expect((await claim()).result.released).toBe(true);
 });
 
+test("automatic phone claim is ignored when Mac does not hold AirPods, and rollback reclaims after release", async () => {
+  const f = fixture();
+  let releases = 0;
+  let reconnects = 0;
+  let macConnected = false;
+  f.s.getBluetoothBridge = () => ({
+    getAirpodsStatus: () => ({ connected: macConnected, isDefaultOutput: macConnected, macAudioRunning: false, pairedAirpods: [] }),
+    releaseAirpodsFromMac: async () => { releases++; macConnected = false; return { ok: true, deviceMac: "AA:BB:CC:DD:EE:FF" }; },
+    connectAirpodsToMac: async () => { reconnects++; macConnected = true; return { ok: true, deviceName: "AirPods", deviceMac: "AA:BB:CC:DD:EE:FF" }; },
+  });
+  const callRpc = (method: string, params: Record<string, any>) =>
+    new Promise<any>(resolve => f.s.emit("phoneRequest", { method, params }, resolve));
+
+  // When Mac is not connected, automatic claim does not release Mac and rollback is rejected
+  const ignored = await callRpc("airpods.claimByPhone", { targetMac: "AA:BB:CC:DD:EE:FF", reason: "phone_audio_started" });
+  expect(ignored.result.ok).toBe(false);
+  expect(ignored.result.ignored).toBe(true);
+  expect(releases).toBe(0);
+  const staleRollback = await callRpc("airpods.rollbackToMac", { targetMac: "AA:BB:CC:DD:EE:FF", reason: "playback_stopped_after_release" });
+  expect(staleRollback.result.ignored).toBe(true);
+  expect(reconnects).toBe(0);
+
+  // When Mac holds AirPods, claim releases Mac, and rollback immediately reclaims Mac
+  macConnected = true;
+  const claimed = await callRpc("airpods.claimByPhone", { targetMac: "AA:BB:CC:DD:EE:FF", reason: "phone_audio_started" });
+  expect(claimed.result.ok).toBe(true);
+  expect(claimed.result.released).toBe(true);
+  expect(releases).toBe(1);
+  const rolledBack = await callRpc("airpods.rollbackToMac", { targetMac: "AA:BB:CC:DD:EE:FF", reason: "playback_stopped_after_release" });
+  expect(rolledBack.result.ok).toBe(true);
+  expect(reconnects).toBe(1);
+});
+
 test("AirPods IPC budget covers phone handoff and native connection plus response margin", async () => {
   const { ipcTimeoutForAction } = await import("../src/daemon/request-timeouts.js");
   expect(ipcTimeoutForAction("airpods.switch_to_mac", {})).toBeGreaterThan(4000 + 23000);

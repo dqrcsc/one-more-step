@@ -302,6 +302,21 @@ class OmsTransportClient(
             val sessionStillValid = { secureLinks[source] === link && sourceAuthenticated(source) }
             sessionStillValid
         },
+        onRollbackToMac = { targetMac, targetName, reason ->
+            if (_activeTierFlow.value != "DISCONNECTED") {
+                val req = JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("id", "ap_rollback_${UUID.randomUUID()}")
+                    put("method", "airpods.rollbackToMac")
+                    put("params", JSONObject().apply {
+                        put("targetMac", targetMac)
+                        put("targetName", targetName)
+                        put("reason", reason)
+                    })
+                }
+                runCatching { requestHost(req, activeSource(), 8_000L) }
+            }
+        },
         onStatusChanged = { statusJson ->
             scope.launch {
                 if (_activeTierFlow.value == "DISCONNECTED") return@launch

@@ -52,4 +52,52 @@ class AirPodsAutoClaimTest {
             fail("Cancellation must propagate")
         } catch (_: CancellationException) { }
     }
+
+    @Test fun rollbackRunsWhenPlaybackStopsRightAfterMacRelease() = runBlocking {
+        var wanted = true
+        val rollbacks = mutableListOf<String>()
+        assertFalse(
+            AirPodsAutoClaim.run(
+                stillWanted = { wanted },
+                release = {
+                    wanted = false
+                    { true }
+                },
+                connect = { fail("Stopped playback must not connect"); true },
+                onRollbackAfterRelease = { rollbacks += it }
+            )
+        )
+        assertEquals(listOf("playback_stopped_after_release"), rollbacks)
+    }
+
+    @Test fun rollbackRunsWhenPhoneConnectFailsAfterMacRelease() = runBlocking {
+        val rollbacks = mutableListOf<String>()
+        assertFalse(
+            AirPodsAutoClaim.run(
+                stillWanted = { true },
+                release = { { true } },
+                connect = { false },
+                onRollbackAfterRelease = { rollbacks += it }
+            )
+        )
+        assertEquals(listOf("phone_connect_unconfirmed"), rollbacks)
+    }
+
+    @Test fun briefPlaybackDipDuringConnectDoesNotAbortWhenDuringConnectStillValid() = runBlocking {
+        var audioPlaying = true
+        val rollbacks = mutableListOf<String>()
+        assertTrue(
+            AirPodsAutoClaim.run(
+                stillWanted = { audioPlaying },
+                stillWantedDuringConnect = { true },
+                release = { { true } },
+                connect = { valid ->
+                    audioPlaying = false
+                    valid()
+                },
+                onRollbackAfterRelease = { rollbacks += it }
+            )
+        )
+        assertTrue(rollbacks.isEmpty())
+    }
 }
