@@ -3,6 +3,7 @@ import path from "node:path";
 import type { OmsDaemon } from "../daemon/oms-daemon.js";
 import { PhoneSessionManager } from "../transport/session-manager.js";
 import { handleWorkbenchAgentsRequest } from "./api-agents.js";
+import { handleWorkbenchFlowRequest } from "./api-flow.js";
 import { handleWorkbenchKnowledgeRequest } from "./api-knowledge.js";
 import { handleWorkbenchSettingsRequest } from "./api-settings.js";
 
@@ -118,6 +119,9 @@ export async function handleWorkbenchHttpRequest(
 
   if (url.pathname.startsWith("/api/workbench/agents") || url.pathname === "/api/workbench/routing") {
     return handleWorkbenchAgentsRequest(daemon, req, url);
+  }
+  if (url.pathname.startsWith("/api/workbench/flow")) {
+    return handleWorkbenchFlowRequest(daemon, req, url);
   }
   if (url.pathname.startsWith("/api/workbench/knowledge")) {
     return handleWorkbenchKnowledgeRequest(daemon, req, url);

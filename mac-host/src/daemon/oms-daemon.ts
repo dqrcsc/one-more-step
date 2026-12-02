@@ -76,6 +76,7 @@ import {
   normalizeTaskCategory,
 } from "../agent/routing-policy-store.js";
 import { assembleMultiShotVideo, type VideoShotInput } from "../creative/video-assembler.js";
+import { GoogleFlowBridge } from "../creative/google-flow-bridge.js";
 import { MacOsController, type MacControlRuntimeContext } from "./mac-os-controller.js";
 import {
   evaluateSmartAwayDecision,
@@ -170,6 +171,7 @@ export class OmsDaemon {
   public readonly agentHub: AgentSessionHub;
   public readonly macControl: MacOsController;
   public readonly chromeHandoff: MacChromeHandoffController;
+  public readonly flowBridge: GoogleFlowBridge;
 
   private readonly configPath: string;
   private readonly wechatPendingPhoneQueuePath: string;
@@ -220,6 +222,8 @@ export class OmsDaemon {
   private lastAirpodsSwitchEvent?: AirPodsStatusSnapshot["lastSwitchEvent"];
   private suppressPhoneAirpodsClaimUntilMs = 0;
   private airpodsHandoffInFlight = false;
+  private lastMacReleasedAirpodsAtMs = 0;
+  private lastMacReleasedAirpodsMac?: string;
   private phoneEmergencyStopEpoch = 0;
   private airpodsDiagnostics: { mac?: Record<string, any>; phone?: Record<string, any> } = {};
   private phoneAirpodsState: AirPodsStatusSnapshot["phone"] = {
@@ -292,6 +296,15 @@ export class OmsDaemon {
     this.chromeHandoff = new MacChromeHandoffController({
       stateDir: this.homeDir,
       notify: (title, body) => this.showMacDesktopNotification(title, body),
+    });
+    this.flowBridge = new GoogleFlowBridge({
+      homeDir: this.homeDir,
+      onAssetHarvested: (asset) => {
+        this.showMacDesktopNotification(
+          "🎬 Google Flow 成片已自动回流 OMS",
+          `${asset.fileName}${asset.promptTitle ? ` · ${asset.promptTitle}` : ""}`
+        );
+      },
     });
     this.agentHub = new AgentSessionHub({
       omsHomeDir: this.homeDir,
@@ -1653,13 +1666,6 @@ export class OmsDaemon {
             const targetName = p.targetName ? String(p.targetName) : "AirPods";
             const pauseMacMedia =
               this.config.pauseOtherOnAirpodsSwitch !== false && p.pauseMacMedia !== false;
-            this.lastAirpodsSwitchEvent = {
-              direction: "MAC_TO_PHONE",
-              reason: String(p.reason || "phone_audio_started"),
-              deviceName: targetName,
-              deviceMac: targetMac,
-              atMs: Date.now(),
-            };
             if (this.airpodsHandoffInFlight) {
               reply({ result: { ok: false, released: false, reason: "handoff in progress" } });
               return;
@@ -1669,14 +1675,81 @@ export class OmsDaemon {
               reply({ result: { ok: false, released: false, reason: "Bluetooth bridge unavailable" } });
               return;
             }
+            const macSt = typeof bridge.getAirpodsStatus === "function" ? bridge.getAirpodsStatus() : undefined;
+            if (!isManual && macSt && !macSt.connected) {
+              reply({ result: { ok: false, released: false, ignored: true, reason: "Mac AirPods not connected" } });
+              return;
+            }
+            this.lastAirpodsSwitchEvent = {
+              direction: "MAC_TO_PHONE",
+              reason: String(p.reason || "phone_audio_started"),
+              deviceName: targetName,
+              deviceMac: targetMac,
+              atMs: Date.now(),
+            };
             this.airpodsHandoffInFlight = true;
             void (async () => {
               let response;
               try {
                 const result = await bridge.releaseAirpodsFromMac({ pauseMedia: pauseMacMedia, targetMac, timeoutMs: 8000 });
+                this.recordAirpodsDiagnostics("mac", result?.diagnostics);
+                if (result?.ok) {
+                  this.lastMacReleasedAirpodsAtMs = Date.now();
+                  this.lastMacReleasedAirpodsMac = result.deviceMac || targetMac || macSt?.deviceMac;
+                }
                 response = { ok: Boolean(result.ok), released: Boolean(result.ok), message: result.message };
               } catch (err: any) {
                 response = { ok: false, released: false, message: err?.message || String(err) };
+              } finally {
+                this.airpodsHandoffInFlight = false;
+              }
+              reply({ result: response });
+            })();
+          } else if (req.method === "airpods.rollbackToMac") {
+            const p = (req.params || {}) as Record<string, any>;
+            const targetMac = p.targetMac ? String(p.targetMac) : this.lastMacReleasedAirpodsMac;
+            const targetName = p.targetName ? String(p.targetName) : "AirPods";
+            const reason = String(p.reason || "phone_claim_aborted");
+            if (this.config.autoSwitchAirpods === false) {
+              reply({ result: { ok: false, ignored: true, reason: "autoSwitchAirpods disabled" } });
+              return;
+            }
+            if (this.airpodsHandoffInFlight) {
+              reply({ result: { ok: false, ignored: true, reason: "handoff in progress" } });
+              return;
+            }
+            if (this.phoneAirpodsState.connected || this.phoneAirpodsState.inCall) {
+              reply({ result: { ok: false, ignored: true, reason: "phone already connected or in call" } });
+              return;
+            }
+            if (Date.now() - this.lastMacReleasedAirpodsAtMs > 20_000) {
+              reply({ result: { ok: false, ignored: true, reason: "no recent Mac release to roll back" } });
+              return;
+            }
+            const bridge = this.session.getBluetoothBridge();
+            if (!bridge) {
+              reply({ result: { ok: false, ignored: true, reason: "Bluetooth bridge unavailable" } });
+              return;
+            }
+            this.lastMacReleasedAirpodsAtMs = 0;
+            this.airpodsHandoffInFlight = true;
+            void (async () => {
+              let response;
+              try {
+                const res = await bridge.connectAirpodsToMac(targetMac, 16000);
+                this.recordAirpodsDiagnostics("mac", res?.diagnostics);
+                if (res?.ok) {
+                  this.lastAirpodsSwitchEvent = {
+                    direction: "PHONE_TO_MAC",
+                    reason: `rollback:${reason}`,
+                    deviceName: res.deviceName || targetName,
+                    deviceMac: res.deviceMac || targetMac,
+                    atMs: Date.now(),
+                  };
+                }
+                response = { ok: Boolean(res?.ok), message: res?.message || (res?.ok ? "已回滚并恢复 Mac AirPods 连接" : "回滚恢复 Mac 连接未确认") };
+              } catch (err: any) {
+                response = { ok: false, message: err?.message || String(err) };
               } finally {
                 this.airpodsHandoffInFlight = false;
               }
@@ -2116,6 +2189,20 @@ export class OmsDaemon {
                   },
                 }),
               );
+          } else if (req.method === "flow.open") {
+            const p = (req.params || {}) as Record<string, any>;
+            const opened = this.flowBridge.openFlow({
+              prompt: typeof p.prompt === "string" ? p.prompt : undefined,
+              title: typeof p.title === "string" ? p.title : undefined,
+              aspectRatio: p.aspectRatio === "9:16" ? "9:16" : "16:9",
+              mode: p.mode === "image" ? "image" : "video",
+              windowMode: p.windowMode === "tab" ? "tab" : "app",
+              autoWatchMinutes: typeof p.autoWatchMinutes === "number" ? p.autoWatchMinutes : 30,
+              source: "phone",
+            });
+            reply({ result: opened as unknown as Record<string, unknown> });
+          } else if (req.method === "flow.status") {
+            reply({ result: { ok: true, flow: this.flowBridge.getStatus() } });
           } else {
             reply({ result: { ack: true } });
           }
@@ -5007,11 +5094,45 @@ export class OmsDaemon {
       this.stayAwakePowerPollTimer = null;
     }
     this.stopStayAwakeProcess();
+    this.flowBridge.dispose();
     this.agentHub.stopAll();
     this.memoryMirror.close();
     this.macControl.resetHidState();
     await this.session.stop();
     this.macControl.closeFastHelperSocket();
+  }
+
+  public async pushGoogleFlowAssetToPhone(assetId: string): Promise<{ ok: boolean; message: string; fileName?: string; bytesSent?: number }> {
+    if (this.session.getActiveTier() === "DISCONNECTED") {
+      return { ok: false, message: "手机未连接，无法推送素材" };
+    }
+    const asset = this.flowBridge.getAssetById(assetId);
+    if (!asset) {
+      return { ok: false, message: "未找到该 Flow 素材" };
+    }
+    const ext = path.extname(asset.localPath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      ".mp4": "video/mp4",
+      ".mov": "video/quicktime",
+      ".webm": "video/webm",
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".webp": "image/webp",
+    };
+    const bytes = new Uint8Array(fs.readFileSync(asset.localPath));
+    const pushed = await this.session.pushStreamToPhone({
+      fileName: asset.fileName,
+      mimeType: mimeMap[ext] || "application/octet-stream",
+      data: bytes,
+      title: asset.promptTitle || asset.fileName,
+    });
+    return {
+      ok: true,
+      fileName: asset.fileName,
+      bytesSent: bytes.byteLength,
+      message: `已推送 ${asset.fileName} 到手机 (${(bytes.byteLength / (1024 * 1024)).toFixed(2)} MB, #${pushed.streamId.slice(0, 6)})`,
+    };
   }
 
   private canonicalizeCurateUrl(rawUrl: string): string {

@@ -59,6 +59,7 @@ import androidx.core.content.FileProvider
 import com.oms.client.capability.VoiceRecorderHelper
 import com.oms.client.cockpit.AssistantRichCardModel
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
+import com.oms.client.creative.GoogleFlowHandoff
 import com.oms.client.ui.theme.OmsFeedbackController
 import com.oms.client.ui.theme.OmsIcons
 import com.oms.client.ui.theme.OmsPrimaryButton
@@ -118,6 +119,31 @@ fun VideoStoryboardStudioCard(
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(Intent.createChooser(share, "分享成片").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
+    fun launchFlowOnPhone(prompt: String, label: String) {
+        val opened = GoogleFlowHandoff.openOnPhone(context, prompt, label)
+        if (opened) {
+            OmsFeedbackController.show("已复制提示词，正在打开 Google Flow（粘贴即可用订阅额度生成）", OmsToastKind.SUCCESS)
+        } else {
+            OmsFeedbackController.show("提示词已复制，请手动打开 labs.google/fx/tools/flow", OmsToastKind.INFO)
+        }
+    }
+
+    fun launchFlowOnMac(prompt: String, title: String) {
+        if (!coordinator.isMacOnlineForFlow()) {
+            launchFlowOnPhone(prompt, title)
+            return
+        }
+        OmsFeedbackController.show("正在推送分镜到 Mac Google Flow 独立窗口…", OmsToastKind.INFO)
+        coordinator.sendToMacGoogleFlow(
+            prompt = prompt,
+            title = title,
+            aspectRatio = workingSpec.aspectRatio,
+            mode = "video"
+        ) { ok, msg ->
+            OmsFeedbackController.show(msg, if (ok) OmsToastKind.SUCCESS else OmsToastKind.WARNING)
         }
     }
 
@@ -326,6 +352,23 @@ fun VideoStoryboardStudioCard(
                                             modifier = Modifier.clickable { openVideoFile(shot.clipLocalPath) }
                                         )
                                     }
+                                    if (!isBusy) {
+                                        Text(
+                                            text = "🎬 Flow",
+                                            color = palette.accent,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.clickable {
+                                                val shotPrompt = GoogleFlowHandoff.buildFlowShotPrompt(workingSpec, shot)
+                                                val shotTitle = "${workingSpec.title} · 第${shot.shotIndex}镜"
+                                                if (coordinator.isMacOnlineForFlow()) {
+                                                    launchFlowOnMac(shotPrompt, shotTitle)
+                                                } else {
+                                                    launchFlowOnPhone(shotPrompt, shotTitle)
+                                                }
+                                            }
+                                        )
+                                    }
                                     if (!isBusy && (shotReady || shot.status == "FAILED" || isDone)) {
                                         Text(
                                             text = "🔄 重拍",
@@ -392,6 +435,32 @@ fun VideoStoryboardStudioCard(
                         )
                     }
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val macOnline = coordinator.isMacOnlineForFlow()
+                    OmsSecondaryButton(
+                        label = "🎬 手机 Flow（用订阅额度）",
+                        height = 34.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val prompt = GoogleFlowHandoff.buildFlowProjectPrompt(workingSpec)
+                            launchFlowOnPhone(prompt, workingSpec.title)
+                        }
+                    )
+                    if (macOnline) {
+                        OmsSecondaryButton(
+                            label = "🖥️ 送 Mac Flow 窗",
+                            height = 34.dp,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val prompt = GoogleFlowHandoff.buildFlowProjectPrompt(workingSpec)
+                                launchFlowOnMac(prompt, workingSpec.title)
+                            }
+                        )
+                    }
+                }
             }
         }
     }

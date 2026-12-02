@@ -4492,4 +4492,36 @@ class CockpitRuntimeCoordinator(
             }
         }
     }
+
+    fun isMacOnlineForFlow(): Boolean = transportClient.activeTierFlow.value != "DISCONNECTED"
+
+    fun sendToMacGoogleFlow(
+        prompt: String,
+        title: String,
+        aspectRatio: String = "16:9",
+        mode: String = "video",
+        onResult: (Boolean, String) -> Unit
+    ) {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+            onResult(false, "Mac 未在线，已改为在手机打开")
+            return
+        }
+        scope.launch {
+            val payload = JSONObject().apply {
+                put("prompt", prompt)
+                put("title", title)
+                put("aspectRatio", if (aspectRatio == "9:16") "9:16" else "16:9")
+                put("mode", if (mode == "image") "image" else "video")
+                put("windowMode", "app")
+                put("autoWatchMinutes", 30)
+            }
+            val res = runCatching { transportClient.callHostRpc("flow.open", payload, 8_000L) }.getOrNull()
+            val ok = res?.optBoolean("ok", false) == true
+            val msg = res?.optString("message")?.takeIf { it.isNotBlank() }
+                ?: if (ok) "已在 Mac 独立窗口打开 Google Flow 并复制提示词" else "Mac 打开 Google Flow 失败"
+            withContext(Dispatchers.Main) {
+                onResult(ok, msg)
+            }
+        }
+    }
 }
