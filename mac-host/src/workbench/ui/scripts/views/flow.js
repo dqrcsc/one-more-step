@@ -85,17 +85,17 @@ export async function renderFlowView(ctx) {
 
         <div style="display:grid;grid-template-columns:1fr 140px 140px;gap:10px;margin-bottom:10px;">
           <input id="flowTitleInput" class="input" type="text" placeholder="项目 / 镜头标题（可选，便于自动给回流成片打标签）" value="${escapeHtml(draftTitle)}" />
-          <select id="flowModeSelect" class="input">
+          <select id="flowModeSelect" class="select">
             <option value="video" ${draftMode === "video" ? "selected" : ""}>Veo 视频</option>
             <option value="image" ${draftMode === "image" ? "selected" : ""}>Imagen / 图片</option>
           </select>
-          <select id="flowRatioSelect" class="input">
+          <select id="flowRatioSelect" class="select">
             <option value="16:9" ${draftAspectRatio === "16:9" ? "selected" : ""}>16:9 横屏</option>
             <option value="9:16" ${draftAspectRatio === "9:16" ? "selected" : ""}>9:16 竖屏</option>
           </select>
         </div>
 
-        <textarea id="flowPromptInput" class="input" rows="4" style="width:100%;resize:vertical;font-family:inherit;line-height:1.55;" placeholder="输入英文或中文分镜描述（从手机 OMS 创意工坊点「送 Mac Flow 窗」也会自动同步到这里并复制进剪贴板）…">${escapeHtml(draftPrompt)}</textarea>
+        <textarea id="flowPromptInput" class="textarea" rows="4" style="width:100%;resize:vertical;font-family:inherit;line-height:1.55;" placeholder="输入英文或中文分镜描述（从手机 OMS 创意工坊点「送 Mac Flow 窗」也会自动同步到这里并复制进剪贴板）…">${escapeHtml(draftPrompt)}</textarea>
 
         <div class="btn-group" style="margin-top:10px;flex-wrap:wrap;">
           <span class="muted" style="font-size:12px;">运镜质感追加：</span>
@@ -119,7 +119,7 @@ export async function renderFlowView(ctx) {
                   .slice(0, 8)
                   .map(
                     (p) => `
-                  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--surface-subtle);">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--bg-surface-2);">
                     <div style="min-width:0;flex:1;">
                       <div style="font-weight:600;font-size:13px;">${escapeHtml(p.title)} <span class="muted" style="font-weight:400;font-size:11px;">· ${p.source === "phone" ? "来自手机" : "Mac"} · ${escapeHtml(p.aspectRatio)} · ${escapeHtml(formatRelativeTime(p.sentAtMs))}</span></div>
                       <div class="muted" style="font-size:12px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.prompt)}</div>
@@ -160,7 +160,7 @@ export async function renderFlowView(ctx) {
                     const checked = selectedAssetIds.has(a.id);
                     const assetUrl = `/api/workbench/flow/asset/${encodeURIComponent(a.id)}`;
                     return `
-                    <div style="border:1px solid ${checked ? "var(--accent)" : "var(--border)"};border-radius:12px;overflow:hidden;background:var(--surface-subtle);display:flex;flex-direction:column;">
+                    <div style="border:1px solid ${checked ? "var(--accent)" : "var(--border-subtle)"};border-radius:12px;overflow:hidden;background:var(--bg-surface-2);display:flex;flex-direction:column;">
                       <div style="background:#090d16;height:156px;display:flex;align-items:center;justify-content:center;position:relative;">
                         ${
                           a.kind === "video"
@@ -206,7 +206,8 @@ export async function renderFlowView(ctx) {
     if (m) draftMode = m.value;
   };
 
-  ctx.container.querySelectorAll("input[data-flow-select]").forEach((cb) => {
+  const rootEl = ctx.container || document.getElementById("viewContainer");
+  rootEl?.querySelectorAll("input[data-flow-select]").forEach((cb) => {
     cb.addEventListener("change", () => {
       const id = cb.getAttribute("data-flow-select");
       if (!id) return;
@@ -217,7 +218,7 @@ export async function renderFlowView(ctx) {
     });
   });
 
-  ctx.onViewClick(async (target) => {
+  ctx.bindClickHandler(async (target) => {
     const el = target.closest("[data-flow]");
     if (!el) return;
     const action = el.getAttribute("data-flow");

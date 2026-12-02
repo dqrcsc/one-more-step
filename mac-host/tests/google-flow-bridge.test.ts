@@ -146,3 +146,13 @@ test("Workbench Flow API exposes status, open, import, and contained asset strea
     fs.rmSync(tmpDownloads, { recursive: true, force: true });
   }
 });
+
+test("Workbench Flow UI script matches app.js ctx & event delegation contract", () => {
+  const uiRoot = path.resolve(import.meta.dir, "../src/workbench/ui/scripts");
+  const appJs = fs.readFileSync(path.join(uiRoot, "app.js"), "utf8");
+  const flowJs = fs.readFileSync(path.join(uiRoot, "views/flow.js"), "utf8");
+  expect(appJs).toContain("[data-flow]");
+  expect(appJs).toContain("container,");
+  expect(flowJs).toContain("ctx.bindClickHandler(");
+  expect(flowJs).not.toContain("ctx.onViewClick(");
+});

@@ -166,6 +166,7 @@ async function renderCurrentRoute() {
   activeViewClickHandler = null;
 
   const ctx = {
+    container,
     setContent(html) {
       if (seq !== renderSeq) return;
       container.innerHTML = html;
@@ -231,7 +232,7 @@ window.omsNavigate = (route, params = {}) => {
 
 // Global event delegation
 document.addEventListener("click", async (e) => {
-  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-kn], [data-st], [data-cmd-idx]");
+  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-kn], [data-flow], [data-st], [data-cmd-idx]");
   if (!target) return;
 
   if (target.dataset.stopProp === "true") return;
