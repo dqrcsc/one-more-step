@@ -40,8 +40,7 @@ class SituationalAndWatchdogTest {
             sessionId = "temp_req_01",
             taskTitle = "修复超时并跑测试",
             workspacePath = "/Users/dqrcsc/x_project/one_more_step",
-            speakOnHeadset = true,
-            nowMs = 1_795_950_000_000L
+            speakOnHeadset = true
         )
         assertEquals(1, engine.listActiveWatches().size)
 
