@@ -33,7 +33,7 @@ export function formatBytes(bytes) {
 
 async function request(url, options = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.method ? 120000 : 20000);
+  const timer = setTimeout(() => controller.abort(), options.method ? 165000 : 20000);
   try {
     const res = await fetch(url, { credentials: "same-origin", ...options, signal: controller.signal });
     const data = await res.json();

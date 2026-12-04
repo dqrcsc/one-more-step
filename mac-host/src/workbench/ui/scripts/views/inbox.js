@@ -207,7 +207,7 @@ export async function renderInboxView(ctx, params = {}) {
         if (!r.ok) ctx.toast(r.error || "打开失败", true);
       } else if (itemAction === "transcribe") {
         ctx.toast("正在调用本地语音识别转写…");
-        const r = await callInboxAction({ action: "transcribe", itemId });
+        const r = await callInboxAction({ action: "transcribe_item", itemId });
         ctx.toast(r.ok ? "转写完成" : r.error || "转写失败", !r.ok);
         ctx.refresh();
       }

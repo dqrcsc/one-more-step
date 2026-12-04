@@ -1,6 +1,12 @@
 import { apiGet, apiPost, deviceStatus, callInboxAction, escapeHtml } from "../api.js";
 
 let inlineMirrorOpen = false;
+let draftTitle = "";
+let draftText = "";
+
+function phoneControl(params) {
+  return callInboxAction({ action: "phone_control", params });
+}
 
 export function overviewStatus(inbox, diagnostics) {
   const { phone, label, online, battery, airpods, owner } = deviceStatus(inbox, diagnostics);
@@ -97,8 +103,8 @@ export async function renderOverviewView(ctx) {
             </div>
           </div>
           <div class="list-stack">
-            <input class="input" id="ovPushTitle" placeholder="标题（可选）" />
-            <textarea class="textarea" id="ovPushText" placeholder="输入文字、链接或 Markdown 内容…"></textarea>
+            <input class="input" id="ovPushTitle" value="${escapeHtml(draftTitle)}" placeholder="标题（可选）" />
+            <textarea class="textarea" id="ovPushText" placeholder="输入文字、链接或 Markdown 内容…">${escapeHtml(draftText)}</textarea>
             <div class="btn-group">
               <button class="btn btn-sm" data-ov="push-phone">推送到手机时间流</button>
               <button class="btn btn-secondary btn-sm" data-ov="push-wechat">推送到手机微信</button>
@@ -126,7 +132,7 @@ export async function renderOverviewView(ctx) {
                       <div class="form-label">${escapeHtml(name)}</div>
                       <div class="form-hint mono">${escapeHtml(info.number)}${info.sim ? ` · SIM${escapeHtml(info.sim)}` : ""}</div>
                     </div>
-                    <button class="btn btn-secondary btn-sm" data-ov="dial" data-number="${escapeHtml(info.number)}" data-sim="${escapeHtml(info.sim || "")}">拨打</button>
+                    <button class="btn btn-secondary btn-sm" data-ov="dial" data-number="${escapeHtml(info.number)}" data-sim="${escapeHtml(info.sim || "")}">打开拨号盘</button>
                   </div>`
                   )
                   .join("")}</div>`
@@ -137,17 +143,22 @@ export async function renderOverviewView(ctx) {
     </div>
   `;
 
+  if (!ctx.isCurrent()) return;
   ctx.setContent(html);
+  const titleInput = document.getElementById("ovPushTitle");
+  const textInput = document.getElementById("ovPushText");
+  if (titleInput) titleInput.oninput = () => { draftTitle = titleInput.value; };
+  if (textInput) textInput.oninput = () => { draftText = textInput.value; };
   ctx.bindClickHandler(async (el) => {
     const ov = el.dataset.ov;
     if (!ov) return false;
     try {
       if (ov === "airpods-mac") {
-        const r = await callInboxAction({ action: "switch_airpods_to_mac" });
+        const r = await callInboxAction({ action: "airpods_switch_mac" });
         ctx.toast(r.ok ? "AirPods 已切换到 Mac" : r.error || "切换失败", !r.ok);
         ctx.refresh();
       } else if (ov === "airpods-phone") {
-        const r = await callInboxAction({ action: "switch_airpods_to_phone" });
+        const r = await callInboxAction({ action: "airpods_switch_phone" });
         ctx.toast(r.ok ? "AirPods 已切换到手机" : r.error || "切换失败", !r.ok);
         ctx.refresh();
       } else if (ov === "toggle-mirror") {
@@ -155,44 +166,40 @@ export async function renderOverviewView(ctx) {
         ctx.refresh();
       } else if (ov === "ctrl") {
         const ctrlAction = el.dataset.ctrlAction;
-        const payload = { action: "control_phone", ctrlAction };
+        const payload = { action: ctrlAction };
         if (el.dataset.target) payload.target = el.dataset.target;
         if (el.dataset.dir) {
           payload.stream = "music";
           payload.direction = el.dataset.dir;
         }
         if (el.dataset.app) payload.packageOrAlias = el.dataset.app;
-        const r = await callInboxAction(payload);
-        ctx.toast(r.ok ? "指令已发送" : r.error || "执行失败", !r.ok);
+        const r = await phoneControl(payload);
+        ctx.toast(r.result?.hint || (ctrlAction === "refresh" ? "已更新手机状态" : "指令已执行"));
         if (ctrlAction === "refresh") ctx.refresh();
       } else if (ov === "screenshot") {
         ctx.toast("正在请求手机截屏…");
-        const r = await callInboxAction({ action: "take_screenshot" });
-        ctx.toast(r.ok ? "截屏已回传至收件箱" : r.error || "截屏失败", !r.ok);
+        const r = await phoneControl({ action: "take_screenshot", saveToInbox: true });
+        ctx.toast(r.result?.inboxItemId ? "截屏已回传至收件箱" : "未收到截屏入箱确认", !r.result?.inboxItemId);
       } else if (ov === "pull-clip") {
-        const r = await callInboxAction({ action: "pull_phone_clipboard" });
-        if (r.ok && r.text) {
-          await navigator.clipboard?.writeText(r.text).catch(() => {});
-          ctx.toast(`已同步手机剪贴板（${r.text.length} 字）`);
-        } else {
-          ctx.toast(r.error || "手机剪贴板为空", !r.ok);
-        }
+        const r = await callInboxAction({ action: "get_phone_clipboard", copyToMac: true });
+        const text = r.result?.text;
+        ctx.toast(text ? `已同步手机剪贴板（${text.length} 字）` : "手机剪贴板为空");
       } else if (ov === "find-phone") {
-        const r = await callInboxAction({ action: "find_phone" });
+        const r = await phoneControl({ action: "find_phone" });
         ctx.toast(r.ok ? "已触发手机响铃" : r.error || "操作失败", !r.ok);
       } else if (ov === "ota") {
-        const r = await callInboxAction({ action: "trigger_ota" });
-        ctx.toast(r.ok ? "已推送 APK 更新通知" : r.error || "推送失败", !r.ok);
+        const r = await callInboxAction({ action: "ota_update" });
+        ctx.toast(r.result?.message || "已请求升级，请在手机确认");
       } else if (ov === "speak") {
         const text = window.prompt("请输入要让手机语音播报的内容：");
         if (text && text.trim()) {
-          const r = await callInboxAction({ action: "control_phone", ctrlAction: "speak", text: text.trim() });
+          const r = await phoneControl({ action: "tts_speak", text: text.trim() });
           ctx.toast(r.ok ? "已发送播报指令" : r.error || "播报失败", !r.ok);
         }
       } else if (ov === "open-url") {
         const url = window.prompt("请输入要让手机打开的网址：", "https://");
         if (url && url.trim()) {
-          const r = await callInboxAction({ action: "control_phone", ctrlAction: "open_url", url: url.trim() });
+          const r = await phoneControl({ action: "open_url", url: url.trim() });
           ctx.toast(r.ok ? "已在手机打开网址" : r.error || "打开失败", !r.ok);
         }
       } else if (ov === "push-phone" || ov === "push-wechat" || ov === "push-clip") {
@@ -209,14 +216,18 @@ export async function renderOverviewView(ctx) {
           const r = await apiPost("/api/push", { title, text });
           ctx.toast(r.ok ? "已推送到手机微信" : r.error || "推送失败", !r.ok);
         } else {
-          const r = await callInboxAction({ action: "sync_phone_clipboard", text });
+          const r = await callInboxAction({ action: "set_phone_clipboard", text });
           ctx.toast(r.ok ? "已写入手机剪贴板" : r.error || "写入失败", !r.ok);
+        }
+        if (ov !== "push-clip" && ctx.isCurrent() && textInput.value.trim() === text && titleInput.value.trim() === title) {
+          draftTitle = titleInput.value = "";
+          draftText = textInput.value = "";
         }
       } else if (ov === "dial") {
         const number = el.dataset.number;
         const sim = el.dataset.sim;
-        const r = await callInboxAction({ action: "control_phone", ctrlAction: "dial", number, ...(sim ? { sim } : {}) });
-        ctx.toast(r.ok ? `正在拨打 ${number}` : r.error || "拨号失败", !r.ok);
+        const r = await phoneControl({ action: "dial", dialOnly: true, number, ...(sim ? { sim } : {}) });
+        ctx.toast(r.ok ? `已打开拨号盘，未拨出` : r.error || "打开拨号盘失败", !r.ok);
       }
     } catch (err) {
       ctx.toast(err.message || "操作失败", true);
