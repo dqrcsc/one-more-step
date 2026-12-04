@@ -1,6 +1,36 @@
-import { apiGet, apiPost, callInboxAction, escapeHtml } from "../api.js";
+import { apiGet, apiPost, deviceStatus, callInboxAction, escapeHtml } from "../api.js";
 
 let inlineMirrorOpen = false;
+
+export function overviewStatus(inbox, diagnostics) {
+  const { phone, label, online, battery, airpods, owner } = deviceStatus(inbox, diagnostics);
+  const st = phone || {};
+  const macCtl = diagnostics?.macControl || {};
+  const stayAwake = diagnostics?.stayAwake || inbox?.status?.stayAwakeStatus || {};
+  return `
+      <div class="grid-4">
+        <div class="stat-card">
+          <div class="stat-label">手机连接通道</div>
+          <div class="stat-value" style="color:${online ? "var(--green)" : "var(--text-muted)"}">${escapeHtml(label)}</div>
+          <div class="stat-sub">${escapeHtml(st.deviceModel || (online ? "已连接" : "暂无设备信息"))}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">电量与前台应用</div>
+          <div class="stat-value">${escapeHtml(battery)}</div>
+          <div class="stat-sub">${escapeHtml(st.foregroundAppLabel || st.wifiSsid || "状态同步中")}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">AirPods 音频路由</div>
+          <div class="stat-value">${escapeHtml(owner)}</div>
+          <div class="stat-sub">${airpods.autoSwitchEnabled == null ? "模式未知" : airpods.autoSwitchEnabled ? "自动无感切换已开启" : "手动切换模式"}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Mac 遥控与防休眠</div>
+          <div class="stat-value">${macCtl.accessibilityTrusted == null ? "权限未知" : macCtl.accessibilityTrusted ? "权限正常" : "需检查权限"}</div>
+          <div class="stat-sub">${escapeHtml(!stayAwake.policy ? "策略未知" : stayAwake.policy === "auto_away" ? "智能离席守卫" : stayAwake.policy === "always" ? "常开防休眠" : "防休眠已关闭")}</div>
+        </div>
+      </div>`;
+}
 
 export async function renderOverviewView(ctx) {
   const [inboxRes, diagRes, settingsRes] = await Promise.all([
@@ -9,44 +39,11 @@ export async function renderOverviewView(ctx) {
     apiGet("/api/workbench/settings").catch(() => ({ ok: false })),
   ]);
 
-  const st = inboxRes.phoneStatus || {};
-  const tier = inboxRes.activeTier || diagRes.diagnostics?.activeTier || "DISCONNECTED";
-  const online = tier !== "DISCONNECTED";
-  const airpods = diagRes.diagnostics?.airpods || {};
-  const macCtl = settingsRes.settings?.macControlStatus || diagRes.diagnostics?.macControl || {};
-  const stayAwake = diagRes.diagnostics?.stayAwake || settingsRes.settings?.stayAwakeStatus || {};
   const contacts = settingsRes.settings?.contacts || {};
   const contactEntries = Object.entries(contacts);
-
-  const batteryText = typeof st.batteryLevel === "number" ? `${st.batteryLevel}%${st.isCharging ? " ⚡" : ""}` : "--";
-  const tierLabel =
-    tier === "LAN_DIRECT" ? "局域网直连" : tier === "BT_RFCOMM" ? "蓝牙近场" : tier === "WAN_RELAY" ? "跨网中继" : "未连接";
-
   const html = `
     <div class="view-stack">
-      <div class="grid-4">
-        <div class="stat-card">
-          <div class="stat-label">手机连接通道</div>
-          <div class="stat-value" style="color:${online ? "var(--green)" : "var(--text-muted)"}">${escapeHtml(tierLabel)}</div>
-          <div class="stat-sub">${escapeHtml(st.deviceModel || "等待手机上线")}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">电量与前台应用</div>
-          <div class="stat-value">${escapeHtml(batteryText)}</div>
-          <div class="stat-sub">${escapeHtml(st.foregroundApp || st.wifiSsid || "状态同步中")}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">AirPods 音频路由</div>
-          <div class="stat-value">${escapeHtml(airpods.connectedOnMac ? "Mac 接管" : airpods.connectedOnPhone ? "手机接管" : "待命")}</div>
-          <div class="stat-sub">${airpods.autoSwitchEnabled ? "自动无感切换已开启" : "手动切换模式"}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Mac 遥控与防休眠</div>
-          <div class="stat-value">${macCtl.accessibilityTrusted ? "权限正常" : "需检查权限"}</div>
-          <div class="stat-sub">${escapeHtml(stayAwake.policy === "auto_away" ? "智能离席守卫" : stayAwake.policy === "always" ? "常开防休眠" : "防休眠已关闭")}</div>
-        </div>
-      </div>
-
+      <div id="ovStatus">${overviewStatus(inboxRes, diagRes.diagnostics)}</div>
       <div class="card">
         <div class="card-header">
           <div>

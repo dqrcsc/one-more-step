@@ -11,7 +11,7 @@ const GROUPS = [
 
 let activeGroup = "connection";
 let lastDoctorResult = null;
-let currentSettings = {};
+
 
 function toggleRow(id, label, hint, checked) {
   return `
@@ -30,14 +30,29 @@ function toggleRow(id, label, hint, checked) {
   `;
 }
 
-export async function renderSettingsView(ctx) {
+export async function renderSettingsView(ctx, params = {}) {
   const [setRes, diagRes] = await Promise.all([
-    apiGet("/api/workbench/settings").catch(() => ({ ok: false, settings: {} })),
+    apiGet("/api/workbench/settings"),
     apiGet("/api/workbench/diagnostics").catch(() => ({ ok: false, diagnostics: {} })),
   ]);
-  const s = setRes.settings || {};
+  const s = setRes.settings;
+  if (!setRes.ok || typeof s?.autoSwitchAirpods !== "boolean") throw new Error("未能读取完整设置，请重试");
+  if (!ctx.isCurrent()) return;
+  if (GROUPS.some((g) => g.id === params.group)) {
+    activeGroup = params.group;
+    delete params.group;
+  }
   const d = diagRes.diagnostics || {};
-  currentSettings = s;
+  async function save(patch) {
+    const changed = Object.fromEntries(Object.entries(patch).filter(([key, value]) => value !== s[key]));
+    if (!Object.keys(changed).length) throw new Error("没有需要保存的修改");
+    const result = await apiPost("/api/workbench/settings", changed);
+    if (!result.settings || Object.keys(changed).some((key) =>
+      typeof changed[key] === "boolean" && result.settings[key] !== changed[key])) {
+      throw new Error("保存结果与设置不符，请刷新核对");
+    }
+    return result;
+  }
 
   const renderGroupBody = () => {
     if (activeGroup === "connection") {
@@ -58,12 +73,12 @@ export async function renderSettingsView(ctx) {
           <div class="grid-3" style="margin-bottom:14px;">
             <div class="stat-card">
               <div class="stat-label">当前活跃通道</div>
-              <div class="stat-value" style="font-size:15px;">${escapeHtml(d.activeTier || "DISCONNECTED")}</div>
+              <div class="stat-value" style="font-size:15px;">${escapeHtml(d.activeTier || "状态未知")}</div>
               <div class="stat-sub mono">LAN 端口 :${escapeHtml(s.lanPort || 19527)}</div>
             </div>
             <div class="stat-card">
               <div class="stat-label">WAN 中继状态</div>
-              <div class="stat-value" style="font-size:15px;">${wan.connected ? "已连通" : wan.enabled ? "连接中/未通" : "未启用"}</div>
+              <div class="stat-value" style="font-size:15px;">${!diagRes.ok ? "读取失败" : wan.connected ? "已连通" : wan.enabled ? "连接中/未通" : "未启用"}</div>
               <div class="stat-sub">${escapeHtml(wan.lastError || (wan.wssUrl ? "已配置中继地址" : "未配置 WSS 地址"))}</div>
             </div>
             <div class="stat-card">
@@ -166,7 +181,7 @@ export async function renderSettingsView(ctx) {
             </div>
             <button class="btn btn-sm" data-st="save-audio">保存音频设置</button>
           </div>
-          ${toggleRow("stAutoAirpods", "AirPods 自动切换归属", "检测到 Mac 或手机持续媒体播放后自动接管耳机（含 320ms 媒体门控防误抢占）", s.autoSwitchAirpods !== false)}
+          ${toggleRow("stAutoAirpods", "AirPods 自动切换归属", "检测到 Mac 或手机持续媒体播放后自动接管耳机（含 320ms 媒体门控防误抢占）", s.autoSwitchAirpods)}
           ${toggleRow("stPauseOther", "切换耳机时自动暂停对端播放", "防止 Mac 与手机声音同时输出造成干扰", s.pauseOtherOnAirpodsSwitch !== false)}
           <div class="form-row">
             <div>
@@ -358,7 +373,7 @@ export async function renderSettingsView(ctx) {
       } else if (st === "save-connection") {
         const wanRelayWssUrl = document.getElementById("stWanUrl")?.value?.trim() || "";
         const wanRelayAuthToken = document.getElementById("stWanToken")?.value?.trim() || "";
-        const r = await apiPost("/api/workbench/settings", {
+        const r = await save({
           wanRelayWssUrl,
           ...(wanRelayAuthToken ? { wanRelayAuthToken } : {}),
         });
@@ -366,11 +381,11 @@ export async function renderSettingsView(ctx) {
         ctx.refresh();
       } else if (st === "save-awake") {
         const stayAwakePolicy = document.getElementById("stAwakePolicy")?.value || "auto_away";
-        const r = await apiPost("/api/workbench/settings", { stayAwakePolicy });
+        const r = await save({ stayAwakePolicy });
         ctx.toast(r.ok ? "防休眠策略已更新" : r.error || "更新失败", !r.ok);
         ctx.refresh();
       } else if (st === "save-sync") {
-        const r = await apiPost("/api/workbench/settings", {
+        const r = await save({
           autoCopyTextToClipboard: Boolean(document.getElementById("stAutoClip")?.checked),
           autoPreviewImageOnMac: Boolean(document.getElementById("stAutoPreview")?.checked),
           autoSyncOtpToMac: Boolean(document.getElementById("stAutoOtp")?.checked),
@@ -381,7 +396,7 @@ export async function renderSettingsView(ctx) {
         ctx.toast(r.ok ? "同步偏好已保存" : r.error || "保存失败", !r.ok);
         ctx.refresh();
       } else if (st === "save-audio") {
-        const r = await apiPost("/api/workbench/settings", {
+        const r = await save({
           autoSwitchAirpods: Boolean(document.getElementById("stAutoAirpods")?.checked),
           pauseOtherOnAirpodsSwitch: Boolean(document.getElementById("stPauseOther")?.checked),
           preferredAirpodsMac: document.getElementById("stAirpodsMac")?.value?.trim() || "",
@@ -391,7 +406,7 @@ export async function renderSettingsView(ctx) {
         ctx.refresh();
       } else if (st === "save-phone") {
         const pin = document.getElementById("stUnlockPin")?.value?.trim() || "";
-        const r = await apiPost("/api/workbench/settings", {
+        const r = await save({
           preferredSimSlot: document.getElementById("stSimSlot")?.value || "",
           ...(pin ? { unlockPin: pin } : {}),
         });
@@ -405,20 +420,21 @@ export async function renderSettingsView(ctx) {
           ctx.toast("请输入称呼和手机号", true);
           return true;
         }
-        const nextContacts = { ...(currentSettings.contacts || {}), [name]: { number, ...(sim ? { sim } : {}) } };
-        const r = await apiPost("/api/workbench/settings", { contacts: nextContacts });
+        const nextContacts = { ...(s.contacts || {}), [name]: { number, ...(sim ? { sim } : {}) } };
+        const r = await save({ contacts: nextContacts });
         ctx.toast(r.ok ? `已添加联系人「${name}」` : r.error || "添加失败", !r.ok);
         ctx.refresh();
       } else if (st === "del-contact") {
         const name = el.dataset.name;
-        const nextContacts = { ...(currentSettings.contacts || {}) };
+        if (!window.confirm(`删除联系人「${name}」？`)) return true;
+        const nextContacts = { ...(s.contacts || {}) };
         delete nextContacts[name];
-        const r = await apiPost("/api/workbench/settings", { contacts: nextContacts });
+        const r = await save({ contacts: nextContacts });
         ctx.toast(r.ok ? `已删除联系人「${name}」` : r.error || "删除失败", !r.ok);
         ctx.refresh();
       } else if (st === "save-dingtalk") {
         const secret = document.getElementById("stDtSecret")?.value?.trim() || "";
-        const r = await apiPost("/api/workbench/settings", {
+        const r = await save({
           dingtalk: {
             enabled: Boolean(document.getElementById("stDtEnabled")?.checked),
             webhookUrl: document.getElementById("stDtWebhook")?.value?.trim() || "",

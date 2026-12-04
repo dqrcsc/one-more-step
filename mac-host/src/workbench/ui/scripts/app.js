@@ -1,5 +1,5 @@
-import { apiGet, escapeHtml } from "./api.js";
-import { renderOverviewView } from "./views/overview.js";
+import { apiGet, deviceStatus, escapeHtml } from "./api.js";
+import { renderOverviewView, overviewStatus } from "./views/overview.js";
 import { renderInboxView } from "./views/inbox.js";
 import { renderAgentsView } from "./views/agents.js";
 import { renderWeChatView } from "./views/wechat.js";
@@ -119,21 +119,13 @@ async function refreshSidebarStatus() {
       apiGet("/api/inbox?limit=40").catch(() => null),
       apiGet("/api/workbench/diagnostics").catch(() => null),
     ]);
-    const tier = diagRes?.diagnostics?.activeTier || inboxRes?.activeTier || "DISCONNECTED";
-    const dot = document.getElementById("connDot");
-    const label = document.getElementById("connLabel");
-    dot.className = "status-dot " + (tier === "DISCONNECTED" ? "offline" : tier === "WAN_RELAY" ? "warn" : "online");
-    label.textContent =
-      tier === "LAN_DIRECT" ? "LAN 直连在线" : tier === "BT_RFCOMM" ? "BLE 蓝牙在线" : tier === "WAN_RELAY" ? "WAN 跨网在线" : "手机未连接";
-
-    const st = inboxRes?.phoneStatus || diagRes?.diagnostics?.phoneStatus;
-    const miniPhone = document.getElementById("miniPhoneText");
-    if (st?.deviceModel) {
-      const bat = typeof st.batteryLevel === "number" ? ` ${st.batteryLevel}%` : "";
-      miniPhone.textContent = `${st.deviceModel}${bat}`;
-    } else {
-      miniPhone.textContent = "未连接";
-    }
+    const diagnostics = diagRes?.diagnostics;
+    const { tier, online, label, phone, battery } = deviceStatus(inboxRes, diagnostics);
+    document.getElementById("connDot").className = "status-dot " + (!online ? "offline" : tier === "WAN_WEBRTC" ? "warn" : "online");
+    document.getElementById("connLabel").textContent = label;
+    document.getElementById("miniPhoneText").textContent = phone?.deviceModel ? `${phone.deviceModel} ${battery}` : label;
+    const cards = document.getElementById("ovStatus");
+    if (cards) cards.innerHTML = overviewStatus(inboxRes, diagnostics);
 
     const aw = diagRes?.diagnostics?.stayAwake;
     const miniAwake = document.getElementById("miniAwakeText");
@@ -141,8 +133,11 @@ async function refreshSidebarStatus() {
       miniAwake.textContent = aw.policy === "auto_away" ? "智能离席" : aw.policy === "always" ? "常开" : "关闭";
     }
 
+    if (!aw) document.getElementById("miniAwakeText").textContent = "未知";
+    if (!inboxRes) return;
     const unread = (inboxRes?.items || []).filter((i) => !i.processed).length;
     const badge = document.getElementById("inboxUnreadBadge");
+    badge.title = "最近 40 条中的未处理数";
     if (unread > 0) {
       badge.textContent = String(unread > 99 ? "99+" : unread);
       badge.classList.remove("hidden");
@@ -179,14 +174,17 @@ async function renderCurrentRoute() {
     openDrawer,
     closeDrawer,
     openLightbox,
-    refresh: () => renderCurrentRoute(),
+    isCurrent: () => seq === renderSeq,
+    refresh: () => seq === renderSeq && renderCurrentRoute(),
     navigate,
   };
 
   try {
     await meta.render(ctx, currentParams);
   } catch (err) {
-    container.innerHTML = `<div class="card empty-state">加载失败：${escapeHtml(err?.message || "未知错误")}</div>`;
+    if (seq !== renderSeq) return;
+    container.innerHTML = `<div class="card empty-state" role="alert">加载失败：${escapeHtml(err?.message || "未知错误")}
+      <button class="btn btn-secondary" data-action="refresh-current">重试</button></div>`;
   }
 }
 
@@ -254,8 +252,7 @@ document.addEventListener("click", async (e) => {
   }
   if (action === "refresh-current") {
     refreshSidebarStatus();
-    renderCurrentRoute();
-    toast("已刷新");
+    await renderCurrentRoute();
     return;
   }
   if (action === "toggle-theme") {
@@ -284,7 +281,17 @@ document.addEventListener("click", async (e) => {
   }
 
   if (activeViewClickHandler) {
-    await activeViewClickHandler(target, e);
+    if (target.disabled || target.dataset.busy) return;
+    target.dataset.busy = "true";
+    target.setAttribute("aria-busy", "true");
+    try {
+      await activeViewClickHandler(target, e);
+    } catch (error) {
+      toast(error.message || "操作失败", true);
+    } finally {
+      delete target.dataset.busy;
+      target.removeAttribute("aria-busy");
+    }
   }
 });
 
