@@ -1,4 +1,4 @@
-import { apiGet, apiPost, deviceStatus, callInboxAction, escapeHtml } from "../api.js";
+import { apiGet, getWorkbenchSummary, apiPost, deviceStatus, callInboxAction, escapeHtml } from "../api.js";
 
 export function stopInlineMirror() {
   const box = document.getElementById("overviewMirrorBox");
@@ -15,8 +15,55 @@ export function stopInlineMirror() {
 let draftTitle = "";
 let draftText = "";
 
-function phoneControl(params) {
-  return callInboxAction({ action: "phone_control", params });
+let pendingScreenWait;
+
+export function cancelScreenWait() {
+  pendingScreenWait?.notice?.remove();
+  pendingScreenWait = null;
+}
+
+async function runOnScreen(ctx, payload, label) {
+  if (pendingScreenWait) throw new Error("已有指令在等待手机，请先完成或取消");
+  const wait = { deadline: Date.now() + 30000 };
+  pendingScreenWait = wait;
+  try {
+    while (pendingScreenWait === wait && ctx.isCurrent()) {
+      if (Date.now() >= wait.deadline) throw new Error("等待手机解锁超时，未发送指令");
+      const state = await apiGet("/api/workbench/diagnostics/phone-screen");
+      if (pendingScreenWait !== wait || !ctx.isCurrent() || document.hidden) break;
+      if (Date.now() >= wait.deadline) throw new Error("等待手机解锁超时，未发送指令");
+      if (typeof state.locked !== "boolean" || typeof state.interactive !== "boolean") throw new Error("屏幕状态不完整，未发送指令");
+      if (!state.route || (wait.route && wait.route !== state.route)) throw new Error("手机连接已变化，请重新操作");
+      wait.route = state.route;
+      if (!state.locked && state.interactive) {
+        cancelScreenWait();
+        const response = await callInboxAction({ ...payload, screenRoute: state.route });
+        const result = response.result;
+        if (!result || typeof result !== "object") throw new Error("未收到手机执行回执，请核对结果");
+        if (result.screenLocked || result?.status?.screenLocked || result?.status?.screenInteractive === false) {
+          throw new Error("手机已锁屏或熄屏，无法确认执行结果，请核对后重试");
+        }
+        return response;
+      }
+      if (!wait.notice) {
+        const notice = document.createElement("div");
+        notice.className = "toast";
+        notice.setAttribute("role", "status");
+        notice.textContent = "请在手机上亮屏并解锁，30 秒内将继续「" + label + "」 ";
+        const cancel = document.createElement("button");
+        cancel.className = "btn btn-sm";
+        cancel.textContent = "取消";
+        cancel.onclick = cancelScreenWait;
+        notice.appendChild(cancel);
+        document.getElementById("toastHost").appendChild(notice);
+        wait.notice = notice;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    throw new DOMException("等待已取消", "AbortError");
+  } finally {
+    if (pendingScreenWait === wait) cancelScreenWait();
+  }
 }
 
 export function overviewStatus(inbox, diagnostics) {
@@ -50,17 +97,13 @@ export function overviewStatus(inbox, diagnostics) {
 }
 
 export async function renderOverviewView(ctx) {
-  const [inboxRes, diagRes, settingsRes] = await Promise.all([
-    apiGet("/api/inbox").catch(() => ({ ok: false })),
-    apiGet("/api/workbench/diagnostics").catch(() => ({ ok: false })),
-    apiGet("/api/workbench/settings").catch(() => ({ ok: false })),
-  ]);
-
-  const contacts = settingsRes.settings?.contacts || {};
+  const summary = await getWorkbenchSummary().catch(() => ({ ok: false }));
+  if (!ctx.isCurrent()) return;
+  const contacts = summary.contacts || {};
   const contactEntries = Object.entries(contacts);
   const html = `
     <div class="view-stack">
-      <div id="ovStatus">${overviewStatus(inboxRes, diagRes.diagnostics)}</div>
+      <div id="ovStatus">${overviewStatus(null, summary.diagnostics)}</div>
       <div class="card">
         <div class="card-header">
           <div>
@@ -147,7 +190,7 @@ export async function renderOverviewView(ctx) {
                   </div>`
                   )
                   .join("")}</div>`
-              : `<div class="empty-state" style="padding:20px 10px;">${settingsRes.ok ? "暂未配置快捷联系人，点击右上角「管理联系人」添加" : "联系人读取失败，请刷新重试"}</div>`
+              : `<div class="empty-state" style="padding:20px 10px;">${summary.ok ? "暂未配置快捷联系人，点击右上角「管理联系人」添加" : "联系人读取失败，请刷新重试"}</div>`
           }
         </div>
       </div>
@@ -161,6 +204,13 @@ export async function renderOverviewView(ctx) {
   if (titleInput) titleInput.oninput = () => { draftTitle = titleInput.value; };
   if (textInput) textInput.oninput = () => { draftText = textInput.value; };
   ctx.bindClickHandler(async (el) => {
+    const onScreen = payload => runOnScreen(ctx, payload, el.textContent?.trim() || "手机操作");
+    const phoneControl = params => {
+      const payload = { action: "phone_control", params };
+      const foreground = ["launch_app", "open_url", "take_screenshot", "dial"].includes(params.action)
+        || (params.action === "system_action" && params.target !== "lock_screen");
+      return foreground ? onScreen(payload) : callInboxAction(payload);
+    };
     const ov = el.dataset.ov;
     if (!ov) return false;
     try {
@@ -183,6 +233,7 @@ export async function renderOverviewView(ctx) {
         }
       } else if (ov === "ctrl") {
         const ctrlAction = el.dataset.ctrlAction;
+        if (el.dataset.target === "lock_screen") cancelScreenWait();
         const payload = { action: ctrlAction };
         if (el.dataset.target) payload.target = el.dataset.target;
         if (el.dataset.dir) {
@@ -191,14 +242,16 @@ export async function renderOverviewView(ctx) {
         }
         if (el.dataset.app) payload.packageOrAlias = el.dataset.app;
         const r = await phoneControl(payload);
-        ctx.toast(r.result?.hint || (ctrlAction === "refresh" ? "已更新手机状态" : "指令已执行"));
+        const message = ctrlAction === "refresh" ? "已刷新连接信息"
+          : ctrlAction === "launch_app" ? "已向手机发送启动应用请求" : "指令已执行";
+        ctx.toast(r.result?.hint || message);
         if (ctrlAction === "refresh") ctx.refreshStatus?.();
       } else if (ov === "screenshot") {
-        ctx.toast("正在请求手机截屏…");
+        ctx.toast("正在检查手机屏幕状态…");
         const r = await phoneControl({ action: "take_screenshot", saveToInbox: true });
         ctx.toast(r.result?.inboxItemId ? "截屏已回传至收件箱" : "未收到截屏入箱确认", !r.result?.inboxItemId);
       } else if (ov === "pull-clip") {
-        const r = await callInboxAction({ action: "get_phone_clipboard", copyToMac: true });
+        const r = await onScreen({ action: "get_phone_clipboard", copyToMac: true });
         const text = r.result?.text;
         ctx.toast(text ? `已同步手机剪贴板（${text.length} 字）` : "手机剪贴板为空");
       } else if (ov === "find-phone") {
@@ -206,7 +259,7 @@ export async function renderOverviewView(ctx) {
         ctx.toast(r.ok ? "已触发手机响铃" : r.error || "操作失败", !r.ok);
       } else if (ov === "ota") {
         if (!window.confirm("在手机上启动 APK 更新检查？安装仍需手机确认。")) return true;
-        const r = await callInboxAction({ action: "ota_update" });
+        const r = await onScreen({ action: "ota_update" });
         ctx.toast(r.result?.message || "已请求升级，请在手机确认");
       } else if (ov === "speak") {
         const text = window.prompt("请输入要让手机语音播报的内容：");
@@ -218,7 +271,7 @@ export async function renderOverviewView(ctx) {
         const url = window.prompt("请输入要让手机打开的网址：", "https://");
         if (url && url.trim()) {
           const r = await phoneControl({ action: "open_url", url: url.trim() });
-          ctx.toast(r.ok ? "已在手机打开网址" : r.error || "打开失败", !r.ok);
+          ctx.toast(r.ok ? "已向手机发送打开网址请求" : r.error || "打开失败", !r.ok);
         }
       } else if (ov === "push-phone" || ov === "push-wechat" || ov === "push-clip") {
         const title = document.getElementById("ovPushTitle")?.value?.trim() || "";
@@ -234,7 +287,7 @@ export async function renderOverviewView(ctx) {
           const r = await apiPost("/api/push", { title, text });
           ctx.toast(r.ok ? "已推送到手机微信" : r.error || "推送失败", !r.ok);
         } else {
-          const r = await callInboxAction({ action: "set_phone_clipboard", text });
+          const r = await onScreen({ action: "set_phone_clipboard", text });
           ctx.toast(r.ok ? "已写入手机剪贴板" : r.error || "写入失败", !r.ok);
         }
         if (ov !== "push-clip" && ctx.isCurrent() && textInput.value.trim() === text && titleInput.value.trim() === title) {
@@ -248,7 +301,7 @@ export async function renderOverviewView(ctx) {
         ctx.toast(r.ok ? `已打开拨号盘，未拨出` : r.error || "打开拨号盘失败", !r.ok);
       }
     } catch (err) {
-      ctx.toast(err.message || "操作失败", true);
+      if (ctx.isCurrent() && err.name !== "AbortError") ctx.toast(err.message || "操作失败", true);
     }
     return true;
   });

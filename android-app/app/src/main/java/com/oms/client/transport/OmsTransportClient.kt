@@ -3511,7 +3511,7 @@ class OmsTransportClient(
                         if (!sessionStillValid()) return@launch
                         reply
                     }
-                    "sys.getStatus" -> collectDeviceSnapshot()
+                    "sys.getStatus" -> if (params.optBoolean("screenOnly", false)) screenState() else collectDeviceSnapshot()
                     "storage.listRecentMedia" -> ScopedStorageExecutor.listRecentMedia(context, repo, params)
                     "storage.listDir" -> ScopedStorageExecutor.listDir(context, repo, params)
                     "storage.pullFile" -> {
@@ -3534,6 +3534,7 @@ class OmsTransportClient(
                         }
                     }
                     "clipboard.get" -> {
+                        requireInteractiveScreen()
                         val directDef = CompletableDeferred<String>()
                         mainHandler.post {
                             try {
@@ -3578,6 +3579,7 @@ class OmsTransportClient(
                         }
                     }
                     "clipboard.set" -> {
+                        requireInteractiveScreen()
                         val text = params.optString("text", "")
                         val setDef = CompletableDeferred<Boolean>()
                         mainHandler.post {
@@ -3844,8 +3846,27 @@ class OmsTransportClient(
         }
     }
 
+    private fun screenState(): JSONObject {
+        val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return JSONObject().apply {
+            put("screenLocked", keyguard.isKeyguardLocked || keyguard.isDeviceLocked)
+            put("screenInteractive", power.isInteractive)
+        }
+    }
+
+    private fun requireInteractiveScreen() {
+        val state = screenState()
+        check(!state.getBoolean("screenLocked") && state.getBoolean("screenInteractive")) {
+            "PHONE_LOCKED: 请先在手机上亮屏并解锁，再重试"
+        }
+    }
+
     private suspend fun handleSysControlRpc(params: JSONObject, source: FrameSource, sessionStillValid: () -> Boolean): JSONObject {
         val subAction = params.optString("action", "status").lowercase()
+        if (requiresInteractiveScreen(subAction, params.optString("target", "home").lowercase())) {
+            requireInteractiveScreen()
+        }
         return when (subAction) {
             "status", "refresh" -> collectDeviceSnapshot()
             "exit_reasons", "process_exits" -> {
@@ -3988,13 +4009,13 @@ class OmsTransportClient(
                 val res = AppLauncherHelper.launchApp(context, rawTarget)
                 delay(350)
                 JSONObject().apply {
-                    put("ok", res.ok)
+                    put("ok", res.ok && !res.screenLocked)
                     put("packageName", res.packageName)
                     put("appLabel", res.appLabel)
                     put("screenLocked", res.screenLocked)
                     if (res.error != null) put("error", res.error)
                     if (res.ok && res.screenLocked) {
-                        put("hint", "已为您点亮屏幕并唤起「${res.appLabel}」，解锁手机后即可直接查看")
+                        put("error", "手机已锁屏，无法确认应用已打开，请解锁后重试")
                     }
                     put("status", collectDeviceSnapshot())
                 }

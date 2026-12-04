@@ -3,7 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import {
   HidOpcode,
   HidSystemKey,
@@ -701,6 +701,35 @@ export class MacOsController {
       }
     } catch {}
     return "";
+  }
+
+  // Display only. Never use this cache to authorize control operations.
+  private dashboardProbeAt = 0;
+  private dashboardStatus: { accessibilityTrusted?: boolean; screenLocked?: boolean; frontmostApp?: string; helperInstalled?: boolean } = {};
+
+  public getDashboardStatus() {
+    if (this.isTestIsolation) return { accessibilityTrusted: true, screenLocked: this.testMockLocked, frontmostApp: "Finder", helperInstalled: true };
+    if (Date.now() - this.dashboardProbeAt >= 10000) {
+      this.dashboardProbeAt = Date.now();
+      void this.refreshDashboardStatus().catch(() => { this.dashboardStatus = {}; });
+    }
+    return this.dashboardStatus;
+  }
+
+  private async refreshDashboardStatus() {
+    let result = await this.callSocketOnce({ cmd: "status" }, 600).catch(() => null);
+    if (!result?.ok) {
+      const stdout = await new Promise<string>((resolve, reject) => {
+        execFile(this.ctlBinaryPath, ["status"], { timeout: 2000 }, (error, out) => error ? reject(error) : resolve(out));
+      });
+      result = JSON.parse(stdout);
+    }
+    this.dashboardStatus = {
+      accessibilityTrusted: result?.accessibilityTrusted,
+      screenLocked: result?.screenLocked,
+      frontmostApp: result?.frontmostApp,
+      helperInstalled: true,
+    };
   }
 
   private async probeNativeStatusAsync(): Promise<{

@@ -35,18 +35,11 @@ describe("Workbench REST APIs (Agents, Knowledge, Settings)", () => {
     const fakeDaemon = {
       routingPolicy,
       agentHub: {
-        listSessions: () => [
-          {
-            backend: "agy",
-            sessionId: "sess-1",
-            title: "Mac UI Upgrade",
-            workspace: dir,
-            status: "idle",
-            updatedAtMs: Date.now(),
-          },
-        ],
-        getWorkspaceCatalog: () => ({ workspaces: [{ path: dir, name: "test-ws", sessionCount: 1 }] }),
-        getQuotasSnapshot: () => ({ updatedAtMs: Date.now(), backends: {} }),
+        getWorkspaceCatalog: () => ({
+          projects: [{ path: dir, name: "test-ws", sessionCount: 1 }],
+          sessions: [{ backend: "agy", sessionId: "sess-1", title: "Mac UI Upgrade", workspace: dir, status: "idle", updatedAtMs: Date.now() }],
+          quotas: { updatedAtMs: Date.now(), backends: {} },
+        }),
         getSessionDetail: () => ({
           session: { backend: "agy", sessionId: "sess-1", title: "Mac UI Upgrade", workspace: dir, status: "idle", updatedAtMs: Date.now() },
           messages: [],

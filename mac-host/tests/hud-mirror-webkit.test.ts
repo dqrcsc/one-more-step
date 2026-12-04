@@ -205,6 +205,7 @@ delegate.verifyMirror()
   const header = new DataView(frame.buffer);
   header.setUint8(0, 1); header.setUint16(2, 1); header.setUint16(4, 1); frame.set(webp, 16);
   const daemon = {
+    getWorkbenchSummary: () => ({ diagnostics: { activeTier: "LAN_WS", phoneStatus: { batteryPct: 73 } }, unread: 1 }),
     getWorkbenchSettingsSnapshot: () => ({ autoSwitchAirpods: false }),
     getDiagnosticsSnapshot: () => ({ activeTier: "LAN_WS", phoneStatus: { batteryPct: 73 } }),
     inbox: { queryLatest: () => [{ itemId: "demo", title: "abc", files: [] }] },

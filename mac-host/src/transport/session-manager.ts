@@ -395,6 +395,11 @@ export class PhoneSessionManager extends EventEmitter {
     return this.activeTier;
   }
 
+  public getActivePhoneRoute(): string | null {
+    const pipe = this.pipes.get(this.activeTier);
+    return pipe?.diagnosticId && this.isLivePipe(pipe) ? `${pipe.diagnosticId}-${this.activeRouteGeneration}` : null;
+  }
+
   public getPhoneStatus(): PhoneDeviceStatus | null {
     return this.phoneStatus;
   }

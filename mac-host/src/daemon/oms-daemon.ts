@@ -586,25 +586,23 @@ export class OmsDaemon {
     return this.setStayAwakePolicy(enabled ? "always" : "off");
   }
 
+  public getWorkbenchSummary() {
+    return {
+      diagnostics: {
+        activeTier: this.session.getActiveTier(),
+        phoneStatus: this.session.getPhoneStatus(),
+        stayAwake: this.getStayAwakeStatus(),
+        airpods: this.getAirpodsStatusSnapshot(),
+        macControl: this.macControl.getDashboardStatus(),
+      },
+      contacts: this.config.contacts || {},
+      unread: this.inbox.queryLatest({ limit: 40 }).filter(item => !item.processed).length,
+    };
+  }
+
   public getWorkbenchSettingsSnapshot() {
     const wxSnap = this.wechat.getCachedSnapshot();
-    let macControlStatus: {
-      accessibilityTrusted?: boolean;
-      screenLocked?: boolean;
-      frontmostApp?: string;
-      helperInstalled?: boolean;
-    } = {};
-    try {
-      const snap = this.macControl.getStatusSnapshot(this.buildMacControlContext(), false);
-      macControlStatus = {
-        accessibilityTrusted: snap.accessibilityTrusted,
-        screenLocked: snap.screenLocked,
-        frontmostApp: snap.frontmostApp,
-        helperInstalled: true,
-      };
-    } catch {
-      macControlStatus = { accessibilityTrusted: false, helperInstalled: false };
-    }
+    const macControlStatus = this.macControl.getDashboardStatus();
     const wanCfg = this.config.wanRelay;
     const dingtalkCfg = this.config.dingtalk || { enabled: false };
     return {
@@ -768,17 +766,7 @@ export class OmsDaemon {
 
   public getDiagnosticsSnapshot() {
     const wxSnap = this.wechat.getCachedSnapshot();
-    let macControlStatus: Record<string, unknown> = {};
-    try {
-      const snap = this.macControl.getStatusSnapshot(this.buildMacControlContext(), false);
-      macControlStatus = {
-        accessibilityTrusted: snap.accessibilityTrusted,
-        screenLocked: snap.screenLocked,
-        frontmostApp: snap.frontmostApp,
-      };
-    } catch {
-      macControlStatus = { accessibilityTrusted: false };
-    }
+    const macControlStatus = this.macControl.getDashboardStatus();
     return {
       activeTier: this.session.getActiveTier(),
       phoneStatus: this.session.getPhoneStatus(),

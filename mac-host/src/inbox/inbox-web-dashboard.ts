@@ -281,6 +281,9 @@ export async function handleDashboardHttpRequest(
       searchQuery,
       limit,
     });
+    if (url.searchParams.get("itemsOnly") === "1") {
+      return Response.json({ ok: true, items }, { headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin" } });
+    }
     const status = await daemon.handleIpcAction("phone_presence_status", {});
     const hostPrefs = daemon.getHostPreferences();
     const mirror = daemon.getMirrorStatus();
@@ -344,6 +347,9 @@ export async function handleDashboardHttpRequest(
         return Response.json({ ok: false, error: "Expected a JSON object" }, { status: 400 });
       }
       const action = String(body.action || "");
+      if (body.screenRoute !== undefined && (!body.screenRoute || body.screenRoute !== daemon.session.getActivePhoneRoute())) {
+        return Response.json({ ok: false, error: "手机连接已变化，请重新操作" }, { status: 409 });
+      }
 
       switch (action) {
         case "mark_processed": {

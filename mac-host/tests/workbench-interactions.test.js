@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { apiGet, apiPost, deviceStatus } from "../src/workbench/ui/scripts/api.js";
+import { apiGet, apiPost, deviceStatus, getWorkbenchSummary } from "../src/workbench/ui/scripts/api.js";
 import { renderSettingsView } from "../src/workbench/ui/scripts/views/settings.js";
 
 const originalFetch = globalThis.fetch;
@@ -32,14 +32,25 @@ test("unavailable settings never render a writable default form", async () => {
 });
 
 import { handleDashboardHttpRequest } from "../src/inbox/inbox-web-dashboard.ts";
-import { renderOverviewView } from "../src/workbench/ui/scripts/views/overview.js";
+import { cancelScreenWait, renderOverviewView } from "../src/workbench/ui/scripts/views/overview.js";
 import { renderInboxView } from "../src/workbench/ui/scripts/views/inbox.js";
 
 test("23 workbench controls dispatch exactly once through the production dashboard", async () => {
   const calls = [];
   const errors = [];
   const item = { itemId: "demo", files: [{ mimeType: "audio/mp4", fileName: "a.m4a" }] };
+  let probes = 0;
   const daemon = {
+    getWorkbenchSummary: () => ({ diagnostics: { activeTier: "LAN_WS" }, contacts: { example: { number: "000", sim: "2" } }, unread: 0 }),
+    session: {
+      getActivePhoneRoute: () => "demo",
+      bindPhoneSession: () => Object.assign(async (method, params) => {
+        expect(method).toBe("sys.getStatus");
+        expect(params).toEqual({screenOnly:true});
+        probes++;
+        return {screenLocked:false, screenInteractive:true};
+      }, {assertCurrent() {}}),
+    },
     getDiagnosticsSnapshot: () => ({ activeTier: "LAN_WS" }),
     getWorkbenchSettingsSnapshot: () => ({ contacts: { example: { number: "000", sim: "2" } } }),
     inbox: { queryLatest: () => [item] }, getHostPreferences: () => ({}), getMirrorStatus: () => ({}),
@@ -47,7 +58,7 @@ test("23 workbench controls dispatch exactly once through the production dashboa
     switchAirpodsToPhone() { calls.push(["phone"]); return {ok:true}; },
     copyTextToMacClipboard() { return true; },
     handleIpcAction(action, params) {
-      if (action === "phone_presence_status") return {};
+      if (action === "phone_presence_status") throw Error("list requested live presence");
       calls.push([action, params]);
       return {ok:true, text:"sample", inboxItemId:"demo"};
     },
@@ -88,6 +99,7 @@ test("23 workbench controls dispatch exactly once through the production dashboa
     expect(html).toContain('data-item-action="transcribe"');
     await click({dataset:{itemAction:"transcribe",itemId:"demo"}});
     expect(errors).toEqual([]);
+    expect(probes).toBe(13);
     expect(calls.slice(12)).toEqual([
       ["mac"], ["phone"], ctrl({action:"take_screenshot",saveToInbox:true}), ctrl({action:"find_phone"}),
       ["phone_clipboard_sync",{action:"get_phone_clipboard",includeRecentOtp:true}],
@@ -156,3 +168,106 @@ test("knowledge uses actual brief, commitment and mixed vault hit shapes", async
   await click({dataset:{kn:"open-article",id:"5"}});
   expect(fired).toEqual([["wechat",{article:"5"}]]);
 });
+
+test("sidebar and overview share only the in-flight summary, never cache phone command checks", async () => {
+  const requests = [];
+  globalThis.fetch = async path => {
+    requests.push(path);
+    return Response.json({ok:true, unread:2});
+  };
+  await Promise.all([getWorkbenchSummary(), getWorkbenchSummary()]);
+  expect(requests).toEqual(["/api/workbench/diagnostics/summary"]);
+  await getWorkbenchSummary();
+  expect(requests.length).toBe(2);
+});
+
+test("live screen probe rejects stale, missing and changed routes before dispatch", async () => {
+  let live = {};
+  let current = true;
+  let sent = 0;
+  const daemon = {
+    session: {
+      getPhoneStatus: () => ({screenLocked:false, screenInteractive:true}),
+      getActivePhoneRoute: () => "second",
+      bindPhoneSession: () => Object.assign(async () => live, {
+        assertCurrent() { if (!current) throw Error("changed"); },
+      }),
+    },
+    handleIpcAction() { sent++; },
+  };
+  const probe = async () => {
+    const url = new URL("http://127.0.0.1/api/workbench/diagnostics/phone-screen");
+    return (await handleDashboardHttpRequest(daemon, new Request(url), url)).json();
+  };
+  expect((await probe()).ok).toBe(false);
+  live = {screenLocked:true, screenInteractive:false};
+  expect(await probe()).toEqual({ok:true, route:"second", locked:true, interactive:false});
+  current = false;
+  expect((await probe()).ok).toBe(false);
+  const url = new URL("http://127.0.0.1/api/inbox/action");
+  const req = new Request(url, {method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({action:"phone_control", params:{action:"launch_app"}, screenRoute:"first"})});
+  expect((await handleDashboardHttpRequest(daemon, req, url)).status).toBe(409);
+  expect(sent).toBe(0);
+});
+
+test("locked and noninteractive phones wait, resume once, and never replay after cancel, timeout or route change", async () => {
+  const originalDocument = globalThis.document;
+  const now = Date.now;
+  const errors = [];
+  let click, notice, sent = 0, checks = 0;
+  let mode = "resume";
+  globalThis.document = {
+    getElementById: id => id === "toastHost" ? {appendChild(el) { notice = el; }} : null,
+    createElement: () => ({setAttribute() {}, appendChild(el) { this.button = el; }, remove() { notice = null; }}),
+  };
+  globalThis.fetch = async (path, options) => {
+    if (path.endsWith("/summary")) return Response.json({ok:true});
+    if (path.endsWith("/phone-screen")) {
+      checks++;
+      if (mode === "timeout") Date.now = () => now() + 31000;
+      const first = checks === 1;
+      return Response.json({ok:true, route:!first && mode === "changed" ? "new" : "old",
+        locked:first && mode !== "changed", interactive:!first});
+    }
+    expect(JSON.parse(options.body).screenRoute).toBe("old");
+    sent++;
+    return Response.json({ok:true, result:{ok:true, screenLocked:mode === "relocked"}});
+  };
+  try {
+    await renderOverviewView({isCurrent:()=>true, setContent(){}, bindClickHandler(fn){click=fn;},
+      toast(message, error){if (error) errors.push(message);}});
+    const launch = () => click({dataset:{ov:"ctrl",ctrlAction:"launch_app",app:"wechat"}});
+    const first = launch();
+    await Bun.sleep(20);
+    expect(sent).toBe(0);
+    expect(notice.textContent).toContain("解锁");
+    await first;
+    expect(sent).toBe(1);
+    expect(notice).toBeNull();
+    checks = 0;
+    const cancelled = launch();
+    await Bun.sleep(20);
+    notice.button.onclick();
+    await cancelled;
+    expect(sent).toBe(1);
+    mode = "changed";
+    checks = 0;
+    await launch();
+    expect(errors.at(-1)).toContain("连接已变化");
+    mode = "timeout";
+    await launch();
+    Date.now = now;
+    expect(errors.at(-1)).toContain("超时");
+    expect(sent).toBe(1);
+    mode = "relocked";
+    await launch();
+    expect(errors.at(-1)).toContain("无法确认");
+    expect(sent).toBe(2);
+  } finally {
+    cancelScreenWait();
+    Date.now = now;
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+  }
+}, 10000);

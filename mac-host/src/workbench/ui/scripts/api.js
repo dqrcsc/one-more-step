@@ -53,6 +53,11 @@ async function request(url, options = {}) {
   }
 }
 
+let pendingSummary;
+export function getWorkbenchSummary() {
+  return pendingSummary ??= apiGet("/api/workbench/diagnostics/summary").finally(() => { pendingSummary = null; });
+}
+
 export function apiGet(url) {
   return request(url);
 }

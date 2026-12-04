@@ -235,7 +235,7 @@ export async function renderSettingsView(ctx, params = {}) {
                 <div class="form-hint">控制手机触控板、飞鼠激光笔与语音直输上屏 Mac</div>
               </div>
               <div class="form-control">
-                <span class="chip ${macCtl.accessibilityTrusted ? "chip-green" : "chip-amber"}">${macCtl.accessibilityTrusted ? "已授权正常" : "未授权 / 需在系统设置中开启"}</span>
+                <span class="chip ${macCtl.accessibilityTrusted ? "chip-green" : "chip-amber"}">${macCtl.accessibilityTrusted == null ? "权限未知，请稍后刷新" : macCtl.accessibilityTrusted ? "已授权正常" : "未授权 / 需在系统设置中开启"}</span>
               </div>
             </div>
             <div class="form-row">
@@ -346,7 +346,7 @@ export async function renderSettingsView(ctx, params = {}) {
     `;
   };
 
-  const html = `
+  const draw = () => ctx.setContent(`
     <div class="view-stack">
       <div class="settings-layout">
         <nav class="settings-nav" aria-label="设置分组">
@@ -357,17 +357,17 @@ export async function renderSettingsView(ctx, params = {}) {
         <div>${renderGroupBody()}</div>
       </div>
     </div>
-  `;
-
-  ctx.setContent(html);
+  `);
+  draw();
 
   ctx.bindClickHandler(async (el) => {
     const st = el.dataset.st;
     if (!st) return false;
     try {
       if (st === "group") {
+        if (activeGroup === el.dataset.group) return true;
         activeGroup = el.dataset.group || "connection";
-        ctx.refresh();
+        draw();
       } else if (st === "run-doctor") {
         ctx.toast("正在执行 WAN Doctor 诊断…");
         const r = await apiPost("/api/workbench/diagnostics/wan-doctor", {});

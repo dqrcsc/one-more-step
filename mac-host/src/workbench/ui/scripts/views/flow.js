@@ -16,6 +16,10 @@ const PROMPT_MODIFIERS = [
 
 export async function renderFlowView(ctx) {
   const res = await apiGet("/api/workbench/flow");
+  drawFlow(ctx, res);
+}
+
+function drawFlow(ctx, res) {
   if (!ctx.isCurrent()) return;
   const flow = res.flow;
   const phoneOnline = Boolean(res.phoneOnline);
@@ -205,7 +209,7 @@ export async function renderFlowView(ctx) {
       if (cb.checked) selectedAssetIds.add(id);
       else selectedAssetIds.delete(id);
       syncDraftFromDom();
-      ctx.refresh();
+      drawFlow(ctx, res);
     });
   });
 

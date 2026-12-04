@@ -213,7 +213,7 @@ export async function renderKnowledgeView(ctx, params = {}) {
     </div>
   `;
 
-  const html = `
+  const draw = () => ctx.setContent(`
     <div class="view-stack">
       <div class="segmented" style="align-self:flex-start;">
         <button class="seg-btn ${knTab === "brief" ? "active" : ""}" data-kn="tab" data-tab="brief">今日简报与待办</button>
@@ -223,9 +223,8 @@ export async function renderKnowledgeView(ctx, params = {}) {
       </div>
       ${knTab === "brief" ? drawBriefTab() : knTab === "memory" ? drawMemoryTab() : knTab === "vault" ? drawVaultTab() : drawBooksTab()}
     </div>
-  `;
-
-  ctx.setContent(html);
+  `);
+  draw();
 
   ctx.bindClickHandler(async (el) => {
     const kn = el.dataset.kn;
@@ -234,7 +233,7 @@ export async function renderKnowledgeView(ctx, params = {}) {
       if (["delete-todo", "del-working", "del-profile"].includes(kn) && !window.confirm("确定移除这条记录吗？")) return true;
       if (kn === "tab") {
         knTab = el.dataset.tab || "brief";
-        ctx.refresh();
+        draw();
       } else if (kn === "add-todo") {
         const title = document.getElementById("knTodoTitle")?.value?.trim();
         const dueHint = document.getElementById("knTodoDue")?.value?.trim() || "";
@@ -286,7 +285,7 @@ export async function renderKnowledgeView(ctx, params = {}) {
         if (!ctx.isCurrent()) return true;
         vaultQuery = query;
         vaultHits = r.result?.hits || r.result?.results || [];
-        ctx.refresh();
+        draw();
       } else if (kn === "reindex") {
         ctx.toast("正在重建知识库索引…");
         const r = await apiPost("/api/workbench/knowledge/vault/reindex", {});

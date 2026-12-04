@@ -25,9 +25,9 @@ export async function handleWorkbenchAgentsRequest(
   if (url.pathname === "/api/workbench/agents/overview" && req.method === "GET") {
     const limitRaw = Number(url.searchParams.get("limit") || 48);
     const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.round(limitRaw))) : 48;
-    const sessions = daemon.agentHub.listSessions(limit);
     const workspaces = daemon.agentHub.getWorkspaceCatalog(Math.max(limit, 96));
-    const quotas = daemon.agentHub.getQuotasSnapshot();
+    const sessions = workspaces.sessions.slice(0, limit);
+    const quotas = workspaces.quotas ?? daemon.agentHub.getQuotasSnapshot();
     const routingPolicy = daemon.routingPolicy.getPolicy();
     return jsonResponse({
       ok: true,

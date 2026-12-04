@@ -1,5 +1,5 @@
-import { apiGet, deviceStatus, escapeHtml } from "./api.js";
-import { renderOverviewView, overviewStatus, stopInlineMirror } from "./views/overview.js";
+import { getWorkbenchSummary, deviceStatus, escapeHtml } from "./api.js";
+import { renderOverviewView, overviewStatus, stopInlineMirror, cancelScreenWait } from "./views/overview.js";
 import { renderInboxView } from "./views/inbox.js";
 import { renderAgentsView } from "./views/agents.js";
 import { renderWeChatView } from "./views/wechat.js";
@@ -46,6 +46,7 @@ function renderMirrorView(ctx) {
 }
 
 function endWorkbenchViewing() {
+  cancelScreenWait();
   stopInlineMirror();
   // Keep the mirror page ready for a new, explicit start when the window reopens.
   const frame = document.getElementById("workbenchMirror");
@@ -167,28 +168,22 @@ function closeCmd() {
 async function refreshSidebarStatus() {
   const seq = ++statusSeq;
   try {
-    const [inboxRes, diagRes] = await Promise.all([
-      apiGet("/api/inbox?limit=40").catch(() => null),
-      apiGet("/api/workbench/diagnostics").catch(() => null),
-    ]);
+    const { diagnostics, unread } = await getWorkbenchSummary();
     if (seq !== statusSeq) return;
-    const diagnostics = diagRes?.diagnostics;
-    const { tier, online, label, phone, battery } = deviceStatus(inboxRes, diagnostics);
+    const { tier, online, label, phone, battery } = deviceStatus(null, diagnostics);
     document.getElementById("connDot").className = "status-dot " + (!online ? "offline" : tier === "WAN_WEBRTC" ? "warn" : "online");
     document.getElementById("connLabel").textContent = label;
     document.getElementById("miniPhoneText").textContent = phone?.deviceModel ? `${phone.deviceModel} ${battery}` : label;
     const cards = document.getElementById("ovStatus");
-    if (cards) cards.innerHTML = overviewStatus(inboxRes, diagnostics);
+    if (cards) cards.innerHTML = overviewStatus(null, diagnostics);
 
-    const aw = diagRes?.diagnostics?.stayAwake;
+    const aw = diagnostics?.stayAwake;
     const miniAwake = document.getElementById("miniAwakeText");
     if (aw) {
       miniAwake.textContent = aw.policy === "auto_away" ? "智能离席" : aw.policy === "always" ? "常开" : "关闭";
     }
 
     if (!aw) document.getElementById("miniAwakeText").textContent = "未知";
-    if (!inboxRes) return;
-    const unread = (inboxRes?.items || []).filter((i) => !i.processed).length;
     const badge = document.getElementById("inboxUnreadBadge");
     badge.title = "最近 40 条中的未处理数";
     if (unread > 0) {
@@ -197,10 +192,19 @@ async function refreshSidebarStatus() {
     } else {
       badge.classList.add("hidden");
     }
-  } catch {}
+  } catch {
+    if (seq !== statusSeq) return;
+    document.getElementById("connDot").className = "status-dot offline";
+    document.getElementById("connLabel").textContent = "状态读取失败";
+    document.getElementById("miniPhoneText").textContent = "状态未知";
+    document.getElementById("miniAwakeText").textContent = "未知";
+    const cards = document.getElementById("ovStatus");
+    if (cards) cards.innerHTML = overviewStatus(null, null);
+  }
 }
 
 async function renderCurrentRoute() {
+  cancelScreenWait();
   const seq = ++renderSeq;
   const meta = ROUTES[currentRoute] || ROUTES.overview;
   document.getElementById("pageTitle").textContent = meta.title;
@@ -212,6 +216,7 @@ async function renderCurrentRoute() {
 
   const container = document.getElementById("viewContainer");
   container.classList.toggle("mirror-page", currentRoute === "mirror");
+  container.innerHTML = '<div class="empty-state" role="status">正在加载…</div>';
   activeViewClickHandler = null;
   inboxObserver?.disconnect();
 
@@ -314,6 +319,7 @@ document.addEventListener("click", async (e) => {
 
   const action = target.dataset.action;
   if (action === "nav") {
+    if (target.dataset.route === currentRoute && !target.dataset.group && activeViewClickHandler) return;
     navigate(target.dataset.route || "overview", target.dataset.group ? { group: target.dataset.group } : {});
     return;
   }
@@ -395,7 +401,10 @@ window.omsDeactivate = endWorkbenchViewing;
 window.addEventListener("pagehide", endWorkbenchViewing);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) endWorkbenchViewing();
-  else if (currentRoute === "inbox") observeInbox(document.getElementById("viewContainer"));
+  else {
+    refreshSidebarStatus();
+    if (currentRoute === "inbox") observeInbox(document.getElementById("viewContainer"));
+  }
 });
 
 window.addEventListener("hashchange", () => {
@@ -418,4 +427,4 @@ currentRoute = init.route;
 currentParams = init.params;
 renderCurrentRoute();
 refreshSidebarStatus();
-setInterval(refreshSidebarStatus, 10000);
+setInterval(() => { if (!document.hidden) refreshSidebarStatus(); }, 10000);

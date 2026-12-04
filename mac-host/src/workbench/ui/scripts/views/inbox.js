@@ -90,7 +90,7 @@ function renderItemCard(item) {
           ? `<div class="thumb-grid">${images
               .map((f) => {
                 const src = attachmentUrl(item, f);
-                return `<img class="thumb-img" src="${src}" alt="${escapeHtml(f.fileName)}" data-action="lightbox" data-src="${src}" />`;
+                return `<img class="thumb-img" loading="lazy" decoding="async" src="${src}" alt="${escapeHtml(f.fileName)}" data-action="lightbox" data-src="${src}" />`;
               })
               .join("")}</div>`
           : ""
@@ -117,7 +117,7 @@ function renderItemCard(item) {
 }
 
 export async function renderInboxView(ctx, params = {}) {
-  const res = await apiGet(`/api/inbox?limit=${state.limit}`);
+  const res = await apiGet(`/api/inbox?limit=${state.limit}&itemsOnly=1`);
   if (!ctx.isCurrent()) return;
   state.items = Array.isArray(res.items) ? res.items : [];
   if (params.item) {

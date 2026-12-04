@@ -237,6 +237,10 @@ function renderRoutingTab(policy) {
 
 export async function renderAgentsView(ctx) {
   const data = await apiGet("/api/workbench/agents/overview");
+  drawAgents(ctx, data);
+}
+
+function drawAgents(ctx, data) {
   if (!ctx.isCurrent()) return;
 
   const html = `
@@ -256,7 +260,7 @@ export async function renderAgentsView(ctx) {
   ctx.setContent(html);
   document.getElementById("agWorkspaceFilter")?.addEventListener("change", (event) => {
     workspaceFilter = event.target.value;
-    ctx.refresh();
+    drawAgents(ctx, data);
   });
 
   ctx.bindClickHandler(async (el) => {
@@ -265,10 +269,10 @@ export async function renderAgentsView(ctx) {
     try {
       if (ag === "subtab") {
         subTab = el.dataset.sub || "sessions";
-        ctx.refresh();
+        drawAgents(ctx, data);
       } else if (ag === "filter") {
         backendFilter = el.dataset.backend || "all";
-        ctx.refresh();
+        drawAgents(ctx, data);
       } else if (ag === "reconcile") {
         const r = await apiPost("/api/workbench/agents/action", { action: "reconcile_visibility" });
         ctx.toast(r.ok ? `已修复桌面可见性（Codex ${r.result?.repairedCodex || 0} / AGY ${r.result?.repairedAgy || 0}）` : r.error || "修复失败", !r.ok);

@@ -15,6 +15,27 @@ export async function handleWorkbenchSettingsRequest(
   req: Request,
   url: URL
 ): Promise<Response | null> {
+  if (url.pathname === "/api/workbench/diagnostics/phone-screen" && req.method === "GET") {
+    const route = daemon.session.getActivePhoneRoute();
+    if (!route) return jsonResponse({ ok: false, error: "手机未连接，未发送指令" }, 409);
+    try {
+      // Older Android clients return the full snapshot. Never fall back to a cached reading.
+      const call = daemon.session.bindPhoneSession();
+      const state = await call("sys.getStatus", { screenOnly: true }, 4000);
+      call.assertCurrent();
+      if (state?.ok === false || typeof state?.screenLocked !== "boolean" || typeof state?.screenInteractive !== "boolean") {
+        return jsonResponse({ ok: false, error: "手机未返回完整屏幕状态，未发送指令" }, 409);
+      }
+      return jsonResponse({ ok: true, route, locked: state.screenLocked, interactive: state.screenInteractive });
+    } catch {
+      return jsonResponse({ ok: false, error: "无法实时确认手机屏幕状态，未发送指令" }, 409);
+    }
+  }
+
+  if (url.pathname === "/api/workbench/diagnostics/summary" && req.method === "GET") {
+    return jsonResponse({ ok: true, ...daemon.getWorkbenchSummary() });
+  }
+
   if (url.pathname === "/api/workbench/settings" && req.method === "GET") {
     return jsonResponse({
       ok: true,
