@@ -45,7 +45,7 @@ test("23 workbench controls dispatch exactly once through the production dashboa
     inbox: { queryLatest: () => [item] }, getHostPreferences: () => ({}), getMirrorStatus: () => ({}),
     switchAirpodsToMac() { calls.push(["mac"]); return {ok:true}; },
     switchAirpodsToPhone() { calls.push(["phone"]); return {ok:true}; },
-    copyTextToMacClipboard() {},
+    copyTextToMacClipboard() { return true; },
     handleIpcAction(action, params) {
       if (action === "phone_presence_status") return {};
       calls.push([action, params]);
@@ -102,4 +102,57 @@ test("23 workbench controls dispatch exactly once through the production dashboa
     if (originalWindow === undefined) delete globalThis.window;
     else globalThis.window = originalWindow;
   }
+});
+
+test("clipboard success requires the Mac write to complete", async () => {
+  const url = new URL("http://127.0.0.1/api/inbox/action");
+  for (const action of ["copy_mac_clipboard", "get_phone_clipboard"]) {
+    const request = new Request(url, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, text: "sample" }),
+    });
+    const response = await handleDashboardHttpRequest({
+      handleIpcAction: async () => ({ text: "sample" }),
+      copyTextToMacClipboard: async () => false,
+    }, request, url);
+    expect((await response.json()).ok).toBe(false);
+  }
+});
+
+test("knowledge uses actual brief, commitment and mixed vault hit shapes", async () => {
+  const { renderKnowledgeView } = await import("../src/workbench/ui/scripts/views/knowledge.js");
+  const fired = [];
+  let html, click, drawer;
+  const ctx = {
+    isCurrent: () => true,
+    setContent(s) { html = s; },
+    bindClickHandler(handler) { click = handler; },
+    openDrawer(_title, _path, body) { drawer = body; return () => true; },
+    navigate(...args) { fired.push(args); },
+  };
+  globalThis.fetch = async path => {
+    const url = new URL(path, "http://127.0.0.1");
+    if (url.pathname.endsWith("/overview")) return Response.json({
+      ok:true, brief:{nudges:[{title:"阅读提醒"}]}, commitments:[{id:"a",status:"done",title:"完成"}],
+    });
+    if (url.pathname.endsWith("/search")) return Response.json({ok:true,result:{hits:[
+      {source:"vault",pathOrRef:"demo.md",title:"文档"},
+      {source:"chisu",pathOrRef:"chisu:article:5",articleId:5,title:"文章"},
+      {source:"mobile_chat",pathOrRef:"thread:7",title:"对话"},
+    ]}});
+    if (url.searchParams.get("path") === "demo.md") return Response.json({ok:true,doc:{markdown:"正文内容"}});
+    throw new Error("Unexpected request");
+  };
+  await renderKnowledgeView(ctx);
+  expect(html).toContain("阅读提醒");
+  expect(html).toContain("0 待完成");
+  expect(html).toContain('checked data-kn="toggle-todo"');
+  await renderKnowledgeView(ctx, {search:"demo"});
+  expect(html).toContain('data-path="demo.md"');
+  expect(html).not.toContain('data-path="thread:7"');
+  expect(html).toContain('data-kn="open-article"');
+  await click({dataset:{kn:"open-vault-doc",path:"demo.md"}});
+  expect(drawer).toContain("正文内容");
+  await click({dataset:{kn:"open-article",id:"5"}});
+  expect(fired).toEqual([["wechat",{article:"5"}]]);
 });

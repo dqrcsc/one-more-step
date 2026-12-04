@@ -5,8 +5,17 @@ let knTab = "brief";
 let vaultHits = [];
 let vaultQuery = "";
 
-export async function renderKnowledgeView(ctx) {
+export async function renderKnowledgeView(ctx, params = {}) {
   const data = await apiGet("/api/workbench/knowledge/overview");
+  if (!ctx.isCurrent()) return;
+  if (params.search) {
+    const result = await apiGet(`/api/workbench/knowledge/vault/search?q=${encodeURIComponent(params.search)}&limit=20`);
+    if (!ctx.isCurrent()) return;
+    knTab = "vault";
+    vaultQuery = params.search;
+    vaultHits = result.result?.hits || [];
+    delete params.search;
+  }
   const brief = data.brief || {};
   const commitments = Array.isArray(data.commitments) ? data.commitments : [];
   const profileEntries = data.memoryCenter?.profileEntries || [];
@@ -152,16 +161,19 @@ export async function renderKnowledgeView(ctx) {
         ${
           vaultHits.length
             ? vaultHits
-                .map(
-                  (h) => `
-              <div class="list-item selectable" data-kn="open-vault-doc" data-path="${escapeHtml(h.relPath || h.path || "")}">
-                <div style="font-weight:600;">${escapeHtml(h.title || h.relPath)}</div>
-                <div class="muted mono" style="font-size:11.5px;margin:2px 0 6px;">${escapeHtml(h.relPath || "")}</div>
-                <div style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(String(h.snippet || h.excerpt || "").slice(0, 240))}</div>
-              </div>`
-                )
+                .map((hit) => {
+                  const path = hit.source === "vault" ? hit.pathOrRef : hit.relPath;
+                  const action = path ? `data-kn="open-vault-doc" data-path="${escapeHtml(path)}"`
+                    : hit.articleId ? `data-kn="open-article" data-id="${escapeHtml(hit.articleId)}"` : "";
+                  return `
+                    <div class="list-item ${action ? "selectable" : ""}" ${action}>
+                      <div style="font-weight:600;">${escapeHtml(hit.title || hit.pathOrRef)}</div>
+                      <div class="muted mono" style="font-size:11.5px;margin:2px 0 6px;">${escapeHtml(path || hit.category || hit.source)}${action ? "" : " · 仅摘要"}</div>
+                      <div style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(String(hit.snippet || "").slice(0, 240))}</div>
+                    </div>`;
+                })
                 .join("")
-            : `<div class="empty-state">输入关键词开始检索个人知识库</div>`
+            : `<div class="empty-state">${vaultQuery ? "未找到匹配笔记" : "输入关键词开始检索个人知识库"}</div>`
         }
       </div>
     </div>
@@ -269,19 +281,24 @@ export async function renderKnowledgeView(ctx) {
         ctx.toast("工作记忆已移除");
         ctx.refresh();
       } else if (kn === "search-vault") {
-        vaultQuery = document.getElementById("knVaultQuery")?.value?.trim() || "";
-        const r = await apiGet(`/api/workbench/knowledge/vault/search?q=${encodeURIComponent(vaultQuery)}&limit=20`);
+        const query = document.getElementById("knVaultQuery")?.value?.trim() || "";
+        const r = await apiGet(`/api/workbench/knowledge/vault/search?q=${encodeURIComponent(query)}&limit=20`);
+        if (!ctx.isCurrent()) return true;
+        vaultQuery = query;
         vaultHits = r.result?.hits || r.result?.results || [];
         ctx.refresh();
       } else if (kn === "reindex") {
         ctx.toast("正在重建知识库索引…");
         const r = await apiPost("/api/workbench/knowledge/vault/reindex", {});
         ctx.toast(r.ok ? `索引更新完成（${r.stats?.indexedFiles || 0} 篇文档）` : r.error || "索引失败", !r.ok);
+      } else if (kn === "open-article") {
+        ctx.navigate("wechat", { article: el.dataset.id });
       } else if (kn === "open-vault-doc") {
         const docPath = el.dataset.path;
         if (!docPath) return true;
-        ctx.openDrawer("知识库文档", docPath, `<div class="loading-state">正在读取文档…</div>`);
+        const drawerActive = ctx.openDrawer("知识库文档", docPath, `<div class="loading-state">正在读取文档…</div>`);
         const r = await apiGet(`/api/workbench/knowledge/vault/doc?path=${encodeURIComponent(docPath)}`);
+        if (!drawerActive?.()) return true;
         if (!r.ok) {
           ctx.openDrawer("知识库文档", docPath, `<div class="empty-state">${escapeHtml(r.error || "读取失败")}</div>`);
           return true;

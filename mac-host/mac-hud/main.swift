@@ -716,7 +716,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         case "WAN_WEBRTC": tierText = "远程跨网在线"
         default: tierText = "离线待机"
         }
-        btn.toolTip = "青简·咫尺 — \(tierText)（左键查看最近投递，右键更多操作）"
+        btn.toolTip = "青简·咫尺 — \(tierText)（左键开关工作台，右键选择收件箱或镜像）"
     }
 
     @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
@@ -1158,6 +1158,10 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win === workbenchWindow {
+            deactivateWorkbench()
+            return
+        }
         guard let win = notification.object as? NSWindow, win === detailPanel else { return }
         closeImagePreview()
         destroyMirrorView()
@@ -1893,6 +1897,13 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "omsReadItem" {
+            guard message.webView === workbenchWebView, message.frameInfo.isMainFrame,
+                  workbenchWindow?.isVisible == true, workbenchWindow?.isMiniaturized == false,
+                  let itemId = message.body as? String, unreadItemIds.contains(itemId) else { return }
+            markItemReadLocally(itemId)
+            return
+        }
         guard message.name == "omsImagePreview",
               message.webView === wxReaderWebView,
               let payload = message.body as? [String: String],
@@ -2187,6 +2198,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         win.contentView = root
 
         let config = WKWebViewConfiguration()
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "omsReadItem")
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
@@ -2222,23 +2234,31 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func toggleWorkbenchWindow() {
         if let win = workbenchWindow, win.isVisible && win.isKeyWindow {
+            deactivateWorkbench()
             win.orderOut(nil)
             return
         }
-        openWorkbenchWindow(route: "overview")
+        openWorkbenchWindow()
     }
 
-    private func openWorkbenchWindow(route: String = "overview") {
+    private func deactivateWorkbench() {
+        workbenchWebView?.evaluateJavaScript("window.omsDeactivate?.()", completionHandler: nil)
+    }
+
+    private func openWorkbenchWindow(route: String? = nil) {
         guard let baseURL = validatedDashboardURL() else {
             openDetailPanel(selectingItemId: items.first?.itemId)
             return
         }
         buildWorkbenchWindow()
         guard let win = workbenchWindow, let web = workbenchWebView else { return }
-        let safeRoute = ["overview", "inbox", "agents", "wechat", "knowledge", "settings"].contains(route) ? route : "overview"
+        let requested = route ?? web.url?.fragment?.components(separatedBy: "?").first ?? "overview"
+        let safeRoute = ["overview", "inbox", "agents", "wechat", "knowledge", "flow", "settings"].contains(requested) ? requested : "overview"
 
         if workbenchLoadedBaseURL == baseURL, web.url != nil {
-            web.evaluateJavaScript("window.omsNavigate && window.omsNavigate('\(safeRoute)')", completionHandler: nil)
+            if route != nil {
+                web.evaluateJavaScript("window.omsNavigate && window.omsNavigate('\(safeRoute)')", completionHandler: nil)
+            }
         } else {
             var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
             comps?.queryItems = [URLQueryItem(name: "embed", value: "hud")]
@@ -2249,12 +2269,13 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
         }
         NSApp.activate(ignoringOtherApps: true)
+        if win.isMiniaturized { win.deminiaturize(nil) }
         win.makeKeyAndOrderFront(nil)
-        clearUnreadBadges()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if sender === workbenchWindow {
+            deactivateWorkbench()
             sender.orderOut(nil)
             return false
         }
@@ -2325,6 +2346,11 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 return
             }
             let sameOrigin = url.scheme == "http" && url.host == "127.0.0.1" && url.port == workbenchLoadedBaseURL?.port
+            if navigationAction.targetFrame?.isMainFrame == false {
+                let allowed = sameOrigin && ((url.path == "/mirror" && url.query == "hud=1") || url.path == "/api/inbox/file")
+                decisionHandler(allowed ? .allow : .cancel)
+                return
+            }
             if sameOrigin && navigationAction.targetFrame?.isMainFrame == true {
                 decisionHandler(.allow)
                 return
@@ -2365,23 +2391,61 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         if !allowed { mirrorPageFailed(webView, message: "镜像页面加载失败，请确认 Mac 服务后重新加载") }
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === workbenchWebView { workbenchStatusBanner?.isHidden = true }
+    }
+
+    private func workbenchFailed(_ message: String) {
+        workbenchLoadedBaseURL = nil
+        workbenchStatusBanner?.stringValue = message + "，请从菜单栏重新打开工作台"
+        workbenchStatusBanner?.isHidden = false
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        guard webView === workbenchWebView, frame.isMainFrame, let win = workbenchWindow,
+              win.isVisible, win.attachedSheet == nil else { completionHandler(false); return }
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: "确认")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: win) { completionHandler($0 == .alertFirstButtonReturn) }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        guard webView === workbenchWebView, frame.isMainFrame, let win = workbenchWindow,
+              win.isVisible, win.attachedSheet == nil else { completionHandler(nil); return }
+        let alert = NSAlert()
+        alert.messageText = prompt
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.stringValue = defaultText ?? ""
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "确认")
+        alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: win) { response in
+            completionHandler(response == .alertFirstButtonReturn ? field.stringValue : nil)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         if webView === workbenchWebView {
-            workbenchStatusBanner?.stringValue = "无法连接 OMS 工作台，请确认 Mac 服务已启动"
-            workbenchStatusBanner?.isHidden = false
+            workbenchFailed("无法连接 OMS 工作台")
             return
         }
         mirrorPageFailed(webView, message: "无法连接本机镜像页面，请重新加载")
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if webView === workbenchWebView { return }
+        if webView === workbenchWebView { workbenchFailed("工作台加载中断"); return }
         mirrorPageFailed(webView, message: "镜像页面加载中断，请重新加载")
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         if webView === workbenchWebView {
-            workbenchLoadedBaseURL = nil
+            workbenchFailed("工作台页面已退出")
             return
         }
         mirrorPageFailed(webView, message: "镜像页面已退出，请重新加载后手动开始")

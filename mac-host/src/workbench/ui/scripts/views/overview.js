@@ -1,6 +1,17 @@
 import { apiGet, apiPost, deviceStatus, callInboxAction, escapeHtml } from "../api.js";
 
-let inlineMirrorOpen = false;
+export function stopInlineMirror() {
+  const box = document.getElementById("overviewMirrorBox");
+  if (!box) return;
+  const frame = box.querySelector("iframe");
+  if (frame) {
+    try { frame.contentWindow?.hostDeactivate?.(); } catch {}
+    frame.remove();
+  }
+  box.classList.add("hidden");
+  document.querySelector('[data-ov="toggle-mirror"]').textContent = "展开实时同屏";
+}
+
 let draftTitle = "";
 let draftText = "";
 
@@ -59,39 +70,39 @@ export async function renderOverviewView(ctx) {
           <div class="btn-group">
             <button class="btn btn-sm" data-ov="airpods-mac">耳机切到 Mac</button>
             <button class="btn btn-secondary btn-sm" data-ov="airpods-phone">耳机切到手机</button>
-            <button class="btn btn-secondary btn-sm" data-ov="toggle-mirror">${inlineMirrorOpen ? "收起同屏" : "展开实时同屏"}</button>
+            <button class="btn btn-secondary btn-sm" data-ov="toggle-mirror">展开实时同屏</button>
             <a class="btn btn-secondary btn-sm" href="/mirror" target="_blank" rel="noopener">独立同屏窗</a>
           </div>
         </div>
 
-        <div id="overviewMirrorBox" class="${inlineMirrorOpen ? "" : "hidden"}" style="margin-bottom:14px;">
-          <iframe class="mirror-frame" src="${inlineMirrorOpen ? "/mirror?embed=1" : "about:blank"}"></iframe>
-        </div>
+        <div id="overviewMirrorBox" class="hidden" style="margin-bottom:14px;"></div>
 
         <div class="btn-group" style="margin-bottom:10px;">
           <button class="btn btn-secondary btn-sm" data-ov="ctrl" data-ctrl-action="refresh">刷新手机状态</button>
           <button class="btn btn-secondary btn-sm" data-ov="screenshot">立即截屏回传</button>
           <button class="btn btn-secondary btn-sm" data-ov="pull-clip">读手机剪贴板</button>
           <button class="btn btn-secondary btn-sm" data-ov="find-phone">响铃找手机</button>
-          <button class="btn btn-secondary btn-sm" data-ov="ota">推送 APK 升级</button>
           <button class="btn btn-secondary btn-sm" data-ov="speak">语音播报</button>
           <button class="btn btn-secondary btn-sm" data-ov="open-url">手机开网址</button>
         </div>
 
-        <div class="btn-group">
-          <span class="muted" style="font-size:12px;">快捷操控：</span>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="system_action" data-target="home">桌面</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="system_action" data-target="back">返回</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="system_action" data-target="recents">多任务</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="system_action" data-target="lock_screen">锁屏</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="set_volume" data-dir="down">音量 -</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="set_volume" data-dir="up">音量 +</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="set_volume" data-dir="mute">静音</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="launch_app" data-app="wechat">微信</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="launch_app" data-app="lark">飞书</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="launch_app" data-app="camera">相机</button>
-          <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="launch_app" data-app="settings">设置</button>
-        </div>
+        <details class="extra-controls">
+          <summary>更多操作 · 系统导航、音量、启动应用与升级</summary>
+          <div class="btn-group">
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="system_action" data-target="home">桌面</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="system_action" data-target="back">返回</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="system_action" data-target="recents">多任务</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="system_action" data-target="lock_screen">锁屏</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="set_volume" data-dir="down">音量 -</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="set_volume" data-dir="up">音量 +</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="set_volume" data-dir="mute">静音</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="launch_app" data-app="wechat">微信</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="launch_app" data-app="lark">飞书</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="launch_app" data-app="camera">相机</button>
+            <button class="btn btn-ghost btn-sm" data-ov="ctrl" data-ctrl-action="launch_app" data-app="settings">设置</button>
+            <button class="btn btn-secondary btn-sm" data-ov="ota">推送 APK 升级</button>
+          </div>
+        </details>
       </div>
 
       <div class="grid-2">
@@ -119,7 +130,7 @@ export async function renderOverviewView(ctx) {
               <div class="card-title">快捷拨号与常用入口</div>
               <div class="card-desc">在「设置与诊断 → 手机辅助」中维护常用联系人</div>
             </div>
-            <button class="btn btn-ghost btn-sm" data-action="nav" data-route="settings">管理联系人</button>
+            <button class="btn btn-ghost btn-sm" data-action="nav" data-route="settings" data-group="phone">管理联系人</button>
           </div>
           ${
             contactEntries.length
@@ -136,7 +147,7 @@ export async function renderOverviewView(ctx) {
                   </div>`
                   )
                   .join("")}</div>`
-              : `<div class="empty-state" style="padding:20px 10px;">暂未配置快捷联系人，点击右上角「管理联系人」添加</div>`
+              : `<div class="empty-state" style="padding:20px 10px;">${settingsRes.ok ? "暂未配置快捷联系人，点击右上角「管理联系人」添加" : "联系人读取失败，请刷新重试"}</div>`
           }
         </div>
       </div>
@@ -156,14 +167,20 @@ export async function renderOverviewView(ctx) {
       if (ov === "airpods-mac") {
         const r = await callInboxAction({ action: "airpods_switch_mac" });
         ctx.toast(r.ok ? "AirPods 已切换到 Mac" : r.error || "切换失败", !r.ok);
-        ctx.refresh();
+        ctx.refreshStatus?.();
       } else if (ov === "airpods-phone") {
         const r = await callInboxAction({ action: "airpods_switch_phone" });
         ctx.toast(r.ok ? "AirPods 已切换到手机" : r.error || "切换失败", !r.ok);
-        ctx.refresh();
+        ctx.refreshStatus?.();
       } else if (ov === "toggle-mirror") {
-        inlineMirrorOpen = !inlineMirrorOpen;
-        ctx.refresh();
+        const box = document.getElementById("overviewMirrorBox");
+        if (box.querySelector("iframe")) {
+          stopInlineMirror();
+        } else {
+          box.innerHTML = '<iframe class="mirror-frame" title="手机镜像" src="/mirror?hud=1"></iframe>';
+          box.classList.remove("hidden");
+          el.textContent = "收起同屏";
+        }
       } else if (ov === "ctrl") {
         const ctrlAction = el.dataset.ctrlAction;
         const payload = { action: ctrlAction };
@@ -175,7 +192,7 @@ export async function renderOverviewView(ctx) {
         if (el.dataset.app) payload.packageOrAlias = el.dataset.app;
         const r = await phoneControl(payload);
         ctx.toast(r.result?.hint || (ctrlAction === "refresh" ? "已更新手机状态" : "指令已执行"));
-        if (ctrlAction === "refresh") ctx.refresh();
+        if (ctrlAction === "refresh") ctx.refreshStatus?.();
       } else if (ov === "screenshot") {
         ctx.toast("正在请求手机截屏…");
         const r = await phoneControl({ action: "take_screenshot", saveToInbox: true });
@@ -188,6 +205,7 @@ export async function renderOverviewView(ctx) {
         const r = await phoneControl({ action: "find_phone" });
         ctx.toast(r.ok ? "已触发手机响铃" : r.error || "操作失败", !r.ok);
       } else if (ov === "ota") {
+        if (!window.confirm("在手机上启动 APK 更新检查？安装仍需手机确认。")) return true;
         const r = await callInboxAction({ action: "ota_update" });
         ctx.toast(r.result?.message || "已请求升级，请在手机确认");
       } else if (ov === "speak") {

@@ -561,7 +561,7 @@
   cursor: pointer;
 }
 
-.cmd-row:hover { background: var(--accent-soft); color: var(--accent); }
+.cmd-row.selected, .cmd-row:hover { background: var(--accent-soft); color: var(--accent); }
 
 .lightbox-wrap {
   position: relative;
@@ -632,4 +632,20 @@
   border: 1px solid var(--border-subtle);
   cursor: zoom-in;
   object-fit: cover;
+}
+
+.extra-controls summary, .list-item summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.extra-controls[open] summary { margin-bottom: 8px; }
+.btn[aria-busy="true"] { opacity: .6; cursor: progress; }
+.view-stack .card-header { flex-wrap: wrap; }
+.view-stack .card, .view-stack .list-item { min-width: 0; overflow-wrap: anywhere; }
+.view-stack .grid-2 > *, .view-stack .split-pane > * { min-width: 0; }
+@media (max-width: 1100px) {
+  .settings-layout { grid-template-columns: 1fr; }
+  .view-stack .grid-2 { grid-template-columns: 1fr; }
 }

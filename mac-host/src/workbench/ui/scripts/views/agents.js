@@ -287,8 +287,9 @@ export async function renderAgentsView(ctx) {
       } else if (ag === "open-session") {
         const backend = el.dataset.backend;
         const sessionId = el.dataset.sessionId;
-        ctx.openDrawer("会话详情与 Git Diff", `${backend} · ${sessionId}`, `<div class="loading-state">正在加载会话详情…</div>`);
+        const drawerActive = ctx.openDrawer("会话详情与 Git Diff", `${backend} · ${sessionId}`, `<div class="loading-state">正在加载会话详情…</div>`);
         const r = await apiGet(`/api/workbench/agents/session?backend=${encodeURIComponent(backend)}&id=${encodeURIComponent(sessionId)}`);
+        if (!drawerActive?.()) return true;
         if (!r.ok) {
           ctx.openDrawer("会话详情", sessionId, `<div class="empty-state">${escapeHtml(r.error || "加载失败")}</div>`);
           return true;

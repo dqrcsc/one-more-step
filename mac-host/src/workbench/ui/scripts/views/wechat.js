@@ -86,7 +86,7 @@ export async function renderWeChatView(ctx, params = {}) {
               (a) => `
             <div class="list-item selectable ${wxState.selectedArticleId === a.id ? "selected" : ""}" data-wx="select-article" data-id="${a.id}">
               <div style="font-weight:600;font-size:13px;line-height:1.4;">${escapeHtml(a.title || "未命名文章")}</div>
-              <div class="muted" style="font-size:11.5px;margin-top:4px;">${escapeHtml(a.source || a.accountName || "公众号")} · ${escapeHtml(a.createdAt || a.created_at || "")}</div>
+              <div class="muted" style="font-size:11.5px;margin-top:4px;">${escapeHtml(a.author || a.source || "公众号")} · ${escapeHtml(a.createdAt || a.created_at || "")}</div>
             </div>`
             )
             .join("") || `<div class="empty-state">暂无文章</div>`
@@ -123,7 +123,7 @@ export async function renderWeChatView(ctx, params = {}) {
             <div class="card-header">
               <div>
                 <div class="card-title">${escapeHtml(articleTitle)}</div>
-                <div class="card-desc">${escapeHtml(wxState.articleDetail?.article?.source || "")}</div>
+                <div class="card-desc">${escapeHtml(wxState.articleDetail?.article?.author || "")}</div>
               </div>
               <div class="btn-group">
                 ${docText ? `<button class="btn btn-sm" data-wx="push-phone">推到手机朗读</button>` : ""}
@@ -221,6 +221,7 @@ export async function renderWeChatView(ctx, params = {}) {
         ctx.toast("正在提交抓取分析…");
         const r = await apiPost("/api/ingest", { url });
         ctx.toast(r.ok ? "已提交尺素抓取任务" : r.error || "抓取失败", !r.ok);
+        if (!ctx.isCurrent()) return true;
         document.getElementById("wxIngestUrl").value = "";
         ctx.refresh();
       }

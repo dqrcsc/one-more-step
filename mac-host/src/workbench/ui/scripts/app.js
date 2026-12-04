@@ -1,5 +1,5 @@
 import { apiGet, deviceStatus, escapeHtml } from "./api.js";
-import { renderOverviewView, overviewStatus } from "./views/overview.js";
+import { renderOverviewView, overviewStatus, stopInlineMirror } from "./views/overview.js";
 import { renderInboxView } from "./views/inbox.js";
 import { renderAgentsView } from "./views/agents.js";
 import { renderWeChatView } from "./views/wechat.js";
@@ -34,6 +34,26 @@ let currentRoute = "overview";
 let currentParams = {};
 let activeViewClickHandler = null;
 let renderSeq = 0;
+let drawerSeq = 0;
+let cmdFocus = null;
+let selectedCommand = 0;
+let statusSeq = 0;
+let inboxObserver;
+
+function observeInbox(container) {
+  const bridge = window.webkit?.messageHandlers?.omsReadItem;
+  if (!bridge) return;
+  inboxObserver?.disconnect();
+  inboxObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting && entry.target.isConnected && document.visibilityState === "visible") {
+        bridge.postMessage(entry.target.dataset.itemId);
+        inboxObserver.unobserve(entry.target);
+      }
+    }
+  }, { root: container });
+  container.querySelectorAll("article[data-item-id]").forEach((item) => inboxObserver.observe(item));
+}
 
 function toast(msg, isError = false) {
   const host = document.getElementById("toastHost");
@@ -54,6 +74,7 @@ function openDrawer(title, subtitle, bodyHtml) {
 }
 
 function closeDrawer() {
+  drawerSeq++;
   document.getElementById("drawerBackdrop").classList.add("hidden");
   document.getElementById("detailDrawer").classList.add("hidden");
 }
@@ -92,6 +113,7 @@ function renderCmdList(query = "") {
   const q = query.trim().toLowerCase();
   const list = document.getElementById("cmdList");
   const matches = COMMANDS.filter((c) => !q || c.label.toLowerCase().includes(q));
+  if (q) matches.push({ label: `在知识库搜索「${query.trim()}」`, search: query.trim() });
   list.innerHTML = matches
     .map(
       (c, i) =>
@@ -99,26 +121,40 @@ function renderCmdList(query = "") {
     )
     .join("");
   list.dataset.matches = JSON.stringify(matches);
+  selectCommand(0);
+}
+
+function selectCommand(index) {
+  const rows = document.querySelectorAll("#cmdList .cmd-row");
+  if (!rows.length) return;
+  selectedCommand = (index + rows.length) % rows.length;
+  rows.forEach((row, i) => row.classList.toggle("selected", i === selectedCommand));
+  rows[selectedCommand].scrollIntoView({ block: "nearest" });
 }
 
 function openCmd() {
+  cmdFocus = document.activeElement;
   document.getElementById("cmdBackdrop").classList.remove("hidden");
   const input = document.getElementById("cmdInput");
   input.value = "";
   renderCmdList("");
-  setTimeout(() => input.focus(), 20);
+  input.focus();
 }
 
 function closeCmd() {
   document.getElementById("cmdBackdrop").classList.add("hidden");
+  cmdFocus?.focus();
+  cmdFocus = null;
 }
 
 async function refreshSidebarStatus() {
+  const seq = ++statusSeq;
   try {
     const [inboxRes, diagRes] = await Promise.all([
       apiGet("/api/inbox?limit=40").catch(() => null),
       apiGet("/api/workbench/diagnostics").catch(() => null),
     ]);
+    if (seq !== statusSeq) return;
     const diagnostics = diagRes?.diagnostics;
     const { tier, online, label, phone, battery } = deviceStatus(inboxRes, diagnostics);
     document.getElementById("connDot").className = "status-dot " + (!online ? "offline" : tier === "WAN_WEBRTC" ? "warn" : "online");
@@ -159,6 +195,7 @@ async function renderCurrentRoute() {
 
   const container = document.getElementById("viewContainer");
   activeViewClickHandler = null;
+  inboxObserver?.disconnect();
 
   const ctx = {
     container,
@@ -171,8 +208,15 @@ async function renderCurrentRoute() {
       activeViewClickHandler = fn;
     },
     toast,
-    openDrawer,
-    closeDrawer,
+    openDrawer(...args) {
+      if (seq !== renderSeq) return;
+      const id = ++drawerSeq;
+      openDrawer(...args);
+      return () => id === drawerSeq && seq === renderSeq;
+    },
+    closeDrawer() { if (seq === renderSeq) closeDrawer(); },
+    observeInbox: () => observeInbox(container),
+    refreshStatus: refreshSidebarStatus,
     openLightbox,
     isCurrent: () => seq === renderSeq,
     refresh: () => seq === renderSeq && renderCurrentRoute(),
@@ -190,9 +234,11 @@ async function renderCurrentRoute() {
 
 function navigate(route, params = {}) {
   const normalized = ROUTES[route] ? route : "overview";
+  if (currentRoute === "overview") stopInlineMirror();
+  if (currentRoute !== normalized) document.getElementById("viewContainer").scrollTop = 0;
   currentRoute = normalized;
   currentParams = params || {};
-  const qs = new URLSearchParams(currentParams).toString();
+  const qs = currentParams.search ? "" : new URLSearchParams(currentParams).toString();
   const nextHash = `#${normalized}${qs ? `?${qs}` : ""}`;
   if (window.location.hash !== nextHash) {
     window.history.replaceState(null, "", nextHash);
@@ -233,13 +279,15 @@ document.addEventListener("click", async (e) => {
   const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-kn], [data-flow], [data-st], [data-cmd-idx]");
   if (!target) return;
 
-  if (target.dataset.stopProp === "true") return;
+  if (target.dataset.stopProp === "true" || (target.id === "lightboxBackdrop" && e.target !== target)) return;
 
   if (target.dataset.cmdIdx !== undefined) {
     const matches = JSON.parse(document.getElementById("cmdList").dataset.matches || "[]");
     const cmd = matches[Number(target.dataset.cmdIdx)];
     closeCmd();
-    if (cmd?.route) navigate(cmd.route);
+    if (cmd?.search) {
+      navigate("knowledge", { search: cmd.search });
+    } else if (cmd?.route) navigate(cmd.route);
     else if (cmd?.href) window.open(cmd.href, "_blank", "noopener");
     else if (cmd?.action === "toggle-theme") cycleTheme();
     return;
@@ -247,7 +295,7 @@ document.addEventListener("click", async (e) => {
 
   const action = target.dataset.action;
   if (action === "nav") {
-    navigate(target.dataset.route || "overview");
+    navigate(target.dataset.route || "overview", target.dataset.group ? { group: target.dataset.group } : {});
     return;
   }
   if (action === "refresh-current") {
@@ -300,19 +348,40 @@ document.getElementById("cmdInput")?.addEventListener("input", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  const cmdOpen = !document.getElementById("cmdBackdrop").classList.contains("hidden");
+  if (cmdOpen && ["ArrowUp", "ArrowDown", "Enter"].includes(e.key) && e.target.id === "cmdInput") {
+    e.preventDefault();
+    if (e.key === "Enter") document.querySelector("#cmdList .selected")?.click();
+    else selectCommand(selectedCommand + (e.key === "ArrowUp" ? -1 : 1));
+    return;
+  }
+  if (e.key === "Enter" && e.target.id === "knVaultQuery") {
+    document.querySelector('[data-kn="search-vault"]')?.click();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     const open = !document.getElementById("cmdBackdrop").classList.contains("hidden");
     if (open) closeCmd();
     else openCmd();
   } else if (e.key === "Escape") {
-    closeCmd();
-    closeDrawer();
-    closeLightbox();
+    if (cmdOpen) closeCmd();
+    else if (!document.getElementById("lightboxBackdrop").classList.contains("hidden")) closeLightbox();
+    else closeDrawer();
   }
 });
 
+window.omsDeactivate = stopInlineMirror;
+window.addEventListener("pagehide", stopInlineMirror);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopInlineMirror();
+  else if (currentRoute === "inbox") observeInbox(document.getElementById("viewContainer"));
+});
+
 window.addEventListener("hashchange", () => {
+  stopInlineMirror();
+  closeDrawer();
   const { route, params } = parseInitialRoute();
   currentRoute = route;
   currentParams = params;

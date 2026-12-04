@@ -167,12 +167,14 @@ export async function renderInboxView(ctx, params = {}) {
       </div>
     `;
     ctx.setContent(html);
+    ctx.observeInbox?.();
 
     const searchInput = document.getElementById("inboxSearchInput");
     if (searchInput) {
       searchInput.addEventListener("input", (e) => {
         state.search = e.target.value;
         document.getElementById("inboxItemsList").innerHTML = results();
+        ctx.observeInbox?.();
       });
     }
   };

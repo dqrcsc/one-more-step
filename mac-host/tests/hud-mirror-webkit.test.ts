@@ -122,6 +122,52 @@ extension OmsMacHudAppDelegate {
         closeDetailPanel()
         pump(0.2)
         print("WEBKIT_MIRROR_LIFECYCLE_OK")
+
+        // Exercise the workbench's own WKNavigationDelegate, not just the standalone viewer.
+        buildWorkbenchWindow()
+        guard let wb = workbenchWebView, let win = workbenchWindow else { require(false, "Workbench missing"); return }
+        win.alphaValue = 0
+        win.orderBack(nil)
+        let dashboard = URL(string: CommandLine.arguments[2])!
+        workbenchLoadedBaseURL = dashboard
+        unreadItemIds = ["demo", "outside"]
+        wb.load(URLRequest(url: dashboard))
+        func waitFor(_ expression: String) {
+            let end = Date().addingTimeInterval(6)
+            while Date() < end {
+                if js(wb, expression) as? Bool == true { return }
+                pump(0.05)
+            }
+            require(false, "Workbench condition failed: " + expression)
+        }
+        waitFor("document.querySelector('#ovStatus')?.innerText.includes('73%')")
+        require(unreadItemIds.count == 2, "Overview cleared inbox badges")
+        _ = js(wb, "document.querySelector('[data-ov=toggle-mirror]').click()")
+        waitFor("typeof document.querySelector('#overviewMirrorBox iframe')?.contentWindow?.hostDeactivate === 'function'")
+        require(js(wb, "document.querySelector('#overviewMirrorBox iframe').contentDocument.querySelector('#mirrorTextInput').disabled") as? Bool == true, "Inline viewer started without a click")
+        _ = js(wb, "document.querySelector('#overviewMirrorBox iframe').contentDocument.querySelector('#btnStartStop').click()")
+        waitFor("document.querySelector('#overviewMirrorBox iframe').contentDocument.querySelector('canvas').width === 1")
+        win.performClose(nil)
+        pump(0.35)
+        require(!win.isVisible, "Workbench still visible")
+        win.orderBack(nil)
+        waitFor("!document.querySelector('#overviewMirrorBox iframe')")
+        _ = js(wb, "window.omsNavigate('inbox')")
+        waitFor("!!document.querySelector('#inboxSearchInput')")
+        pump(0.5)
+        // An invisible fixture may suppress IntersectionObserver. Exercise the native
+        // bridge directly when WebKit correctly considers the page hidden.
+        if js(wb, "document.hidden") as? Bool == true {
+            require(unreadItemIds.count == 2, "Hidden page marked inbox read")
+            _ = js(wb, "window.webkit.messageHandlers.omsReadItem.postMessage('demo')")
+            pump(0.15)
+        }
+        require(unreadItemIds == ["outside"], "Only visible inbox items should be marked read: \(unreadItemIds) / \(String(describing: js(wb, "document.visibilityState")))")
+        _ = js(wb, "const input = document.querySelector('#inboxSearchInput'); input.focus(); input.value = 'abc'; input.dispatchEvent(new Event('input'))")
+        require(js(wb, "document.activeElement === input && input.value === 'abc'") as? Bool == true, "Search lost focus")
+        win.performClose(nil)
+        require(wb.url?.fragment == "inbox", "Close discarded the selected page")
+        print("WEBKIT_WORKBENCH_OK")
     }
 }
 let app = NSApplication.shared
@@ -137,6 +183,12 @@ delegate.verifyMirror()
   const frame = new Uint8Array(16 + webp.length);
   const header = new DataView(frame.buffer);
   header.setUint8(0, 1); header.setUint16(2, 1); header.setUint16(4, 1); frame.set(webp, 16);
+  const daemon = {
+    getWorkbenchSettingsSnapshot: () => ({ autoSwitchAirpods: false }),
+    getDiagnosticsSnapshot: () => ({ activeTier: "LAN_WS", phoneStatus: { batteryPct: 73 } }),
+    inbox: { queryLatest: () => [{ itemId: "demo", title: "abc", files: [] }] },
+    handleIpcAction: () => ({}), getHostPreferences: () => ({}), getMirrorStatus: () => ({}),
+  };
   const server = Bun.serve({
     hostname: '127.0.0.1', port: 0,
     async fetch(req, srv) {
@@ -146,7 +198,7 @@ delegate.verifyMirror()
         if (req.headers.get('origin') !== url.origin) invalid.push('unexpected WebKit origin');
         if (srv.upgrade(req)) return;
       }
-      return await handleDashboardHttpRequest({} as any, req, url) ?? new Response('Not found', { status: 404 });
+      return await handleDashboardHttpRequest(daemon as any, req, url) ?? new Response('Not found', { status: 404 });
     },
     websocket: {
       open(ws) { opened++; ws.send(JSON.stringify({ type: 'mirror_status', status: { running: false } })); },
@@ -163,7 +215,7 @@ delegate.verifyMirror()
       close() { closed++; }
     }
   });
-  const child = spawn(binary, [`http://127.0.0.1:${server.port}/mirror?hud=1`], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(binary, [`http://127.0.0.1:${server.port}/mirror?hud=1`, `http://127.0.0.1:${server.port}/dashboard`], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', d => stdout += d); child.stderr.on('data', d => stderr += d);
   const timeout = setTimeout(() => child.kill('SIGTERM'), 30000);
@@ -172,8 +224,9 @@ delegate.verifyMirror()
     if (code !== 0) throw new Error(`WebKit fixture exited ${code}\n${stdout}\n${stderr}`);
     expect(stdout).toContain('WEBKIT_MIRROR_LIFECYCLE_OK');
     expect(invalid).toEqual([]);
-    expect(opened).toBe(1); expect(closed).toBe(1);
-    expect(starts).toBe(1); expect(inputs).toBe(1); expect(globalStops).toBe(0);
+    expect(stdout).toContain('WEBKIT_WORKBENCH_OK');
+    expect(opened).toBe(2); expect(closed).toBe(2);
+    expect(starts).toBe(2); expect(inputs).toBe(1); expect(globalStops).toBe(0);
     expect(stderr).not.toContain('Unable to simultaneously satisfy constraints');
   } finally { clearTimeout(timeout); child.kill('SIGTERM'); server.stop(true); }
 }, 80000);

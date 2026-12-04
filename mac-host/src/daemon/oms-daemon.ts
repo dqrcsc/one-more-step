@@ -1211,17 +1211,19 @@ export class OmsDaemon {
     );
   }
 
-  public copyTextToMacClipboard(text: string): void {
-    if (!text || process.env.OMS_DISABLE_OSASCRIPT === "1") return;
-    try {
-      const proc = spawn("pbcopy");
-      proc.on("error", () => {});
-      proc.stdin.on("error", () => {});
-      proc.stdin.write(text, "utf8");
-      proc.stdin.end();
-    } catch {
-      // ignore if pbcopy unavailable
-    }
+  public async copyTextToMacClipboard(text: string): Promise<boolean> {
+    if (!text || process.env.OMS_DISABLE_OSASCRIPT === "1") return false;
+    return new Promise((resolve) => {
+      try {
+        const proc = spawn("pbcopy", [], { timeout: 5000 });
+        proc.on("error", () => resolve(false));
+        proc.stdin.on("error", () => resolve(false));
+        proc.on("close", (code) => resolve(code === 0));
+        proc.stdin.end(text, "utf8");
+      } catch {
+        resolve(false);
+      }
+    });
   }
 
   public openFileOnMac(absPath: string, revealInFinder = false): { args: string[]; downgradedToReveal: boolean } {

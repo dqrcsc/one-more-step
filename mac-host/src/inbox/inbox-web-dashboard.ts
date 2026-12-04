@@ -379,8 +379,8 @@ export async function handleDashboardHttpRequest(
         }
         case "copy_mac_clipboard": {
           const text = String(body.text || "");
-          daemon.copyTextToMacClipboard(text);
-          return Response.json({ ok: true });
+          const copied = await daemon.copyTextToMacClipboard(text);
+          return copied ? Response.json({ ok: true }) : Response.json({ ok: false, error: "Mac 剪贴板写入失败" });
         }
         case "update_preferences": {
           const updated = daemon.updateHostPreferences({
@@ -444,8 +444,9 @@ export async function handleDashboardHttpRequest(
             action: "get_phone_clipboard",
             includeRecentOtp: true,
           });
-          if (res?.text && body.copyToMac !== false) {
-            daemon.copyTextToMacClipboard(String(res.text));
+          if (res?.ok !== false && res?.text && body.copyToMac !== false) {
+            const copied = await daemon.copyTextToMacClipboard(String(res.text));
+            if (!copied) return Response.json({ ok: false, error: "Mac 剪贴板写入失败" });
           }
           return Response.json({ ok: true, result: res });
         }

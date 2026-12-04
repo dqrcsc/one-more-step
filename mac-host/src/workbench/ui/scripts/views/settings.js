@@ -44,6 +44,10 @@ export async function renderSettingsView(ctx, params = {}) {
   }
   const d = diagRes.diagnostics || {};
   async function save(patch) {
+    if (patch.dingtalk) {
+      patch.dingtalk = Object.fromEntries(Object.entries(patch.dingtalk).filter(([key, value]) => value !== s.dingtalk?.[key]));
+      if (!Object.keys(patch.dingtalk).length) delete patch.dingtalk;
+    }
     const changed = Object.fromEntries(Object.entries(patch).filter(([key, value]) => value !== s[key]));
     if (!Object.keys(changed).length) throw new Error("没有需要保存的修改");
     const result = await apiPost("/api/workbench/settings", changed);
@@ -400,7 +404,7 @@ export async function renderSettingsView(ctx, params = {}) {
           autoSwitchAirpods: Boolean(document.getElementById("stAutoAirpods")?.checked),
           pauseOtherOnAirpodsSwitch: Boolean(document.getElementById("stPauseOther")?.checked),
           preferredAirpodsMac: document.getElementById("stAirpodsMac")?.value?.trim() || "",
-          preferredTtsVoice: document.getElementById("stTtsVoice")?.value || "xiaoyi",
+          preferredTtsVoice: document.getElementById("stTtsVoice")?.value || s.preferredTtsVoice,
         });
         ctx.toast(r.ok ? "音频与 TTS 设置已保存" : r.error || "保存失败", !r.ok);
         ctx.refresh();
