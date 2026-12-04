@@ -15,21 +15,9 @@ const PROMPT_MODIFIERS = [
 ];
 
 export async function renderFlowView(ctx) {
-  const res = await apiGet("/api/workbench/flow").catch((err) => ({
-    ok: false,
-    error: err?.message || "加载 Flow 状态失败",
-  }));
-
-  const flow = res.flow || {
-    flowUrl: "https://labs.google/fx/tools/flow",
-    watchActive: false,
-    watchRemainingSec: 0,
-    assetsDir: "",
-    downloadsDir: "~/Downloads",
-    lastPrompt: null,
-    recentPrompts: [],
-    assets: [],
-  };
+  const res = await apiGet("/api/workbench/flow");
+  if (!ctx.isCurrent()) return;
+  const flow = res.flow;
   const phoneOnline = Boolean(res.phoneOnline);
   const assets = Array.isArray(flow.assets) ? flow.assets : [];
   const prompts = Array.isArray(flow.recentPrompts) ? flow.recentPrompts : [];
@@ -207,6 +195,9 @@ export async function renderFlowView(ctx) {
   };
 
   const rootEl = ctx.container || document.getElementById("viewContainer");
+  rootEl?.querySelectorAll("input:not([data-flow-select]), textarea, select").forEach((input) => {
+    input.addEventListener("input", syncDraftFromDom);
+  });
   rootEl?.querySelectorAll("input[data-flow-select]").forEach((cb) => {
     cb.addEventListener("change", () => {
       const id = cb.getAttribute("data-flow-select");
@@ -290,8 +281,9 @@ export async function renderFlowView(ctx) {
         ctx.toast(out.message || (out.ok ? "已推送到手机" : "推送失败"), !out.ok);
       } else if (action === "delete-asset") {
         const assetId = el.getAttribute("data-asset-id");
-        selectedAssetIds.delete(assetId);
+        if (!window.confirm("确定从素材库移除这个素材吗？")) return;
         await apiPost("/api/workbench/flow/delete", { assetId });
+        selectedAssetIds.delete(assetId);
         ctx.toast("已从素材库移除");
         ctx.refresh();
       } else if (action === "assemble-selected") {

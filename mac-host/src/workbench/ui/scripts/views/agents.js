@@ -18,7 +18,7 @@ const CATEGORIES = [
 
 let subTab = "sessions";
 let backendFilter = "all";
-let cachedOverview = null;
+let workspaceFilter = "";
 
 function backendOptions(selected) {
   return BACKENDS.map(
@@ -27,18 +27,19 @@ function backendOptions(selected) {
 }
 
 function renderQuotaCards(quotas) {
-  const backendsMap = quotas?.backends || {};
+  const backendsMap = quotas || {};
   return `
     <div class="grid-4">
       ${BACKENDS.map((b) => {
         const info = backendsMap[b.id] || {};
-        const pct = typeof info.remainingPercent === "number" ? Math.max(0, Math.min(100, info.remainingPercent)) : null;
+        const window = info.windows?.find((w) => Number.isFinite(w.remainingPercent));
+        const pct = info.available && window ? Math.max(0, Math.min(100, window.remainingPercent)) : null;
         const barCls = pct !== null ? (pct <= 10 ? "critical" : pct <= 25 ? "low" : "") : "";
         return `
           <div class="stat-card">
             <div class="stat-label">${escapeHtml(b.label)}</div>
-            <div class="stat-value">${pct !== null ? `${pct}%` : info.available === false ? "未安装" : "就绪"}</div>
-            <div class="stat-sub">${escapeHtml(info.plan || info.statusText || (info.available === false ? "CLI 不可用" : "可派发"))}</div>
+            <div class="stat-value">${pct !== null ? `${pct}%` : info.available === false ? "不可用" : info.available ? "就绪" : "状态未知"}</div>
+            <div class="stat-sub">${escapeHtml([window?.label, info.planLabel, info.statusNote].filter(Boolean).join(" · ") || "暂无额度信息")}</div>
             ${pct !== null ? `<div class="progress-track"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>` : ""}
           </div>
         `;
@@ -48,8 +49,10 @@ function renderQuotaCards(quotas) {
 }
 
 function renderSessionsTab(data) {
-  const sessions = (data.sessions || []).filter((s) => backendFilter === "all" || s.backend === backendFilter);
-  const workspaces = data.workspaces?.workspaces || [];
+  const workspaces = data.workspaces?.projects || [];
+  if (!workspaces.some((w) => w.projectPath === workspaceFilter)) workspaceFilter = "";
+  const sessions = (data.sessions || []).filter((s) =>
+    (backendFilter === "all" || s.backend === backendFilter) && (!workspaceFilter || workspaceFilter === s.workspacePath));
 
   return `
     <div class="card">
@@ -63,7 +66,7 @@ function renderSessionsTab(data) {
       <div class="grid-3" style="margin-bottom:8px;">
         <select class="select" id="agStartBackend">${backendOptions(data.routingPolicy?.defaultBackend || "agy")}</select>
         <input class="input" id="agStartWorkspace" list="agWorkspaceList" placeholder="工作区路径或项目别名（可选）" />
-        <datalist id="agWorkspaceList">${workspaces.map((w) => `<option value="${escapeHtml(w.path)}">${escapeHtml(w.name || w.path)}</option>`).join("")}</datalist>
+        <datalist id="agWorkspaceList">${workspaces.map((w) => `<option value="${escapeHtml(w.projectPath)}">${escapeHtml(w.displayName || w.projectPath)}</option>`).join("")}</datalist>
         <button class="btn" data-ag="start-session">发起任务</button>
       </div>
       <textarea class="textarea" id="agStartPrompt" placeholder="输入给智能体的任务描述…" style="min-height:60px;"></textarea>
@@ -71,6 +74,10 @@ function renderSessionsTab(data) {
 
     <div class="card">
       <div class="card-header">
+        <select class="select" aria-label="筛选工作区" id="agWorkspaceFilter" style="max-width:190px">
+          <option value="">全部工作区</option>
+          ${workspaces.map((w) => `<option value="${escapeHtml(w.projectPath)}" ${workspaceFilter === w.projectPath ? "selected" : ""}>${escapeHtml(w.displayName || w.projectPath)}</option>`).join("")}
+        </select>
         <div class="card-title">活跃与历史会话（${sessions.length}）</div>
         <div class="segmented">
           <button class="seg-btn ${backendFilter === "all" ? "active" : ""}" data-ag="filter" data-backend="all">全部</button>
@@ -119,6 +126,12 @@ function renderRoutingTab(policy) {
         <button class="btn btn-sm" data-ag="save-routing">保存路由配置</button>
       </div>
 
+      <div class="form-row">
+        <div>
+          <div class="form-label">启用的后端</div>
+          <div class="btn-group">${BACKENDS.map((b) => `<label><input type="checkbox" data-enabled-backend="${b.id}" ${policy.enabledBackends?.includes(b.id) ? "checked" : ""}> ${escapeHtml(b.label)}</label>`).join("")}</div>
+        </div>
+      </div>
       <div class="form-row">
         <div>
           <div class="form-label">默认首选后端</div>
@@ -223,8 +236,8 @@ function renderRoutingTab(policy) {
 }
 
 export async function renderAgentsView(ctx) {
-  const data = await apiGet("/api/workbench/agents/overview").catch(() => ({ ok: false, sessions: [], routingPolicy: {} }));
-  cachedOverview = data;
+  const data = await apiGet("/api/workbench/agents/overview");
+  if (!ctx.isCurrent()) return;
 
   const html = `
     <div class="view-stack">
@@ -241,6 +254,10 @@ export async function renderAgentsView(ctx) {
     </div>
   `;
   ctx.setContent(html);
+  document.getElementById("agWorkspaceFilter")?.addEventListener("change", (event) => {
+    workspaceFilter = event.target.value;
+    ctx.refresh();
+  });
 
   ctx.bindClickHandler(async (el) => {
     const ag = el.dataset.ag;
@@ -277,16 +294,16 @@ export async function renderAgentsView(ctx) {
           return true;
         }
         const s = r.detail?.session || {};
-        const msgs = r.detail?.messages || [];
+        const msgs = r.detail?.steps || [];
         const drawerHtml = `
           <div class="list-stack">
             <div class="card" style="padding:12px;">
               <div style="font-weight:600;">${escapeHtml(s.title || sessionId)}</div>
               <div class="muted mono" style="font-size:11.5px;margin-top:4px;">${escapeHtml(s.workspacePath || "")}</div>
               <div class="btn-group" style="margin-top:10px;">
-                <input class="input" id="drawerContinuePrompt" placeholder="原位续聊指令…" style="flex:1;" />
-                <button class="btn btn-sm" id="drawerContinueBtn">发送续聊</button>
-                <button class="btn btn-danger btn-sm" id="drawerCancelBtn">中止</button>
+                ${s.canContinue ? `<input class="input" id="drawerContinuePrompt" placeholder="原位续聊指令…" style="flex:1;" />
+                <button class="btn btn-sm" data-ag="continue" data-backend="${escapeHtml(backend)}" data-session-id="${escapeHtml(sessionId)}">发送续聊</button>` : ""}
+                ${s.status === "running" ? `<button class="btn btn-danger btn-sm" data-ag="cancel" data-backend="${escapeHtml(backend)}" data-session-id="${escapeHtml(sessionId)}">中止</button>` : ""}
               </div>
             </div>
             <div>
@@ -298,8 +315,8 @@ export async function renderAgentsView(ctx) {
               <div class="list-stack">
                 ${msgs.slice(-12).map((m) => `
                   <div class="list-item" style="padding:10px 12px;">
-                    <div class="muted" style="font-size:11px;margin-bottom:4px;">${escapeHtml(m.role || "assistant")}</div>
-                    <div style="white-space:pre-wrap;font-size:12.5px;">${escapeHtml(String(m.text || m.content || "").slice(0, 1200))}</div>
+                    <div class="muted" style="font-size:11px;margin-bottom:4px;">${escapeHtml(m.kind || "status")}</div>
+                    <div style="white-space:pre-wrap;font-size:12.5px;">${escapeHtml(String(m.detail || m.title || "").slice(0, 1200))}</div>
                   </div>
                 `).join("") || `<div class="empty-state">暂无对话记录</div>`}
               </div>
@@ -307,24 +324,25 @@ export async function renderAgentsView(ctx) {
           </div>
         `;
         ctx.openDrawer(s.title || "会话详情", `${backend} · ${sessionId}`, drawerHtml);
-        document.getElementById("drawerContinueBtn")?.addEventListener("click", async () => {
-          const prompt = document.getElementById("drawerContinuePrompt")?.value?.trim();
-          if (!prompt) return;
-          const cr = await apiPost("/api/workbench/agents/action", {
-            action: "continue",
-            backend,
-            sessionId,
-            prompt,
-            workspace: s.workspacePath || "",
-          });
-          ctx.toast(cr.ok ? "续聊指令已发送" : cr.error || "发送失败", !cr.ok);
+      } else if (ag === "continue" || ag === "cancel") {
+        const { backend, sessionId } = el.dataset;
+        const input = document.getElementById("drawerContinuePrompt");
+        const prompt = input?.value.trim();
+        if (ag === "continue" && !prompt) throw new Error("请输入续聊指令");
+        if (ag === "cancel" && !window.confirm("确定中止当前任务吗？")) return true;
+        await apiPost("/api/workbench/agents/action", {
+          action: ag, backend, sessionId, ...(ag === "continue" ? { prompt } : {}),
         });
-        document.getElementById("drawerCancelBtn")?.addEventListener("click", async () => {
-          const cr = await apiPost("/api/workbench/agents/action", { action: "cancel", backend, sessionId });
-          ctx.toast(cr.ok ? "已发送中止请求" : cr.error || "操作失败", !cr.ok);
-        });
+        ctx.toast(ag === "continue" ? "续聊指令已发送" : "已中止任务");
+        if (el.isConnected) {
+          ctx.closeDrawer();
+          ctx.refresh();
+        }
       } else if (ag === "save-routing") {
-        const cur = cachedOverview?.routingPolicy || {};
+        const cur = data.routingPolicy;
+        const enabledBackends = [...document.querySelectorAll("[data-enabled-backend]:checked")].map((e) => e.dataset.enabledBackend);
+        if (!enabledBackends.includes(document.getElementById("rtDefaultBackend").value)) throw new Error("请启用默认首选后端");
+        if (!document.getElementById("rtLowThreshold").reportValidity()) return true;
         const categoryRules = {};
         for (const cat of CATEGORIES) {
           const primary = document.querySelector(`[data-cat-primary="${cat.id}"]`)?.value || "agy";
@@ -334,6 +352,7 @@ export async function renderAgentsView(ctx) {
         }
         const nextPolicy = {
           ...cur,
+          enabledBackends,
           defaultBackend: document.getElementById("rtDefaultBackend")?.value || "agy",
           quotaFallbackMode: document.getElementById("rtFallbackMode")?.value || "ask_before_fallback",
           lowQuotaThresholdPercent: Number(document.getElementById("rtLowThreshold")?.value || 10),
@@ -361,6 +380,7 @@ export async function renderAgentsView(ctx) {
         if (r.ok) ctx.refresh();
       }
     } catch (err) {
+      if (ag === "open-session") ctx.closeDrawer();
       ctx.toast(err.message || "操作失败", true);
     }
     return true;

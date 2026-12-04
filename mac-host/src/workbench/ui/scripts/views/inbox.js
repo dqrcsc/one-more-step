@@ -5,6 +5,7 @@ const state = {
   onlyUnprocessed: false,
   search: "",
   items: [],
+  limit: 80,
 };
 
 const TAG_META = [
@@ -28,6 +29,22 @@ function tagBadge(tag) {
   };
   const [label, cls] = map[tag] || [tag || "收件箱", ""];
   return `<span class="chip ${cls}">${escapeHtml(label)}</span>`;
+}
+
+function attachmentUrl(item, file) {
+  return `/api/inbox/file?itemId=${encodeURIComponent(item.itemId)}&file=${encodeURIComponent(file.fileName)}`;
+}
+
+function mediaPreview(item, file) {
+  const kind = file.mimeType?.split("/")[0];
+  const src = attachmentUrl(item, file);
+  if (kind === "audio" || kind === "video") {
+    return `<${kind} controls preload="none" style="max-width:100%" src="${src}"></${kind}>`;
+  }
+  if (file.mimeType === "application/pdf") {
+    return `<details><summary>预览 PDF</summary><iframe loading="lazy" title="${escapeHtml(file.fileName)}" style="width:100%;height:55vh;border:0" src="${src}"></iframe></details>`;
+  }
+  return "";
 }
 
 function renderItemCard(item) {
@@ -65,13 +82,14 @@ function renderItemCard(item) {
           : ""
       }
 
+      ${item.voiceTranscript && item.voiceTranscript !== item.textContent ? `<div style="white-space:pre-wrap">语音转写 · ${escapeHtml(item.voiceTranscript)}</div>` : ""}
       ${item.textContent ? `<div style="white-space:pre-wrap;color:var(--text-secondary);font-size:13px;">${escapeHtml(item.textContent)}</div>` : ""}
 
       ${
         images.length
           ? `<div class="thumb-grid">${images
               .map((f) => {
-                const src = `/api/inbox/file?itemId=${encodeURIComponent(item.itemId)}&fileName=${encodeURIComponent(f.fileName)}`;
+                const src = attachmentUrl(item, f);
                 return `<img class="thumb-img" src="${src}" alt="${escapeHtml(f.fileName)}" data-action="lightbox" data-src="${src}" />`;
               })
               .join("")}</div>`
@@ -83,6 +101,7 @@ function renderItemCard(item) {
           ? `<div class="btn-group" style="margin-top:8px;">${otherFiles
               .map(
                 (f) => `
+              ${mediaPreview(item, f)}
               <button class="btn btn-secondary btn-sm" data-item-action="open_preview" data-item-id="${escapeHtml(item.itemId)}" data-abs-path="${escapeHtml(f.absPath || "")}">
                 ${escapeHtml(f.fileName)} (${escapeHtml(formatBytes(f.sizeBytes))})
               </button>
@@ -98,25 +117,30 @@ function renderItemCard(item) {
 }
 
 export async function renderInboxView(ctx, params = {}) {
-  const res = await apiGet("/api/inbox?limit=80").catch(() => ({ ok: false, items: [] }));
+  const res = await apiGet(`/api/inbox?limit=${state.limit}`);
+  if (!ctx.isCurrent()) return;
   state.items = Array.isArray(res.items) ? res.items : [];
   if (params.item) {
     state.search = "";
     state.tag = "all";
   }
 
-  const draw = () => {
+  const results = () => {
     const q = state.search.trim().toLowerCase();
     const filtered = state.items.filter((item) => {
       if (state.tag !== "all" && item.intentTag !== state.tag) return false;
       if (state.onlyUnprocessed && item.processed) return false;
       if (q) {
-        const hay = `${item.title || ""} ${item.textContent || ""} ${item.otpCode || ""} ${(item.files || []).map((f) => f.fileName).join(" ")}`.toLowerCase();
+        const hay = `${item.title || ""} ${item.textContent || ""} ${item.otpCode || ""} ${item.voiceTranscript || ""} ${(item.files || []).map((f) => f.fileName).join(" ")}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
 
+    return filtered.length ? filtered.map(renderItemCard).join("") : `<div class="card empty-state">当前筛选条件下暂无投递条目</div>`;
+  };
+
+  const draw = () => {
     const html = `
       <div class="view-stack">
         <div class="card" style="padding:12px 14px;">
@@ -134,8 +158,11 @@ export async function renderInboxView(ctx, params = {}) {
           </div>
         </div>
 
+        <div class="btn-group muted">在最近 ${state.items.length} 条投递中筛选
+          ${state.items.length === state.limit ? '<button class="btn btn-sm btn-ghost" data-inb="more">再加载 80 条</button>' : ""}
+        </div>
         <div class="list-stack" id="inboxItemsList">
-          ${filtered.length ? filtered.map(renderItemCard).join("") : `<div class="card empty-state">当前筛选条件下暂无投递条目</div>`}
+          ${results()}
         </div>
       </div>
     `;
@@ -145,15 +172,23 @@ export async function renderInboxView(ctx, params = {}) {
     if (searchInput) {
       searchInput.addEventListener("input", (e) => {
         state.search = e.target.value;
-        draw();
+        document.getElementById("inboxItemsList").innerHTML = results();
       });
     }
   };
 
   draw();
+  if (params.item) {
+    document.querySelector(`article[data-item-id="${CSS.escape(params.item)}"]`)?.scrollIntoView({ block: "center" });
+    delete params.item;
+  }
 
   ctx.bindClickHandler(async (el) => {
     const inb = el.dataset.inb;
+    if (inb === "more") {
+      state.limit += 80;
+      return ctx.refresh();
+    }
     if (inb === "tag") {
       state.tag = el.dataset.tag || "all";
       draw();
@@ -180,11 +215,9 @@ export async function renderInboxView(ctx, params = {}) {
     try {
       if (itemAction === "copy_otp") {
         const otp = el.dataset.otp || "";
-        await navigator.clipboard?.writeText(otp).catch(() => {});
         await callInboxAction({ action: "copy_mac_clipboard", text: otp });
-        ctx.toast(`验证码 ${otp} 已复制`);
+        ctx.toast("验证码已复制");
       } else if (itemAction === "copy_text" && item?.textContent) {
-        await navigator.clipboard?.writeText(item.textContent).catch(() => {});
         await callInboxAction({ action: "copy_mac_clipboard", text: item.textContent });
         ctx.toast("已复制到剪贴板");
       } else if (itemAction === "toggle_processed") {
@@ -193,16 +226,16 @@ export async function renderInboxView(ctx, params = {}) {
         ctx.toast(processed ? "已标为已处理" : "已标为未处理");
         ctx.refresh();
       } else if (itemAction === "delete") {
+        if (!window.confirm("确定删除这条投递吗？")) return true;
         await callInboxAction({ action: "delete_item", itemId });
         ctx.toast("条目已删除");
         ctx.refresh();
       } else if (itemAction === "open_preview" || itemAction === "reveal_finder") {
         const absPath = el.dataset.absPath || "";
         const r = await callInboxAction({
-          action: "open_preview",
+          action: itemAction === "reveal_finder" ? "reveal_in_finder" : "open_preview",
           itemId,
           absPath,
-          reveal: itemAction === "reveal_finder",
         });
         if (!r.ok) ctx.toast(r.error || "打开失败", true);
       } else if (itemAction === "transcribe") {

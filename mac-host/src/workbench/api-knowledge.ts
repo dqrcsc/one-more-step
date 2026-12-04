@@ -140,7 +140,12 @@ export async function handleWorkbenchKnowledgeRequest(
     }
     const text = String(body.text || "").trim();
     if (!text) return jsonResponse({ ok: false, error: "text is required" }, 400);
+    const id = action === "update" ? String(body.id || "").trim() : undefined;
+    if (action === "update" && (!id || !daemon.secretary.getProfileEntries().some((entry) => entry.id === id))) {
+      return jsonResponse({ ok: false, error: "记忆不存在，请刷新" }, 404);
+    }
     const entry = daemon.secretary.addOrUpdateMemoryEntry({
+      ...(id ? { id } : {}),
       text,
       source: "manual",
       ...(typeof body.dimension === "string" ? { dimension: body.dimension as any } : {}),

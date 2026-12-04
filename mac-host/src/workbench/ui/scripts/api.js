@@ -36,8 +36,11 @@ async function request(url, options = {}) {
   const timer = setTimeout(() => controller.abort(), options.method ? 165000 : 20000);
   try {
     const res = await fetch(url, { credentials: "same-origin", ...options, signal: controller.signal });
-    const data = await res.json();
-    if (!res.ok || !data || data.ok === false || (options.method && data.ok !== true) || data.result?.ok === false) {
+    const data = await res.json().catch((error) => {
+      if (error.name === "AbortError") throw error;
+      throw new Error(`服务响应无法读取（HTTP ${res.status}）`);
+    });
+    if (!res.ok || !data || data.ok === false || data.deleted === false || data.cancelled === false || (options.method && data.ok !== true) || data.result?.ok === false) {
       throw new Error(data?.error || data?.result?.error || data?.result?.message || data?.message ||
         (res.ok ? "操作未成功，请刷新后核对" : `请求失败（HTTP ${res.status}）`));
     }

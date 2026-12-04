@@ -159,6 +159,20 @@ describe("Workbench REST APIs (Agents, Knowledge, Settings)", () => {
     expect(addMemRes.status).toBe(200);
     expect(secretary.getProfileItems()).toContain("偏好 macOS 原生精致工作台风格");
 
+    const editMemory = (id: string) => {
+      const req = new Request(addMemReq.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: "profile", action: "update", id, text: "偏好简洁工作台" }),
+      });
+      return handleWorkbenchKnowledgeRequest(fakeDaemon, req, new URL(req.url));
+    };
+    const originalId = secretary.getProfileEntries()[0].id;
+    expect((await editMemory(originalId))?.status).toBe(200);
+    expect((await editMemory("missing"))?.status).toBe(404);
+    expect(secretary.getProfileItems()).toEqual(["偏好简洁工作台"]);
+    expect(secretary.getProfileEntries()[0].id).toBe(originalId);
+
     // Vault traversal must be rejected
     const badDocReq = new Request("http://127.0.0.1:19527/api/workbench/knowledge/vault/doc?path=../../etc/passwd");
     const badDocRes = (await handleWorkbenchKnowledgeRequest(fakeDaemon, badDocReq, new URL(badDocReq.url)))!;

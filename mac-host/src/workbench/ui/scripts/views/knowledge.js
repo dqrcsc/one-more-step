@@ -6,7 +6,7 @@ let vaultHits = [];
 let vaultQuery = "";
 
 export async function renderKnowledgeView(ctx) {
-  const data = await apiGet("/api/workbench/knowledge/overview").catch(() => ({ ok: false }));
+  const data = await apiGet("/api/workbench/knowledge/overview");
   const brief = data.brief || {};
   const commitments = Array.isArray(data.commitments) ? data.commitments : [];
   const profileEntries = data.memoryCenter?.profileEntries || [];
@@ -28,8 +28,8 @@ export async function renderKnowledgeView(ctx) {
             : ""
         }
         ${
-          Array.isArray(brief.highlights) && brief.highlights.length
-            ? `<ul style="margin:0;padding-left:18px;color:var(--text-secondary);">${brief.highlights
+          Array.isArray(brief.nudges) && brief.nudges.length
+            ? `<ul style="margin:0;padding-left:18px;color:var(--text-secondary);">${brief.nudges
                 .map((h) => `<li style="margin-bottom:6px;">${escapeHtml(typeof h === "string" ? h : h.title || h.text || "")}</li>`)
                 .join("")}</ul>`
             : `<div class="empty-state" style="padding:18px;">今日暂无新增高亮简报</div>`
@@ -39,7 +39,7 @@ export async function renderKnowledgeView(ctx) {
       <div class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">待办与承诺（${commitments.filter((c) => !c.done).length} 待完成）</div>
+            <div class="card-title">待办与承诺（${commitments.filter((c) => c.status === "open").length} 待完成）</div>
             <div class="card-desc">与手机端秘书实时双向同步</div>
           </div>
         </div>
@@ -56,8 +56,8 @@ export async function renderKnowledgeView(ctx) {
                     (c) => `
                 <div class="form-row" style="padding:8px 0;">
                   <label style="display:flex;align-items:center;gap:9px;cursor:pointer;flex:1;">
-                    <input type="checkbox" ${c.done ? "checked" : ""} data-kn="toggle-todo" data-id="${escapeHtml(c.id)}" />
-                    <span style="${c.done ? "text-decoration:line-through;color:var(--text-muted);" : "font-weight:550;"}">${escapeHtml(c.title)}</span>
+                    <input type="checkbox" ${c.status === "done" ? "checked" : ""} data-kn="toggle-todo" data-id="${escapeHtml(c.id)}" />
+                    <span style="${c.status === "done" ? "text-decoration:line-through;color:var(--text-muted);" : "font-weight:550;"}">${escapeHtml(c.title)}</span>
                     ${c.dueHint ? `<span class="chip">${escapeHtml(c.dueHint)}</span>` : ""}
                   </label>
                   <button class="btn btn-ghost btn-sm" data-kn="delete-todo" data-id="${escapeHtml(c.id)}">删除</button>
@@ -93,6 +93,7 @@ export async function renderKnowledgeView(ctx) {
                 <div class="list-item" style="padding:10px 12px;">
                   <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">
                     <div style="font-size:13px;">${escapeHtml(e.text)}</div>
+                    <button class="btn btn-secondary btn-sm" data-kn="edit-profile" data-id="${escapeHtml(e.id)}">编辑</button>
                     <button class="btn btn-ghost btn-sm" data-kn="del-profile" data-id="${escapeHtml(e.id || e.text)}">删除</button>
                   </div>
                   <div class="muted" style="font-size:11px;margin-top:4px;">${escapeHtml(e.originDetail || e.source || "")}</div>
@@ -218,6 +219,7 @@ export async function renderKnowledgeView(ctx) {
     const kn = el.dataset.kn;
     if (!kn) return false;
     try {
+      if (["delete-todo", "del-working", "del-profile"].includes(kn) && !window.confirm("确定移除这条记录吗？")) return true;
       if (kn === "tab") {
         knTab = el.dataset.tab || "brief";
         ctx.refresh();
@@ -229,8 +231,10 @@ export async function renderKnowledgeView(ctx) {
         ctx.toast(r.ok ? "待办已添加" : r.error || "添加失败", !r.ok);
         ctx.refresh();
       } else if (kn === "toggle-todo") {
-        await apiPost("/api/workbench/knowledge/commitment", { action: "toggle", id: el.dataset.id });
-        ctx.refresh();
+        el.disabled = true;
+        const { item } = await apiPost("/api/workbench/knowledge/commitment", { action: "toggle", id: el.dataset.id });
+        el.checked = item.status === "done";
+        await ctx.refresh();
       } else if (kn === "delete-todo") {
         await apiPost("/api/workbench/knowledge/commitment", { action: "delete", id: el.dataset.id });
         ctx.toast("待办已删除");
@@ -240,6 +244,15 @@ export async function renderKnowledgeView(ctx) {
         if (!text) return true;
         const r = await apiPost("/api/workbench/knowledge/memory", { scope: "profile", action: "add", text });
         ctx.toast(r.ok ? "长期记忆已保存" : r.error || "保存失败", !r.ok);
+        ctx.refresh();
+      } else if (kn === "edit-profile") {
+        const entry = profileEntries.find((e) => e.id === el.dataset.id);
+        if (!entry) throw new Error("记录不存在，请刷新");
+        const text = window.prompt("编辑长期记忆（最多 160 字）", entry.text)?.trim();
+        if (!text || text === entry.text) return true;
+        if (text.length > 160) throw new Error("请将内容缩短至 160 字以内");
+        await apiPost("/api/workbench/knowledge/memory", { scope: "profile", action: "update", id: entry.id, text });
+        ctx.toast("记忆已更新");
         ctx.refresh();
       } else if (kn === "del-profile") {
         await apiPost("/api/workbench/knowledge/memory", { scope: "profile", action: "delete", id: el.dataset.id });
@@ -273,7 +286,7 @@ export async function renderKnowledgeView(ctx) {
           ctx.openDrawer("知识库文档", docPath, `<div class="empty-state">${escapeHtml(r.error || "读取失败")}</div>`);
           return true;
         }
-        ctx.openDrawer(docPath.split("/").pop() || docPath, docPath, renderMarkdown(r.doc?.content || ""));
+        ctx.openDrawer(docPath.split("/").pop() || docPath, docPath, renderMarkdown(r.doc?.markdown || "此文档为空"));
       } else if (kn === "import-epub") {
         const epubPath = document.getElementById("knEpubPath")?.value?.trim();
         if (!epubPath) {
@@ -286,6 +299,11 @@ export async function renderKnowledgeView(ctx) {
         if (r.ok) ctx.refresh();
       }
     } catch (err) {
+      if (kn === "toggle-todo") {
+        el.checked = commitments.find((c) => c.id === el.dataset.id)?.status === "done";
+        el.disabled = false;
+      }
+      if (kn === "open-vault-doc") ctx.closeDrawer();
       ctx.toast(err.message || "操作失败", true);
     }
     return true;

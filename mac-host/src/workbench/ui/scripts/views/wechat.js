@@ -1,4 +1,4 @@
-import { apiGet, apiPost, escapeHtml } from "../api.js";
+import { apiGet, apiPost, callInboxAction, escapeHtml } from "../api.js";
 import { renderMarkdown } from "../components/markdown.js";
 
 const wxState = {
@@ -17,19 +17,20 @@ function getCurrentDocText() {
   if (!d) return "";
   if (wxState.docMode === "source") return d.sourceMarkdown || d.source_markdown || "";
   if (wxState.docMode === "note") return d.noteMarkdown || d.note_markdown || "";
-  return d.summary || d.article?.summary || "";
+  return d.article?.short_summary || d.article?.digest || "";
 }
 
 export async function renderWeChatView(ctx, params = {}) {
   const overview = await apiGet("/api/wechat/overview").catch(() => ({ ok: false, offline: true }));
+  if (!ctx.isCurrent()) return;
   if (overview.offline || overview.ok === false) {
     ctx.setContent(`
       <div class="view-stack">
         <div class="card empty-state">
-          <div style="font-size:15px;font-weight:650;color:var(--text-primary);margin-bottom:6px;">微信尺素服务当前未运行</div>
+          <div style="font-size:15px;font-weight:650;color:var(--text-primary);margin-bottom:6px;">微信尺素暂时无法读取</div>
           <div class="muted" style="margin-bottom:14px;">请确认「设置与诊断 → 同步与自动化」中已启用微信桥接，或检查尺素模型配置。</div>
           <div class="btn-group" style="justify-content:center;">
-            <button class="btn btn-sm" data-action="nav" data-route="settings">前往系统设置</button>
+            <button class="btn btn-sm" data-action="nav" data-route="settings" data-group="sync">前往系统设置</button>
             <a class="btn btn-secondary btn-sm" href="/wechat/config" target="_blank" rel="noopener">打开尺素配置页</a>
           </div>
         </div>
@@ -49,13 +50,32 @@ export async function renderWeChatView(ctx, params = {}) {
       wxState.subTab = "articles";
       wxState.selectedArticleId = id;
     }
-  } else if (!wxState.selectedArticleId && wxState.articles.length > 0) {
-    wxState.selectedArticleId = wxState.articles[0].id;
+  } else if (!wxState.articles.some((a) => a.id === wxState.selectedArticleId)) {
+    wxState.selectedArticleId = wxState.articles[0]?.id ?? null;
+    wxState.articleDetail = null;
   }
 
-  if (wxState.subTab === "articles" && wxState.selectedArticleId) {
-    const det = await apiGet(`/api/wechat/articles/${wxState.selectedArticleId}`).catch(() => null);
-    wxState.articleDetail = det;
+  let loading = false;
+  let loadError = "";
+  let requestId = 0;
+  async function loadArticle() {
+    const id = wxState.selectedArticleId;
+    const seq = ++requestId;
+    loading = true;
+    loadError = "";
+    wxState.articleDetail = null;
+    draw();
+    try {
+      const detail = await apiGet(`/api/wechat/article?id=${encodeURIComponent(id)}`);
+      if (seq === requestId && ctx.isCurrent()) wxState.articleDetail = detail;
+    } catch (error) {
+      if (seq === requestId) loadError = error.message;
+    } finally {
+      if (seq === requestId && ctx.isCurrent()) {
+        loading = false;
+        draw();
+      }
+    }
   }
 
   const draw = () => {
@@ -75,8 +95,8 @@ export async function renderWeChatView(ctx, params = {}) {
               .map(
                 (t) => `
               <div class="list-item">
-                <div style="font-weight:600;font-size:12.5px;">${escapeHtml(t.userText || t.question || "速记对话")}</div>
-                <div class="muted" style="font-size:12px;margin-top:5px;white-space:pre-wrap;">${escapeHtml(String(t.assistantText || t.answer || "").slice(0, 280))}</div>
+                <div style="font-weight:600;font-size:12.5px;">${escapeHtml(t.user_text || "速记对话")}</div>
+                <div class="muted" style="font-size:12px;margin-top:5px;white-space:pre-wrap;">${escapeHtml(String(t.assistant_reply || "").slice(0, 280))}</div>
               </div>`
               )
               .join("") || `<div class="empty-state">暂无速记与对话</div>`
@@ -86,15 +106,15 @@ export async function renderWeChatView(ctx, params = {}) {
               <div class="list-item">
                 <div class="btn-group" style="justify-content:space-between;width:100%;">
                   <strong>${escapeHtml(sc.title || sc.name || "定时任务")}</strong>
-                  <span class="chip ${sc.enabled === false ? "" : "chip-green"}">${escapeHtml(sc.cron || sc.schedule || "已配置")}</span>
+                  <span class="chip ${sc.status !== "active" ? "" : "chip-green"}">${escapeHtml(sc.cron_expr || sc.status || "已配置")}</span>
                 </div>
-                <div class="muted" style="font-size:12px;margin-top:4px;">${escapeHtml(sc.prompt || sc.description || "")}</div>
+                <div class="muted" style="font-size:12px;margin-top:4px;">${escapeHtml(sc.last_error || sc.last_result_summary || sc.status || "")}</div>
               </div>`
               )
               .join("") || `<div class="empty-state">暂无定时提醒与早报</div>`;
 
     const docText = getCurrentDocText();
-    const articleTitle = wxState.articleDetail?.article?.title || wxState.articleDetail?.title || "选择左侧文章开始阅读";
+    const articleTitle = wxState.articleDetail?.article?.title || wxState.articleDetail?.title || wxState.articles.find((a) => a.id === wxState.selectedArticleId)?.title || "选择左侧文章开始阅读";
 
     const readerHtml =
       wxState.subTab === "articles"
@@ -106,8 +126,8 @@ export async function renderWeChatView(ctx, params = {}) {
                 <div class="card-desc">${escapeHtml(wxState.articleDetail?.article?.source || "")}</div>
               </div>
               <div class="btn-group">
-                ${wxState.selectedArticleId ? `<button class="btn btn-sm" data-wx="push-phone">推到手机朗读</button>` : ""}
-                <button class="btn btn-secondary btn-sm" data-wx="copy-doc">复制正文</button>
+                ${docText ? `<button class="btn btn-sm" data-wx="push-phone">推到手机朗读</button>` : ""}
+                <button class="btn btn-secondary btn-sm" data-wx="copy-doc" ${docText ? "" : "disabled"}>复制正文</button>
               </div>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
@@ -119,7 +139,7 @@ export async function renderWeChatView(ctx, params = {}) {
               <button class="btn btn-ghost btn-sm" data-wx="toggle-raw">${wxState.rawMode ? "切换富文本阅读" : "查看 Markdown 源码"}</button>
             </div>
             ${
-              docText
+              loading ? "正在读取文章…" : loadError ? `<div role="alert">${escapeHtml(loadError)} <button class="btn btn-sm" data-wx="retry">重试</button></div>` : docText
                 ? wxState.rawMode
                   ? `<pre class="mono" style="white-space:pre-wrap;font-size:12px;background:var(--bg-surface-2);padding:12px;border-radius:8px;">${escapeHtml(docText)}</pre>`
                   : renderMarkdown(docText)
@@ -154,10 +174,13 @@ export async function renderWeChatView(ctx, params = {}) {
       </div>
     `;
 
+    const draft = document.getElementById("wxIngestUrl")?.value || "";
     ctx.setContent(html);
+    document.getElementById("wxIngestUrl").value = draft;
   };
 
-  draw();
+  if (wxState.subTab === "articles" && wxState.selectedArticleId) void loadArticle();
+  else draw();
 
   ctx.bindClickHandler(async (el) => {
     const wx = el.dataset.wx;
@@ -165,11 +188,11 @@ export async function renderWeChatView(ctx, params = {}) {
     try {
       if (wx === "subtab") {
         wxState.subTab = el.dataset.sub || "articles";
-        draw();
-      } else if (wx === "select-article") {
-        wxState.selectedArticleId = Number(el.dataset.id);
-        wxState.articleDetail = await apiGet(`/api/wechat/articles/${wxState.selectedArticleId}`).catch(() => null);
-        draw();
+        if (wxState.subTab === "articles" && wxState.selectedArticleId) await loadArticle();
+        else draw();
+      } else if (wx === "select-article" || wx === "retry") {
+        if (wx === "select-article") wxState.selectedArticleId = Number(el.dataset.id);
+        await loadArticle();
       } else if (wx === "doc-mode") {
         wxState.docMode = el.dataset.mode || "summary";
         draw();
@@ -179,7 +202,7 @@ export async function renderWeChatView(ctx, params = {}) {
       } else if (wx === "copy-doc") {
         const text = getCurrentDocText();
         if (!text) return true;
-        await navigator.clipboard?.writeText(text).catch(() => {});
+        await callInboxAction({ action: "copy_mac_clipboard", text });
         ctx.toast("已复制当前文档内容");
       } else if (wx === "push-phone") {
         if (!wxState.selectedArticleId) return true;
@@ -188,7 +211,7 @@ export async function renderWeChatView(ctx, params = {}) {
           title: wxState.articleDetail?.article?.title || wxState.articleDetail?.title,
           markdown: getCurrentDocText(),
         });
-        ctx.toast(r.ok ? "已推送至手机伴读流" : r.error || "推送失败", !r.ok);
+        ctx.toast(r.queued ? "已加入离线队列" : "已推送至手机伴读流");
       } else if (wx === "ingest") {
         const url = document.getElementById("wxIngestUrl")?.value?.trim();
         if (!url) {
@@ -198,7 +221,8 @@ export async function renderWeChatView(ctx, params = {}) {
         ctx.toast("正在提交抓取分析…");
         const r = await apiPost("/api/ingest", { url });
         ctx.toast(r.ok ? "已提交尺素抓取任务" : r.error || "抓取失败", !r.ok);
-        if (r.ok) ctx.refresh();
+        document.getElementById("wxIngestUrl").value = "";
+        ctx.refresh();
       }
     } catch (err) {
       ctx.toast(err.message || "操作失败", true);
