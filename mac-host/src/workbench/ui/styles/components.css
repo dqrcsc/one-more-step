@@ -618,6 +618,16 @@
   display: block;
 }
 
+.view-container.mirror-page {
+  min-height: 0;
+  padding: 10px;
+}
+
+.mirror-page .mirror-frame {
+  height: 100%;
+  box-sizing: border-box;
+}
+
 .thumb-grid {
   display: flex;
   flex-wrap: wrap;

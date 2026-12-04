@@ -9,7 +9,7 @@ export function stopInlineMirror() {
     frame.remove();
   }
   box.classList.add("hidden");
-  document.querySelector('[data-ov="toggle-mirror"]').textContent = "展开实时同屏";
+  document.querySelector('[data-ov="toggle-mirror"]').textContent = "展开预览";
 }
 
 let draftTitle = "";
@@ -70,8 +70,8 @@ export async function renderOverviewView(ctx) {
           <div class="btn-group">
             <button class="btn btn-sm" data-ov="airpods-mac">耳机切到 Mac</button>
             <button class="btn btn-secondary btn-sm" data-ov="airpods-phone">耳机切到手机</button>
-            <button class="btn btn-secondary btn-sm" data-ov="toggle-mirror">展开实时同屏</button>
-            <a class="btn btn-secondary btn-sm" href="/mirror" target="_blank" rel="noopener">独立同屏窗</a>
+            <button class="btn btn-secondary btn-sm" data-ov="toggle-mirror">展开预览</button>
+            <button class="btn btn-secondary btn-sm" data-action="nav" data-route="mirror">打开手机镜像</button>
           </div>
         </div>
 
@@ -179,7 +179,7 @@ export async function renderOverviewView(ctx) {
         } else {
           box.innerHTML = '<iframe class="mirror-frame" title="手机镜像" src="/mirror?hud=1"></iframe>';
           box.classList.remove("hidden");
-          el.textContent = "收起同屏";
+          el.textContent = "收起预览";
         }
       } else if (ov === "ctrl") {
         const ctrlAction = el.dataset.ctrlAction;

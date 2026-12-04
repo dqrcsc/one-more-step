@@ -152,6 +152,27 @@ extension OmsMacHudAppDelegate {
         require(!win.isVisible, "Workbench still visible")
         win.orderBack(nil)
         waitFor("!document.querySelector('#overviewMirrorBox iframe')")
+        // Overview, sidebar and command palette share a manual, in-app mirror.
+        _ = js(wb, "document.querySelector('#viewContainer [data-route=mirror]').click()")
+        waitFor("typeof document.querySelector('#workbenchMirror')?.contentWindow?.hostDeactivate === 'function'")
+        require(wb.url?.path == "/dashboard" && wb.url?.fragment == "mirror", "Mirror left the workbench")
+        require(js(wb, "document.querySelector('#workbenchMirror').contentDocument.querySelector('#mirrorTextInput').disabled") as? Bool == true, "Dedicated mirror auto-started")
+        _ = js(wb, "document.querySelector('#workbenchMirror').contentDocument.querySelector('#btnStartStop').click()")
+        waitFor("document.querySelector('#workbenchMirror').contentDocument.querySelector('#mirrorCanvas').width === 1")
+        _ = js(wb, "window.firstViewer = document.querySelector('#workbenchMirror'); document.querySelector('#sidebarNav [data-route=mirror]').click()")
+        require(js(wb, "window.firstViewer === document.querySelector('#workbenchMirror')") as? Bool == true, "Re-selecting mirror interrupted the viewer")
+        _ = js(wb, "window.omsNavigate('overview')")
+        waitFor("!!document.querySelector('#ovStatus') && !document.querySelector('#workbenchMirror')")
+        _ = js(wb, "document.querySelector('[data-action=open-cmd]').click(); [...document.querySelectorAll('.cmd-row')].find(b => b.textContent.includes(String.fromCodePoint(0x955c,0x50cf))).click()")
+        waitFor("typeof document.querySelector('#workbenchMirror')?.contentWindow?.hostDeactivate === 'function'")
+        require(wb.url?.fragment == "mirror", "Command palette escaped workbench")
+        _ = js(wb, "document.querySelector('#workbenchMirror').contentDocument.querySelector('#btnStartStop').click()")
+        waitFor("document.querySelector('#workbenchMirror').contentDocument.querySelector('#mirrorCanvas').width === 1")
+        win.performClose(nil)
+        pump(0.25)
+        win.orderBack(nil)
+        waitFor("document.querySelector('#workbenchMirror').contentDocument.querySelector('#mirrorTextInput').disabled")
+        require(wb.url?.fragment == "mirror", "Mirror route lost on close")
         _ = js(wb, "window.omsNavigate('inbox')")
         waitFor("!!document.querySelector('#inboxSearchInput')")
         pump(0.5)
@@ -218,15 +239,15 @@ delegate.verifyMirror()
   const child = spawn(binary, [`http://127.0.0.1:${server.port}/mirror?hud=1`, `http://127.0.0.1:${server.port}/dashboard`], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', d => stdout += d); child.stderr.on('data', d => stderr += d);
-  const timeout = setTimeout(() => child.kill('SIGTERM'), 30000);
+  const timeout = setTimeout(() => child.kill('SIGTERM'), 45000);
   try {
     const code = await new Promise<number | null>((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
     if (code !== 0) throw new Error(`WebKit fixture exited ${code}\n${stdout}\n${stderr}`);
     expect(stdout).toContain('WEBKIT_MIRROR_LIFECYCLE_OK');
     expect(invalid).toEqual([]);
     expect(stdout).toContain('WEBKIT_WORKBENCH_OK');
-    expect(opened).toBe(2); expect(closed).toBe(2);
-    expect(starts).toBe(2); expect(inputs).toBe(1); expect(globalStops).toBe(0);
+    expect(opened).toBe(4); expect(closed).toBe(4);
+    expect(starts).toBe(4); expect(inputs).toBe(1); expect(globalStops).toBe(0);
     expect(stderr).not.toContain('Unable to simultaneously satisfy constraints');
   } finally { clearTimeout(timeout); child.kill('SIGTERM'); server.stop(true); }
-}, 80000);
+}, 95000);

@@ -2253,7 +2253,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         buildWorkbenchWindow()
         guard let win = workbenchWindow, let web = workbenchWebView else { return }
         let requested = route ?? web.url?.fragment?.components(separatedBy: "?").first ?? "overview"
-        let safeRoute = ["overview", "inbox", "agents", "wechat", "knowledge", "flow", "settings"].contains(requested) ? requested : "overview"
+        let safeRoute = ["overview", "mirror", "inbox", "agents", "wechat", "knowledge", "flow", "settings"].contains(requested) ? requested : "overview"
 
         if workbenchLoadedBaseURL == baseURL, web.url != nil {
             if route != nil {
@@ -2335,6 +2335,15 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         mirrorMessage?.stringValue = message
     }
 
+    // Older workbench links may still request /mirror as a new browser window.
+    private func routeWorkbenchMirror(_ url: URL, in webView: WKWebView) -> Bool {
+        guard webView === workbenchWebView, let base = workbenchLoadedBaseURL,
+              url.scheme == base.scheme, url.host == base.host, url.port == base.port,
+              url.path == "/mirror" else { return false }
+        webView.evaluateJavaScript("window.omsNavigate?.('mirror')", completionHandler: nil)
+        return true
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if webView === workbenchWebView {
             guard let url = navigationAction.request.url else {
@@ -2349,6 +2358,10 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             if navigationAction.targetFrame?.isMainFrame == false {
                 let allowed = sameOrigin && ((url.path == "/mirror" && url.query == "hud=1") || url.path == "/api/inbox/file")
                 decisionHandler(allowed ? .allow : .cancel)
+                return
+            }
+            if routeWorkbenchMirror(url, in: webView) {
+                decisionHandler(.cancel)
                 return
             }
             if sameOrigin && navigationAction.targetFrame?.isMainFrame == true {
@@ -2456,7 +2469,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
            let url = navigationAction.request.url,
            let scheme = url.scheme?.lowercased(),
            scheme == "http" || scheme == "https" {
-            NSWorkspace.shared.open(url)
+            if !routeWorkbenchMirror(url, in: webView) { NSWorkspace.shared.open(url) }
         }
         return nil
     }

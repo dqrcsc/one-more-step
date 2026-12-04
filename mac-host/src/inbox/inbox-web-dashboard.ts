@@ -2246,6 +2246,10 @@ function renderMirrorStandaloneHtml(): string {
     white-space: nowrap;
   }
   .dock-btn:hover { background: #1E293B; border-color: var(--accent); }
+  @media (max-height: 640px) {
+    .side-dock { gap: 4px; padding: 6px; }
+    .dock-btn { padding-block: 5px; }
+  }
   .bottombar {
     display: flex;
     align-items: center;

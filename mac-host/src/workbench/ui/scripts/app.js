@@ -9,6 +9,7 @@ import { renderSettingsView } from "./views/settings.js";
 
 const ROUTES = {
   overview: { title: "总览与手机", subtitle: "实时设备协同、AirPods 路由与远程操控台", render: renderOverviewView },
+  mirror: { title: "手机镜像", subtitle: "手动开始共享，离开本页结束当前观看", render: renderMirrorView },
   inbox: { title: "收件箱", subtitle: "验证码、文件投递流、语音转写与浏览器直传", render: renderInboxView },
   agents: { title: "智能体与路由", subtitle: "四端智能体会话、Git Diff 与可视化路由策略", render: renderAgentsView },
   wechat: { title: "微信尺素", subtitle: "公众号文章伴读、速记对话与定时早报", render: renderWeChatView },
@@ -25,7 +26,7 @@ const COMMANDS = [
   { label: "前往：记忆与知识", route: "knowledge" },
   { label: "前往：Google Flow 创作台", route: "flow" },
   { label: "前往：设置与诊断", route: "settings" },
-  { label: "打开：手机独立同屏窗口 (/mirror)", href: "/mirror" },
+  { label: "前往：手机镜像 · 实时同屏", route: "mirror" },
   { label: "打开：无线安装与配对页 (/install)", href: "/install" },
   { label: "切换：浅色 / 深色 / 跟随系统主题", action: "toggle-theme" },
 ];
@@ -39,6 +40,22 @@ let cmdFocus = null;
 let selectedCommand = 0;
 let statusSeq = 0;
 let inboxObserver;
+
+function renderMirrorView(ctx) {
+  ctx.setContent('<iframe id="workbenchMirror" class="mirror-frame" title="手机镜像" src="/mirror?hud=1"></iframe>');
+}
+
+function endWorkbenchViewing() {
+  stopInlineMirror();
+  // Keep the mirror page ready for a new, explicit start when the window reopens.
+  const frame = document.getElementById("workbenchMirror");
+  try {
+    frame?.contentWindow?.hostDeactivate?.();
+  } catch {
+    // A WebKit error document may be inaccessible after a failed frame load.
+    frame.src = "/mirror?hud=1";
+  }
+}
 
 function observeInbox(container) {
   const bridge = window.webkit?.messageHandlers?.omsReadItem;
@@ -194,6 +211,7 @@ async function renderCurrentRoute() {
   });
 
   const container = document.getElementById("viewContainer");
+  container.classList.toggle("mirror-page", currentRoute === "mirror");
   activeViewClickHandler = null;
   inboxObserver?.disconnect();
 
@@ -234,7 +252,8 @@ async function renderCurrentRoute() {
 
 function navigate(route, params = {}) {
   const normalized = ROUTES[route] ? route : "overview";
-  if (currentRoute === "overview") stopInlineMirror();
+  if (currentRoute === "mirror" && normalized === "mirror") return;
+  endWorkbenchViewing();
   if (currentRoute !== normalized) document.getElementById("viewContainer").scrollTop = 0;
   currentRoute = normalized;
   currentParams = params || {};
@@ -372,15 +391,15 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-window.omsDeactivate = stopInlineMirror;
-window.addEventListener("pagehide", stopInlineMirror);
+window.omsDeactivate = endWorkbenchViewing;
+window.addEventListener("pagehide", endWorkbenchViewing);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) stopInlineMirror();
+  if (document.hidden) endWorkbenchViewing();
   else if (currentRoute === "inbox") observeInbox(document.getElementById("viewContainer"));
 });
 
 window.addEventListener("hashchange", () => {
-  stopInlineMirror();
+  endWorkbenchViewing();
   closeDrawer();
   const { route, params } = parseInitialRoute();
   currentRoute = route;
