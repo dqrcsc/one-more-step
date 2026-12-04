@@ -52,4 +52,16 @@ class ConnectionDiagnosticsTest {
         assertEquals(ConnectionDiagnostics.Event.CONNECTED, d.reason())
         assertFalse(d.persistenceAvailable)
     }
+
+    @Test fun asyncPersistenceWritesBoundedHistoryWithoutBlockingCaller() {
+        val f = File.createTempFile("oms-diagnostics-async", ".log")
+        var time = 100000L
+        val d = ConnectionDiagnostics(f, persistAsync = true) { time }
+        repeat(5) { time += 31000; d.record(ConnectionDiagnostics.Event.CONNECTED, attempt = it.toLong()) }
+        val deadline = System.currentTimeMillis() + 3000L
+        while (System.currentTimeMillis() < deadline && (!f.exists() || f.readLines().none { it.contains("CONNECTED") })) {
+            Thread.sleep(20)
+        }
+        assertTrue(f.readLines().any { it.contains("CONNECTED") })
+    }
 }

@@ -13,11 +13,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -251,19 +253,27 @@ class EdgeWeChatStandbyEngine(
 
     @Volatile private var currentPollCall: Call? = null
     private var loopJob: Job? = null
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     fun start() {
-        refreshPendingBadgeCount()
         if (loopJob?.isActive == true) return
         loopJob = scope.launch {
+            runCatching { refreshPendingBadgeCount() }
             while (isActive) {
-                val state = computeCurrentLeaseState()
+                val state = runCatching { computeCurrentLeaseState() }.getOrDefault(StandbyLeaseState.DISABLED)
                 _leaseStateFlow.value = state
                 if (state == StandbyLeaseState.ACTIVE_POLLING) {
                     runCatching { pollAndProcessOnce() }
-                    delay(1200L)
+                    withTimeoutOrNull(1200L) { wakeSignal.receive() }
                 } else {
-                    delay(4000L)
+                    val idleDelayMs = when (state) {
+                        StandbyLeaseState.STANDBY_SCREEN_OFF_POWERSAVE,
+                        StandbyLeaseState.MAC_CONNECTED_IDLE,
+                        StandbyLeaseState.DISABLED -> 30_000L
+                        StandbyLeaseState.BLOCKED_AWAY_UNCONFIRMED -> 15_000L
+                        StandbyLeaseState.ACTIVE_POLLING -> 1_200L
+                    }
+                    withTimeoutOrNull(idleDelayMs) { wakeSignal.receive() }
                 }
             }
         }
@@ -280,20 +290,27 @@ class EdgeWeChatStandbyEngine(
             triggerHandoffToMacIfNeeded()
         } else if (prev) {
             lastDisconnectedAtMs.set(System.currentTimeMillis())
-            _leaseStateFlow.value = computeCurrentLeaseState()
         }
+        wakeSignal.trySend(Unit)
     }
 
+    /**
+     * Safe to invoke from BroadcastReceiver.onReceive() on Main Thread:
+     * never blocks on AndroidKeyStore / WifiManager IPC; wakes background loop asynchronously.
+     */
     fun onScreenInteractiveChanged(interactive: Boolean) {
         if (!interactive) {
             lastScreenOffAtMs.set(System.currentTimeMillis())
         }
-        _leaseStateFlow.value = computeCurrentLeaseState()
+        wakeSignal.trySend(Unit)
     }
 
     fun refreshState() {
-        refreshPendingBadgeCount()
-        _leaseStateFlow.value = computeCurrentLeaseState()
+        scope.launch {
+            runCatching { refreshPendingBadgeCount() }
+            runCatching { _leaseStateFlow.value = computeCurrentLeaseState() }
+            wakeSignal.trySend(Unit)
+        }
     }
 
     private fun refreshPendingBadgeCount() {

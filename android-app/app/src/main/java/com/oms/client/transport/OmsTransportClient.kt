@@ -42,6 +42,7 @@ import android.os.Vibrator
 import android.provider.Settings
 import com.oms.client.agent.OmsAccessibilityService
 import com.oms.client.agent.ScreenCapturer
+import com.oms.client.cockpit.ProcessExitDiagnostics
 import com.oms.client.capability.AirPodsAutoSwitchManager
 import com.oms.client.capability.AlarmExecutor
 import com.oms.client.capability.AppLauncherHelper
@@ -160,7 +161,7 @@ class OmsTransportClient(
     )
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val diagnostics = ConnectionDiagnostics(File(context.filesDir, "connection-diagnostics.log"))
+    private val diagnostics = ConnectionDiagnostics(File(context.filesDir, "connection-diagnostics.log"), persistAsync = true)
     private val _connectionHintFlow = MutableStateFlow(diagnostics.offlineSummary())
     val connectionHintFlow: StateFlow<String> = _connectionHintFlow
 
@@ -227,10 +228,36 @@ class OmsTransportClient(
     @Volatile
     private var bleConnectStartedAtMs = 0L
     private var watchdogTickCount = 0L
+    private val consecutiveLanFailures = AtomicInteger(0)
+    private val consecutiveWanFailures = AtomicInteger(0)
+    private val consecutiveBleMisses = AtomicInteger(0)
+    private val lastLanAttemptElapsedMs = AtomicLong(0L)
+    private val lastLanDiscoveryElapsedMs = AtomicLong(0L)
+    private val lastWanAttemptElapsedMs = AtomicLong(0L)
+    private val watchdogWakeSignal = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
+    private var lanRetryJob: Job? = null
+    @Volatile
+    private var bleStopJob: Job? = null
+    @Volatile
+    private var disconnectedFallbackJob: Job? = null
 
-    private val lanRetryRunnable = Runnable {
-        val paired = repo.getPairedMac()
-        connectLanIfPossible(paired?.lanIps ?: emptyList(), paired?.lanPort ?: 19527)
+    private fun isScreenInteractiveNow(): Boolean {
+        return runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isInteractive != false
+        }.getOrDefault(true)
+    }
+
+    fun onScreenInteractiveChanged(interactive: Boolean) {
+        if (interactive) {
+            consecutiveLanFailures.set(0)
+            consecutiveWanFailures.set(0)
+            consecutiveBleMisses.set(0)
+            lastLanAttemptElapsedMs.set(0L)
+            lastWanAttemptElapsedMs.set(0L)
+            watchdogWakeSignal.trySend(Unit)
+        }
     }
 
     private class IncomingPushTransfer(
@@ -343,12 +370,17 @@ class OmsTransportClient(
     private fun startBackgroundWatchdog() {
         scope.launch {
             while (true) {
-                delay(4500L)
+                val connected = _activeTierFlow.value != "DISCONNECTED"
+                val interactive = isScreenInteractiveNow()
+                val sleepMs = ReconnectBackoffPolicy.watchdogTickDelayMs(connected, interactive)
+                withTimeoutOrNull(sleepMs) { watchdogWakeSignal.receive() }
                 try {
                     flushOutboxQueue()
                     val now = System.currentTimeMillis()
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val screenInteractive = isScreenInteractiveNow()
                     for ((source, link) in secureLinks) {
-                        if (!isSourceCurrent(source) || (link.phase != SecurePhase.ACTIVE && SystemClock.elapsedRealtime() >= link.expiresAt)) {
+                        if (!isSourceCurrent(source) || (link.phase != SecurePhase.ACTIVE && nowElapsed >= link.expiresAt)) {
                             closeSecureSource(source, "Secure handshake expired or connection replaced")
                         }
                     }
@@ -385,9 +417,23 @@ class OmsTransportClient(
                         if (!sourceAuthenticated(btSource)) {
                             startBleNearFieldScanner()
                         }
-                        connectLanIfPossible(paired.lanIps, paired.lanPort)
+                        val minLanInterval = ReconnectBackoffPolicy.lanRetryDelayMs(
+                            consecutiveLanFailures.get(),
+                            screenInteractive
+                        )
+                        val lastLan = lastLanAttemptElapsedMs.get()
+                        if (lastLan == 0L || nowElapsed - lastLan >= minLanInterval) {
+                            connectLanIfPossible(paired.lanIps, paired.lanPort)
+                        }
                         if (wanWebSocket == null && !sourceAuthenticated(btSource)) {
-                            connectWanIfConfigured()
+                            val minWanInterval = ReconnectBackoffPolicy.wanRetryDelayMs(
+                                consecutiveWanFailures.get(),
+                                screenInteractive
+                            )
+                            val lastWan = lastWanAttemptElapsedMs.get()
+                            if (lastWan == 0L || nowElapsed - lastWan >= minWanInterval) {
+                                connectWanIfConfigured()
+                            }
                         }
                     } else if (wanWebSocket != null) {
                         wanWebSocket?.let { closeSecureSource(FrameSource("WAN_WEBRTC", it, null), "Connection replaced") }
@@ -479,10 +525,15 @@ class OmsTransportClient(
                 override fun onAvailable(network: Network) {
                     cachedWifiNetwork = network
                     cachedLanHttpClient = null
+                    consecutiveLanFailures.set(0)
+                    consecutiveWanFailures.set(0)
+                    lastLanAttemptElapsedMs.set(0L)
+                    lastWanAttemptElapsedMs.set(0L)
                     traceConnection(ConnectionDiagnostics.Event.WIFI_AVAILABLE, affectState = _activeTierFlow.value != "LAN_WS" && isV2Pairing(repo.getPairedMac()))
                     if (_activeTierFlow.value != "LAN_WS" || lanWebSocket == null) {
                         scheduleLanReconnect(150L)
                     }
+                    watchdogWakeSignal.trySend(Unit)
                 }
 
                 override fun onLost(network: Network) {
@@ -497,9 +548,18 @@ class OmsTransportClient(
         }
     }
 
-    private fun scheduleLanReconnect(delayMs: Long = 3000L) {
-        mainHandler.removeCallbacks(lanRetryRunnable)
-        mainHandler.postDelayed(lanRetryRunnable, delayMs)
+    private fun scheduleLanReconnect(delayMs: Long = -1L) {
+        val effectiveDelayMs = if (delayMs >= 0L) {
+            delayMs
+        } else {
+            ReconnectBackoffPolicy.lanRetryDelayMs(consecutiveLanFailures.get(), isScreenInteractiveNow())
+        }
+        lanRetryJob?.cancel()
+        lanRetryJob = scope.launch {
+            delay(effectiveDelayMs)
+            val paired = repo.getPairedMac()
+            connectLanIfPossible(paired?.lanIps ?: emptyList(), paired?.lanPort ?: 19527)
+        }
     }
 
     /**
@@ -892,14 +952,18 @@ class OmsTransportClient(
     }
 
     fun startAutoConnect() {
-        val paired = repo.getPairedMac()?.takeIf { isV2Pairing(it) } ?: return
-        startBleNearFieldScanner()
-        connectLanIfPossible(paired.lanIps, paired.lanPort)
-        mainHandler.postDelayed({
+        scope.launch {
+            val paired = repo.getPairedMac()?.takeIf { isV2Pairing(it) } ?: return@launch
+            consecutiveLanFailures.set(0)
+            consecutiveWanFailures.set(0)
+            consecutiveBleMisses.set(0)
+            startBleNearFieldScanner()
+            connectLanIfPossible(paired.lanIps, paired.lanPort)
+            delay(1200L)
             if (_activeTierFlow.value == "DISCONNECTED") {
                 connectWanIfConfigured()
             }
-        }, 1200L)
+        }
     }
 
     fun onWanRelayConfigUpdated() {
@@ -956,6 +1020,9 @@ class OmsTransportClient(
             if (!isSourceAuthenticated("BT_RFCOMM", null)) {
                 startBleNearFieldScanner(forceRestart = true)
             }
+            consecutiveLanFailures.set(0)
+            consecutiveWanFailures.set(0)
+            consecutiveBleMisses.set(0)
             isConnectingLan.set(false)
             val port = paired.lanPort
             val discovered = discoverMacOnLan(port, paired.macId, allowSubnetScan = true)
@@ -1043,11 +1110,12 @@ class OmsTransportClient(
         val paired = repo.getPairedMac()?.takeIf { isV2Pairing(it) } ?: return
         if (pairingWebSocket != null || !isConnectingLan.compareAndSet(false, true)) return
         val generation = synchronized(connectionLock) { lanGeneration.incrementAndGet() }
-        traceConnection(if (findNonVpnWifiNetwork() == null) ConnectionDiagnostics.Event.WIFI_UNAVAILABLE
-            else ConnectionDiagnostics.Event.CONNECTING, attempt = generation)
+        lastLanAttemptElapsedMs.set(SystemClock.elapsedRealtime())
 
         scope.launch {
             try {
+                traceConnection(if (findNonVpnWifiNetwork() == null) ConnectionDiagnostics.Event.WIFI_UNAVAILABLE
+                    else ConnectionDiagnostics.Event.CONNECTING, attempt = generation)
                 val phoneIps = getLocalPhoneWifiIpv4s()
                 val phonePrefixes = phoneIps.mapNotNull { ip ->
                     val parts = ip.split(".")
@@ -1096,12 +1164,13 @@ class OmsTransportClient(
                 val targetIp = reachableConfig?.lanIps?.firstOrNull() ?: candidateIps.firstOrNull()
                 val targetPort = reachableConfig?.lanPort ?: port
                 if (targetIp.isNullOrBlank()) {
+                    consecutiveLanFailures.incrementAndGet()
                     if (generation == lanGeneration.get()) {
                         traceConnection(if (findNonVpnWifiNetwork() == null) ConnectionDiagnostics.Event.WIFI_UNAVAILABLE
                             else ConnectionDiagnostics.Event.MAC_UNREACHABLE, attempt = generation)
                     }
                     isConnectingLan.set(false)
-                    scheduleLanReconnect(3500L)
+                    scheduleLanReconnect()
                     return@launch
                 }
 
@@ -1113,8 +1182,9 @@ class OmsTransportClient(
                 }
                 client.newWebSocket(req, secureSocketListener("LAN_WS", generation))
             } catch (_: Throwable) {
+                consecutiveLanFailures.incrementAndGet()
                 isConnectingLan.set(false)
-                scheduleLanReconnect(3500L)
+                scheduleLanReconnect()
             }
         }
     }
@@ -1186,10 +1256,19 @@ class OmsTransportClient(
     }
 
     fun connectWanIfConfigured(force: Boolean = false) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            scope.launch { connectWanIfConfiguredInternal(force) }
+        } else {
+            connectWanIfConfiguredInternal(force)
+        }
+    }
+
+    private fun connectWanIfConfiguredInternal(force: Boolean) {
         val paired = repo.getPairedMac()?.takeIf { isV2Pairing(it) } ?: return
         if (!force && _activeTierFlow.value == "LAN_WS" && lanWebSocket != null && isSourceAuthenticated("LAN_WS", lanWebSocket)) {
             return
         }
+        lastWanAttemptElapsedMs.set(SystemClock.elapsedRealtime())
         val syncedRelay = com.oms.client.OmsApplication.instance?.edgeStore?.loadWanRelayConfig()
         if (syncedRelay != null) {
             if (!syncedRelay.enabled) return
@@ -1288,6 +1367,7 @@ class OmsTransportClient(
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     didOpen = true
                     isConnectingWan.set(false)
+                    consecutiveWanFailures.set(0)
                     var replaced: FrameSource? = null
                     val accepted = synchronized(connectionLock) {
                         val currentCfg = repo.getPairedMac()
@@ -1378,6 +1458,7 @@ class OmsTransportClient(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     isConnectingWan.set(false)
+                    consecutiveWanFailures.incrementAndGet()
                     if (!didOpen && !preferDefaultWanSocketFactory && findNonVpnInternetNetwork() != null) {
                         preferDefaultWanSocketFactory = true
                         cachedWanHttpClient = null
@@ -1521,9 +1602,11 @@ class OmsTransportClient(
                             replaced = lanWebSocket?.let { FrameSource(tier, it, null) }
                             lanWebSocket = webSocket
                             isConnectingLan.set(false)
+                            consecutiveLanFailures.set(0)
                         } else {
                             replaced = wanWebSocket?.let { FrameSource(tier, it, null) }
                             wanWebSocket = webSocket
+                            consecutiveWanFailures.set(0)
                         }
                         beginSecureSource(source, config, pairing)
                         true
@@ -1585,6 +1668,7 @@ class OmsTransportClient(
                         isConnectingLan.set(false)
                     }
                     if (generation == lanGeneration.get()) {
+                        consecutiveLanFailures.incrementAndGet()
                         if (!isSourceAuthenticated("BT_RFCOMM", null)) {
                             startBleNearFieldScanner()
                         }
@@ -1594,13 +1678,18 @@ class OmsTransportClient(
                                 cachedLanHttpClient = null
                             }
                             val paired = repo.getPairedMac()
-                            if (paired != null) {
-                                scope.launch {
-                                    discoverMacOnLan(paired.lanPort, paired.macId, allowSubnetScan = false)
+                            val nowElapsed = SystemClock.elapsedRealtime()
+                            val discoveryCooldown = ReconnectBackoffPolicy.lanDiscoveryCooldownMs(isScreenInteractiveNow())
+                            val lastDisc = lastLanDiscoveryElapsedMs.get()
+                            if (paired != null && (lastDisc == 0L || nowElapsed - lastDisc >= discoveryCooldown)) {
+                                if (lastLanDiscoveryElapsedMs.compareAndSet(lastDisc, nowElapsed)) {
+                                    scope.launch {
+                                        discoverMacOnLan(paired.lanPort, paired.macId, allowSubnetScan = false)
+                                    }
                                 }
                             }
                         }
-                        scheduleLanReconnect(3000L)
+                        scheduleLanReconnect()
                     }
                 }
             }
@@ -1704,14 +1793,20 @@ class OmsTransportClient(
             }
             val scanner = adapter.bluetoothLeScanner ?: return
             val now = SystemClock.elapsedRealtime()
+            val screenInteractive = isScreenInteractiveNow()
+            val scanWindowMs = ReconnectBackoffPolicy.bleScanWindowMs(screenInteractive)
+            val scanCooldownMs = ReconnectBackoffPolicy.bleScanCooldownMs(
+                consecutiveBleMisses.get(),
+                screenInteractive
+            )
             if (isBleScanning.get()) {
-                if (forceRestart || now - lastBleScanStartMs > 10_000L) {
+                if (forceRestart || now - lastBleScanStartMs > scanWindowMs + 2_000L) {
                     stopBleNearFieldScan()
                 } else {
                     return
                 }
             }
-            if (!forceRestart && lastBleScanStartMs > 0L && now - lastBleScanStartMs < 7_000L) {
+            if (!forceRestart && lastBleScanStartMs > 0L && now - lastBleScanStartMs < scanCooldownMs) {
                 return
             }
             if (!isBleScanning.compareAndSet(false, true)) return
@@ -1720,8 +1815,13 @@ class OmsTransportClient(
             val filter = ScanFilter.Builder()
                 .setServiceUuid(ParcelUuid(BLE_SERVICE_UUID))
                 .build()
+            val scanMode = if (!forceRestart && ReconnectBackoffPolicy.useLowPowerBleScan(screenInteractive)) {
+                ScanSettings.SCAN_MODE_LOW_POWER
+            } else {
+                ScanSettings.SCAN_MODE_LOW_LATENCY
+            }
             val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .setScanMode(scanMode)
                 .build()
 
             val scanCallback = object : ScanCallback() {
@@ -1734,6 +1834,7 @@ class OmsTransportClient(
 
                 override fun onScanResult(callbackType: Int, result: ScanResult) {
                     val device = result.device ?: return
+                    consecutiveBleMisses.set(0)
                     if (activeBleGatt == null) {
                         stopBleNearFieldScan()
                         bleConnectStartedAtMs = SystemClock.elapsedRealtime()
@@ -1872,11 +1973,14 @@ class OmsTransportClient(
             }
             activeBleScanCallback = scanCallback
             scanner.startScan(listOf(filter), settings, scanCallback)
-            mainHandler.postDelayed({
+            bleStopJob?.cancel()
+            bleStopJob = scope.launch {
+                delay(scanWindowMs)
                 if (activeBleScanCallback === scanCallback && isBleScanning.get()) {
+                    consecutiveBleMisses.incrementAndGet()
                     stopBleNearFieldScan()
                 }
-            }, 9500L)
+            }
         } catch (_: Throwable) {
             activeBleScanCallback = null
             isBleScanning.set(false)
@@ -1983,9 +2087,12 @@ class OmsTransportClient(
             check(isSourceCurrent(source) && secureLinks.putIfAbsent(source, link) == null)
         }
         traceConnection(ConnectionDiagnostics.Event.HANDSHAKE_STARTED, source.tier)
-        mainHandler.postDelayed({
-            if (secureLinks[source] === link && link.phase != SecurePhase.ACTIVE) closeSecureSource(source, "Secure handshake timed out")
-        }, 30_000)
+        scope.launch {
+            delay(30_000L)
+            if (secureLinks[source] === link && link.phase != SecurePhase.ACTIVE) {
+                closeSecureSource(source, "Secure handshake timed out")
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -2041,12 +2148,23 @@ class OmsTransportClient(
             stopScreenMirror()
         }
         if (_activeTierFlow.value == "DISCONNECTED") {
-            mainHandler.postDelayed({
+            disconnectedFallbackJob?.cancel()
+            disconnectedFallbackJob = scope.launch {
+                val delayMs = if (isScreenInteractiveNow()) 1500L else 5000L
+                delay(delayMs)
                 if (_activeTierFlow.value == "DISCONNECTED" && !isSourceAuthenticated("BT_RFCOMM", null)) {
                     startBleNearFieldScanner()
-                    connectWanIfConfigured()
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val minWanInterval = ReconnectBackoffPolicy.wanRetryDelayMs(
+                        consecutiveWanFailures.get(),
+                        isScreenInteractiveNow()
+                    )
+                    val lastWan = lastWanAttemptElapsedMs.get()
+                    if (wanWebSocket == null && (lastWan == 0L || nowElapsed - lastWan >= minWanInterval)) {
+                        connectWanIfConfigured()
+                    }
                 }
-            }, 1500L)
+            }
         }
     }
 
@@ -3730,6 +3848,22 @@ class OmsTransportClient(
         val subAction = params.optString("action", "status").lowercase()
         return when (subAction) {
             "status", "refresh" -> collectDeviceSnapshot()
+            "exit_reasons", "process_exits" -> {
+                val maxCount = params.optInt("limit", 8).coerceIn(1, 20)
+                val includeTrace = params.optBoolean("includeTrace", true)
+                val items = ProcessExitDiagnostics.collectExitReasonsJson(
+                    context = context,
+                    maxCount = maxCount,
+                    includeTrace = includeTrace
+                )
+                JSONObject().apply {
+                    put("ok", true)
+                    put("action", "exit_reasons")
+                    put("count", items.length())
+                    put("exits", items)
+                    put("diagnosticsText", connectionDiagnosticsText().take(4000))
+                }
+            }
             "find_phone" -> {
                 val text = params.optString("text", "正在寻找手机，我在这里！请查看青简咫尺。").ifBlank {
                     "正在寻找手机，我在这里！"

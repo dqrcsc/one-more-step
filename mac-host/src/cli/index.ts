@@ -1025,6 +1025,15 @@ async function main() {
       if (actionSub === "status" || actionSub === "info") {
         const res = await ipc.call("phone_device_control", { action: "status" });
         console.log(JSON.stringify(res, null, 2));
+      } else if (actionSub === "exits" || actionSub === "exit-reasons" || actionSub === "anr") {
+        const limit = Number(flags.limit || 8);
+        const includeTrace = flags["no-trace"] ? false : true;
+        const res = await ipc.call(
+          "phone_device_control",
+          { action: "exit_reasons", limit, includeTrace },
+          20000
+        );
+        console.log(JSON.stringify(res, null, 2));
       } else if (actionSub === "find" || actionSub === "ring") {
         const text =
           (flags.text as string) ||

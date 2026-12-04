@@ -18,6 +18,12 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.oms.client.OmsApplication
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Module 03: Screenshot & Camera Photo Instant-Send Floating Pill (`ScreenshotPillController`)
@@ -26,7 +32,11 @@ import com.oms.client.OmsApplication
  */
 class ScreenshotPillController(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+    )
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    @Volatile
     private var lastHandledId: Long = -1L
     private var currentPill: LinearLayout? = null
     private val autoDismissRunnable = Runnable { dismissPill() }
@@ -34,7 +44,7 @@ class ScreenshotPillController(private val context: Context) {
     private val mediaObserver = object : ContentObserver(mainHandler) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
             super.onChange(selfChange, uri)
-            checkLatestMediaImage()
+            ioScope.launch { checkLatestMediaImage() }
         }
     }
 
@@ -51,7 +61,8 @@ class ScreenshotPillController(private val context: Context) {
             context.contentResolver.unregisterContentObserver(mediaObserver)
         } catch (_: Throwable) {
         }
-        dismissPill()
+        ioScope.cancel()
+        mainHandler.post { dismissPill() }
     }
 
     companion object {
@@ -103,7 +114,7 @@ class ScreenshotPillController(private val context: Context) {
                             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                             id
                         )
-                        showFloatingPill(contentUri, name, isScreenshot)
+                        mainHandler.post { showFloatingPill(contentUri, name, isScreenshot) }
                     }
                 }
             }

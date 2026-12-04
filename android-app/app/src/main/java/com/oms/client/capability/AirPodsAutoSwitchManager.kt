@@ -23,6 +23,7 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -75,7 +76,12 @@ class AirPodsAutoSwitchManager(
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
     )
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val workerThread = HandlerThread("oms-airpods-worker").apply {
+        isDaemon = true
+        start()
+    }
+    private val workerHandler = Handler(workerThread.looper)
+    private val mainHandler = workerHandler
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
@@ -144,7 +150,7 @@ class AirPodsAutoSwitchManager(
             } else if (profile == BluetoothProfile.HEADSET && proxy is BluetoothHeadset) {
                 headsetProxy = proxy
             }
-            reportStatusIfChanged(force = false)
+            workerHandler.post { reportStatusIfChanged(force = false) }
         }
 
         override fun onServiceDisconnected(profile: Int) {
@@ -181,7 +187,7 @@ class AirPodsAutoSwitchManager(
                         lastActiveAirpodsMac = normalizeMac(dev.address)
                         restoreTempMuteOnPhone()
                     }
-                    reportStatusIfChanged(force = true)
+                    workerHandler.post { reportStatusIfChanged(force = true) }
                 }
                 BluetoothDevice.ACTION_ACL_CONNECTED,
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
@@ -191,11 +197,15 @@ class AirPodsAutoSwitchManager(
                         @Suppress("DEPRECATION")
                         intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
                     }
-                    if (dev != null && isAirpodsDevice(dev)) {
-                        if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
-                            lastActiveAirpodsMac = normalizeMac(dev.address)
+                    if (dev != null) {
+                        workerHandler.post {
+                            if (isAirpodsDevice(dev)) {
+                                if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                                    lastActiveAirpodsMac = normalizeMac(dev.address)
+                                }
+                                workerHandler.postDelayed({ reportStatusIfChanged(force = true) }, 250L)
+                            }
                         }
-                        mainHandler.postDelayed({ reportStatusIfChanged(force = true) }, 250L)
                     }
                 }
             }

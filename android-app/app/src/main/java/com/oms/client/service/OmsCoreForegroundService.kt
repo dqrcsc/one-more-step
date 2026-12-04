@@ -135,7 +135,7 @@ class OmsCoreForegroundService : Service() {
         "BT_RFCOMM" -> "🔵 Mac 已连接 (近场蓝牙直连)"
         "WAN_WEBRTC" -> "🟣 Mac 已连接 (远程跨网通道)"
         else -> {
-            val hasClaw = OmsApplication.instance?.edgeStore?.loadClawBotAuth() != null
+            val hasClaw = OmsApplication.instance?.edgeStore?.hasClawBotAuthFast() == true
             if (hasClaw) "🌙 Mac 休眠/离线 · 尺素随身守护已就绪" else "⏳ 等待连接 Mac (支持离线暂存)"
         }
     }
@@ -146,9 +146,16 @@ class OmsCoreForegroundService : Service() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val app = OmsApplication.instance ?: return
                 when (intent?.action) {
-                    Intent.ACTION_SCREEN_ON -> app.wechatStandby.onScreenInteractiveChanged(true)
-                    Intent.ACTION_SCREEN_OFF -> app.wechatStandby.onScreenInteractiveChanged(false)
+                    Intent.ACTION_SCREEN_ON -> {
+                        app.transportClient.onScreenInteractiveChanged(true)
+                        app.wechatStandby.onScreenInteractiveChanged(true)
+                    }
+                    Intent.ACTION_SCREEN_OFF -> {
+                        app.transportClient.onScreenInteractiveChanged(false)
+                        app.wechatStandby.onScreenInteractiveChanged(false)
+                    }
                     Intent.ACTION_USER_PRESENT -> {
+                        app.transportClient.onScreenInteractiveChanged(true)
                         app.wechatStandby.onScreenInteractiveChanged(true)
                         app.proxyManager.prewarmAiEndpointsIfDue()
                     }
@@ -255,6 +262,11 @@ class OmsCoreForegroundService : Service() {
         screenshotWatcher?.stopWatching()
         smsObserver?.stopWatching()
         super.onDestroy()
+    }
+
+    override fun onTimeout(startId: Int) {
+        // Android 14+ / 15+ FGS timeout safety: stop cleanly instead of letting the OS trigger ANR / RemoteServiceException.
+        runCatching { stopSelf(startId) }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -8,6 +8,12 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Fallback SMS Inbox ContentObserver (`content://sms`).
@@ -17,6 +23,10 @@ import androidx.core.content.ContextCompat
 class SmsContentObserver(private val context: Context) :
     ContentObserver(Handler(Looper.getMainLooper())) {
 
+    private val ioScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> }
+    )
+    private val stateLock = Any()
     private var registered = false
     private var highWaterSmsId: Long = -1L
     private val processedSmsIds = LinkedHashSet<Long>()
@@ -24,13 +34,13 @@ class SmsContentObserver(private val context: Context) :
     fun startWatching() {
         if (registered) return
         try {
-            seedCurrentHighWaterId()
             context.contentResolver.registerContentObserver(
                 Uri.parse("content://sms"),
                 true,
                 this
             )
             registered = true
+            ioScope.launch { seedCurrentHighWaterId() }
         } catch (_: Throwable) {
         }
     }
@@ -48,7 +58,10 @@ class SmsContentObserver(private val context: Context) :
                 "_id DESC LIMIT 1"
             )?.use { c ->
                 if (c.moveToFirst()) {
-                    highWaterSmsId = maxOf(highWaterSmsId, c.getLong(0))
+                    val latest = c.getLong(0)
+                    synchronized(stateLock) {
+                        highWaterSmsId = maxOf(highWaterSmsId, latest)
+                    }
                 }
             }
         }
@@ -61,11 +74,12 @@ class SmsContentObserver(private val context: Context) :
         } catch (_: Throwable) {
         }
         registered = false
+        ioScope.cancel()
     }
 
     override fun onChange(selfChange: Boolean) {
         super.onChange(selfChange)
-        scanRecentInboxSms()
+        ioScope.launch { scanRecentInboxSms() }
     }
 
     private fun scanRecentInboxSms() {
@@ -77,11 +91,12 @@ class SmsContentObserver(private val context: Context) :
 
         try {
             val cutoffMs = System.currentTimeMillis() - 25_000L
+            val watermark = synchronized(stateLock) { highWaterSmsId }
             context.contentResolver.query(
                 Uri.parse("content://sms/inbox"),
                 arrayOf("_id", "address", "body", "date"),
-                if (highWaterSmsId >= 0L) "_id > ? AND date >= ?" else "date >= ?",
-                if (highWaterSmsId >= 0L) arrayOf(highWaterSmsId.toString(), cutoffMs.toString()) else arrayOf(cutoffMs.toString()),
+                if (watermark >= 0L) "_id > ? AND date >= ?" else "date >= ?",
+                if (watermark >= 0L) arrayOf(watermark.toString(), cutoffMs.toString()) else arrayOf(cutoffMs.toString()),
                 "_id ASC LIMIT 5"
             )?.use { cursor ->
                 val idIdx = cursor.getColumnIndex("_id")
@@ -91,12 +106,16 @@ class SmsContentObserver(private val context: Context) :
                 while (cursor.moveToNext()) {
                     val smsId = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
                     if (smsId >= 0L) {
-                        highWaterSmsId = maxOf(highWaterSmsId, smsId)
-                        if (!processedSmsIds.add(smsId)) continue
-                        while (processedSmsIds.size > 64) {
-                            val oldest = processedSmsIds.iterator().next()
-                            processedSmsIds.remove(oldest)
+                        val isNew = synchronized(stateLock) {
+                            highWaterSmsId = maxOf(highWaterSmsId, smsId)
+                            val added = processedSmsIds.add(smsId)
+                            while (processedSmsIds.size > 64) {
+                                val oldest = processedSmsIds.iterator().next()
+                                processedSmsIds.remove(oldest)
+                            }
+                            added
                         }
+                        if (!isNew) continue
                     }
                     val body = if (bodyIdx >= 0) cursor.getString(bodyIdx) else null
                     val addr = if (addrIdx >= 0) cursor.getString(addrIdx) else null

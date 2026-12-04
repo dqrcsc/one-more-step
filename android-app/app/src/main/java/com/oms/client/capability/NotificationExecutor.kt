@@ -338,50 +338,51 @@ object NotificationExecutor {
                     ttsInitializing = false
                     if (status == TextToSpeech.SUCCESS) {
                         val engine = ttsEngine
-                        val res = engine?.setLanguage(Locale.SIMPLIFIED_CHINESE)
-                        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                            engine?.language = Locale.getDefault()
-                        }
-                        try {
-                            val bestVoice = engine?.voices
-                                ?.filter { v ->
-                                    v.locale?.language?.lowercase() == "zh" &&
-                                        !v.isNetworkConnectionRequired
+                        ioExecutor.execute {
+                            runCatching {
+                                val res = engine?.setLanguage(Locale.SIMPLIFIED_CHINESE)
+                                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                    engine?.language = Locale.getDefault()
                                 }
-                                ?.maxWithOrNull(
-                                    compareBy<android.speech.tts.Voice> { it.quality }
-                                        .thenBy { -it.latency }
-                                        .thenBy { it.name.contains("female", ignoreCase = true) || it.name.contains("local", ignoreCase = true) }
-                                )
-                            if (bestVoice != null) {
-                                engine.voice = bestVoice
-                            }
-                            engine?.setPitch(1.0f)
-                            engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                override fun onStart(utteranceId: String?) {
-                                    val uttGen = extractGenFromUtteranceId(utteranceId)
-                                    if (uttGen != null && uttGen == playbackGeneration.get()) {
-                                        _isSpeakingFlow.value = true
+                                val bestVoice = engine?.voices
+                                    ?.filter { v ->
+                                        v.locale?.language?.lowercase() == "zh" &&
+                                            !v.isNetworkConnectionRequired
                                     }
+                                    ?.maxWithOrNull(
+                                        compareBy<android.speech.tts.Voice> { it.quality }
+                                            .thenBy { -it.latency }
+                                            .thenBy { it.name.contains("female", ignoreCase = true) || it.name.contains("local", ignoreCase = true) }
+                                    )
+                                if (bestVoice != null) {
+                                    engine.voice = bestVoice
                                 }
+                                engine?.setPitch(1.0f)
+                                engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                    override fun onStart(utteranceId: String?) {
+                                        val uttGen = extractGenFromUtteranceId(utteranceId)
+                                        if (uttGen != null && uttGen == playbackGeneration.get()) {
+                                            _isSpeakingFlow.value = true
+                                        }
+                                    }
 
-                                override fun onDone(utteranceId: String?) {
-                                    val uttGen = extractGenFromUtteranceId(utteranceId) ?: return
-                                    if (utteranceId?.endsWith("_last") == true) {
+                                    override fun onDone(utteranceId: String?) {
+                                        val uttGen = extractGenFromUtteranceId(utteranceId) ?: return
+                                        if (utteranceId?.endsWith("_last") == true) {
+                                            onPlaybackFinished(uttGen)
+                                        }
+                                    }
+
+                                    @Deprecated("Deprecated in Java")
+                                    override fun onError(utteranceId: String?) {
+                                        val uttGen = extractGenFromUtteranceId(utteranceId) ?: return
                                         onPlaybackFinished(uttGen)
                                     }
-                                }
-
-                                @Deprecated("Deprecated in Java")
-                                override fun onError(utteranceId: String?) {
-                                    val uttGen = extractGenFromUtteranceId(utteranceId) ?: return
-                                    onPlaybackFinished(uttGen)
-                                }
-                            })
-                        } catch (_: Throwable) {
+                                })
+                            }
+                            ttsReady = true
+                            mainHandler.post { flushPendingSpeechQueue() }
                         }
-                        ttsReady = true
-                        flushPendingSpeechQueue()
                     }
                 }
             }

@@ -172,7 +172,11 @@ class OmsApplication : Application() {
         wechatStandby.start()
 
         NotificationExecutor.ensureChannelsAndTts(this)
-        ShareReceiverActivity.publishDirectShareShortcuts(this)
+        appScope.launch {
+            // Warm EdgeSecureStore cache & publish shortcuts off Main Thread so cold background restarts never ANR
+            runCatching { edgeStore.loadClawBotAuth() }
+            runCatching { ShareReceiverActivity.publishDirectShareShortcuts(this@OmsApplication) }
+        }
         transportClient.startAutoConnect()
     }
 

@@ -1547,9 +1547,13 @@ export class PhoneSessionManager extends EventEmitter {
       || !status.permissions || typeof status.permissions !== "object" || Array.isArray(status.permissions)
       || Object.values(status.permissions).some((v) => typeof v !== "boolean")) throw new Error("Invalid encrypted device snapshot");
     // Diagnostic extensions are fetched over authenticated RPC. They are not
-    // trusted handshake metadata; discard this optional field while retaining
+    // trusted handshake metadata; discard these optional fields while retaining
     // the full envelope limit and all required snapshot validation.
-    const { airpodsAutoSwitchDiagnostics: _diagnostics, ...handshakeStatus } = status;
+    const {
+      airpodsAutoSwitchDiagnostics: _diagnostics,
+      recentProcessExits: _exitDiag,
+      ...handshakeStatus
+    } = status;
     for (const [key, value] of Object.entries(handshakeStatus)) {
       if (["permissions", "lanIps"].includes(key)) continue;
       if (key === "pairedAirpods" && Array.isArray(value) && value.length <= 32 && value.every((item) =>

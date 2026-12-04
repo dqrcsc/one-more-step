@@ -83,6 +83,12 @@ data class PendingDeferredMessage(
 class EdgeSecureStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("oms_edge_secure_v2", Context.MODE_PRIVATE)
     private val lock = Any()
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
+    // Keyed by prefKey -> (rawCipherText to parsedMap) so repeated reads avoid AndroidKeyStore Binder IPC & JSON re-parse.
+    private val decryptedObjCache = HashMap<String, Pair<String, Map<String, Any?>>>()
+    @Volatile
+    private var cachedHasClawBotAuth: Boolean? = null
 
     companion object {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -90,10 +96,14 @@ class EdgeSecureStore(context: Context) {
     }
 
     private fun getOrCreateKey(): SecretKey? {
+        cachedSecretKey?.let { return it }
         return try {
             val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
             val existing = (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-            if (existing != null) return existing
+            if (existing != null) {
+                cachedSecretKey = existing
+                return existing
+            }
             val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
             kg.init(
                 KeyGenParameterSpec.Builder(
@@ -105,12 +115,13 @@ class EdgeSecureStore(context: Context) {
                     .setKeySize(256)
                     .build()
             )
-            kg.generateKey()
+            kg.generateKey().also { cachedSecretKey = it }
         } catch (_: Throwable) {
             null
         }
     }
 
+    @Suppress("UNCHECKED_CAST")
     private fun writeEncryptedJson(prefKey: String, data: Any?) {
         val plain = MiniJson.stringify(data)
         val key = getOrCreateKey() ?: return
@@ -119,13 +130,27 @@ class EdgeSecureStore(context: Context) {
             cipher.init(Cipher.ENCRYPT_MODE, key)
             val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
             val ctB64 = Base64.encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
-            prefs.edit().putString(prefKey, "v2:$ivB64:$ctB64").apply()
+            val encoded = "v2:$ivB64:$ctB64"
+            prefs.edit().putString(prefKey, encoded).apply()
+            val mapData = (data as? Map<String, Any?>) ?: runCatching { MiniJson.parseObject(plain) }.getOrNull()
+            if (mapData != null) {
+                decryptedObjCache[prefKey] = encoded to mapData
+            } else {
+                decryptedObjCache.remove(prefKey)
+            }
         } catch (_: Throwable) {
+            decryptedObjCache.remove(prefKey)
         }
     }
 
     private fun readEncryptedJsonObj(prefKey: String): Map<String, Any?>? {
-        val raw = prefs.getString(prefKey, null) ?: return null
+        val raw = prefs.getString(prefKey, null) ?: run {
+            decryptedObjCache.remove(prefKey)
+            return null
+        }
+        decryptedObjCache[prefKey]?.let { (cachedRaw, cachedMap) ->
+            if (cachedRaw == raw) return cachedMap
+        }
         if (!raw.startsWith("v2:")) return null
         val parts = raw.split(':', limit = 3)
         if (parts.size != 3) return null
@@ -136,16 +161,25 @@ class EdgeSecureStore(context: Context) {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
             val plain = String(cipher.doFinal(ct), Charsets.UTF_8)
-            MiniJson.parseObject(plain)
+            MiniJson.parseObject(plain).also { parsed ->
+                decryptedObjCache[prefKey] = raw to parsed
+            }
         } catch (_: Throwable) {
             null
         }
     }
 
+    /**
+     * Lock-free, IPC-free check safe to call on Android Main Thread (e.g. ForegroundService notifications).
+     */
+    fun hasClawBotAuthFast(): Boolean = cachedHasClawBotAuth ?: false
+
     @Suppress("UNCHECKED_CAST")
     fun saveSyncedEdgeConfig(rawParamsJson: String) = synchronized(lock) {
         val m = MiniJson.parseObject(rawParamsJson)
         writeEncryptedJson("edge_config", m)
+        val cm = m["clawbotAuth"] as? Map<String, Any?>
+        cachedHasClawBotAuth = !cm?.get("botToken")?.toString()?.trim().isNullOrEmpty()
         val ssidHint = m["pairedLanSsidHint"]?.toString()?.trim().orEmpty()
         if (ssidHint.isNotEmpty()) {
             prefs.edit().putString("paired_lan_ssid_hint", ssidHint).apply()
@@ -195,10 +229,20 @@ class EdgeSecureStore(context: Context) {
 
     @Suppress("UNCHECKED_CAST")
     fun loadClawBotAuth(): ClawBotAuthConfig? = synchronized(lock) {
-        val m = readEncryptedJsonObj("edge_config") ?: return null
-        val cm = m["clawbotAuth"] as? Map<String, Any?> ?: return null
+        val m = readEncryptedJsonObj("edge_config") ?: run {
+            cachedHasClawBotAuth = false
+            return null
+        }
+        val cm = m["clawbotAuth"] as? Map<String, Any?> ?: run {
+            cachedHasClawBotAuth = false
+            return null
+        }
         val tok = cm["botToken"]?.toString()?.trim().orEmpty()
-        if (tok.isEmpty()) return null
+        if (tok.isEmpty()) {
+            cachedHasClawBotAuth = false
+            return null
+        }
+        cachedHasClawBotAuth = true
         ClawBotAuthConfig(
             botToken = tok,
             baseUrl = cm["baseUrl"]?.toString()?.ifBlank { "https://ilinkai.weixin.qq.com" } ?: "https://ilinkai.weixin.qq.com",
