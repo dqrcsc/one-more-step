@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -48,20 +48,20 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Run Android JVM unit tests
         working-directory: android-app
-        run: ./gradlew --no-daemon :core:net-proxy:test :core:ai-engine:test :app:testDebugUnitTest
+        run: ./gradlew --no-daemon -I ../.github/gradle/ci-maven-mirror.init.gradle :core:net-proxy:test :core:ai-engine:test :app:testDebugUnitTest
 
       - name: Verify Release APK compilation (ephemeral CI signing)
         working-directory: android-app
@@ -78,4 +78,4 @@ jobs:
             -keypass "$OMS_KEY_PASSWORD" \
             -keyalg RSA -keysize 2048 -validity 30 \
             -dname "CN=OneMoreStep CI Check"
-          ./gradlew --no-daemon :app:assembleRelease
+          ./gradlew --no-daemon -I ../.github/gradle/ci-maven-mirror.init.gradle :app:assembleRelease

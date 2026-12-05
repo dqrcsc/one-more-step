@@ -1,0 +1,21 @@
+// CI-only Gradle init script to mitigate Maven Central HTTP 429 rate-limiting on shared GitHub Actions runners.
+// Adds Google's official GCS-backed Maven Central mirror ahead of repo.maven.apache.org while keeping
+// settings.gradle.kts repositories (google, mavenCentral, gradlePluginPortal) intact as fallback.
+
+def googleMavenCentralMirror = "https://maven-central.storage-download.googleapis.com/maven2"
+
+beforeSettings { settings ->
+    settings.pluginManagement.repositories {
+        maven {
+            name = "GoogleMavenCentralMirror"
+            url = uri(googleMavenCentralMirror)
+        }
+        google()
+    }
+    settings.dependencyResolutionManagement.repositories {
+        maven {
+            name = "GoogleMavenCentralMirror"
+            url = uri(googleMavenCentralMirror)
+        }
+    }
+}

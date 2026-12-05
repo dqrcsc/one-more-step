@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -57,17 +57,17 @@ jobs:
           bun run test && bun run test:wx
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Android JVM unit tests
         working-directory: android-app
-        run: ./gradlew --no-daemon :core:net-proxy:test :core:ai-engine:test :app:testDebugUnitTest
+        run: ./gradlew --no-daemon -I ../.github/gradle/ci-maven-mirror.init.gradle :core:net-proxy:test :core:ai-engine:test :app:testDebugUnitTest
 
   build-and-publish:
     name: Build Signed APK & Publish OTA
@@ -76,7 +76,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -105,13 +105,13 @@ jobs:
           echo "Detected OneMoreStep v${VERSION_NAME} (versionCode=${VERSION_CODE}, channel=${CHANNEL})"
 
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       - name: Decode signing keystore
         env:
@@ -131,7 +131,7 @@ jobs:
           OMS_KEYSTORE_PASSWORD: ${{ secrets.OMS_KEYSTORE_PASSWORD || 'android' }}
           OMS_KEY_ALIAS: ${{ secrets.OMS_KEY_ALIAS || 'androiddebugkey' }}
           OMS_KEY_PASSWORD: ${{ secrets.OMS_KEY_PASSWORD || 'android' }}
-        run: ./gradlew --no-daemon :app:assembleRelease
+        run: ./gradlew --no-daemon -I ../.github/gradle/ci-maven-mirror.init.gradle :app:assembleRelease
 
       - name: Verify APK signature and compute digests
         id: apk
@@ -177,7 +177,7 @@ jobs:
           echo "cert_sha256=${ACTUAL_CERT}" >> "$GITHUB_OUTPUT"
 
       - name: Upload APK build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: OneMoreStep-v${{ steps.meta.outputs.version_name }}-vc${{ steps.meta.outputs.version_code }}
           path: |
