@@ -2075,6 +2075,9 @@ export class OmsDaemon {
               );
             }
             reply({ result: res });
+          } else if (req.method === "agent.agy.history") {
+            const p = (req.params || {}) as { query?: string; offset?: number };
+            reply({ result: this.agentHub.listAgyHistory(p.query, p.offset) });
           } else if (req.method === "agent.sessions.list") {
             const p = (req.params || {}) as { limit?: number };
             reply({ result: { sessions: this.agentHub.listSessions(p.limit ?? 96) } });

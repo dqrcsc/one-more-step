@@ -1205,10 +1205,11 @@ fun MissionHubWorkspaceView(
         mutableStateOf(app.edgeStore.loadExpandedProjectPaths("mission"))
     }
     val showAllProjectSessions = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
-    var showDispatchSheet by remember { mutableStateOf(false) }
+    var showDispatchSheet by remember(activeMacId) { mutableStateOf(false) }
+    var showAgyHistory by remember(activeMacId) { mutableStateOf(false) }
     var showMacDropSheet by remember { mutableStateOf(false) }
     var dispatchInitialPrompt by remember { mutableStateOf("") }
-    var dispatchInitialProjectPath by remember { mutableStateOf("") }
+    var dispatchInitialProjectPath by remember(activeMacId) { mutableStateOf("") }
 
     LaunchedEffect(Unit, macConnected) {
         if (macConnected) coordinator.refreshAgentSessions()
@@ -1539,6 +1540,11 @@ fun MissionHubWorkspaceView(
                     }
                 }
 
+                if (backendFilter == "agy") {
+                    item(key = "agy_history") {
+                        OmsTogglePill("查找全部历史会话 · 跨项目", false, { showAgyHistory = true }, icon = OmsIcons.Clock)
+                    }
+                }
                 if (filteredSessions.isEmpty()) {
                     item(key = "empty_agent_sessions") {
                         Column(
@@ -1596,6 +1602,13 @@ fun MissionHubWorkspaceView(
         } else {
             // Sub-view 2: Cross-Device Dropzone (Replaces Legacy MainActivity Timeline!)
             CrossDeviceDropzoneList(streamItems = streamItems)
+        }
+    }
+
+    if (showAgyHistory) {
+        AgyHistoryDialog(coordinator, onClose = { showAgyHistory = false }) { session ->
+            showAgyHistory = false
+            coordinator.selectAndLoadAgentSession(session)
         }
     }
 
@@ -2497,6 +2510,7 @@ private fun AgentSessionDetailScreen(
             ) {
                 Text(
                     text = when {
+                        !session.canContinue && session.backend == "agy" -> "原会话数据库或项目目录不可用，仅可查看已有记录"
                         !session.canContinue -> "该会话属于纯云端对话，本地无轨迹文件且不支持本地 CLI 原位接续；如需执行新任务请返回列表点击「派发任务」"
                         macConnected -> "当前会话暂无历史消息记录，可在下方直接发送指令开始对话"
                         else -> "未连通 Mac，恢复连接后可查看完整历史消息"
@@ -2612,7 +2626,8 @@ private fun AgentSessionDetailScreen(
             ) {
                 Icon(OmsIcons.Sparkles, contentDescription = null, tint = palette.textTertiary, modifier = Modifier.size(15.dp))
                 Text(
-                    text = "该会话为纯云端记录，不支持本地 CLI 原位接续；请返回任务舱新建本地会话",
+                    text = if (session.backend == "agy") "无法确认原会话数据库和项目目录，仅可查看"
+                        else "该会话为纯云端记录，不支持本地 CLI 原位接续；请返回任务舱新建本地会话",
                     color = palette.textSecondary,
                     fontSize = 13.sp,
                     lineHeight = 18.sp
@@ -2742,6 +2757,97 @@ private fun ToolStepAccordionView(steps: List<RemoteAgentStepUi>) {
 }
 
 @Composable
+private fun AgyHistoryDialog(
+    coordinator: CockpitRuntimeCoordinator,
+    onClose: () -> Unit,
+    dispatch: Boolean = false,
+    projectOnly: Boolean = false,
+    initialQuery: String = "",
+    onSelect: (RemoteAgentSessionUi) -> Unit
+) {
+    val palette = OmsTheme.colors
+    var query by remember { mutableStateOf(initialQuery) }
+    var offset by remember(query) { mutableStateOf(0) }
+    var retry by remember { mutableStateOf(0) }
+    var page by remember(query, offset, retry) { mutableStateOf<Pair<List<RemoteAgentSessionUi>, Int>?>(null) }
+    var failure by remember(query, offset, retry) { mutableStateOf<String?>(null) }
+    LaunchedEffect(query, offset, retry) {
+        try {
+            if (query.isNotBlank()) delay(300)
+            page = coordinator.loadAgyHistory(query.trim(), offset)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            failure = e.message ?: "读取失败，请重试"
+        }
+    }
+    Dialog(onDismissRequest = onClose) {
+        OmsSurfaceCard(containerColor = palette.composer, modifier = Modifier.fillMaxWidth().heightIn(max = 540.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Antigravity 历史会话", color = palette.textPrimary, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                OmsCircleIconButton(OmsIcons.Close, "关闭", size = 32.dp, iconSize = 16.dp, onClick = onClose)
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp)
+                    .background(palette.subtleSurface, RoundedCornerShape(12.dp)).padding(12.dp),
+                textStyle = TextStyle(color = palette.textPrimary, fontSize = 14.sp),
+                cursorBrush = SolidColor(palette.accent),
+                decorationBox = { field ->
+                    Box {
+                        if (query.isEmpty()) Text("搜索项目、路径或会话标题", color = palette.textTertiary, fontSize = 13.sp)
+                        field()
+                    }
+                }
+            )
+            val result = page
+            when {
+                failure != null -> {
+                    Text(failure.orEmpty(), color = palette.textSecondary)
+                    OmsTogglePill("重试", false, { retry++ })
+                }
+                result == null -> Text("正在读取 Mac 历史会话…", color = palette.textTertiary)
+                else -> {
+                    val (rows, total) = result
+                    if (rows.isEmpty()) Text("没有找到匹配的本地会话", color = palette.textSecondary)
+                    LazyColumn(
+                        modifier = Modifier.weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(rows, key = { it.sessionId }) { session ->
+                            val selectable = !dispatch || (session.canContinue && (projectOnly || session.status != "running"))
+                            OmsSurfaceCard(
+                                containerColor = palette.subtleSurface,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = if (selectable) ({ onSelect(session) }) else null
+                            ) {
+                                Text(session.title, color = palette.textPrimary, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text(session.workspacePath.ifBlank { "未归属工作区" }, color = palette.textSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                val hint = when {
+                                    !session.canContinue -> "仅查看"
+                                    projectOnly -> "选用此项目新建会话"
+                                    session.status == "running" -> "运行中"
+                                    dispatch -> "接续此会话"
+                                    else -> "查看会话"
+                                }
+                                Text("${formatCompactRelativeTime(session.updatedAtMs)} · $hint", color = palette.accent, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        if (offset > 0) OmsTogglePill("上一页", false, { offset = (offset - 30).coerceAtLeast(0) })
+                        if (rows.isNotEmpty()) Text("${offset + 1}–${offset + rows.size} / $total", color = palette.textTertiary, fontSize = 12.sp)
+                        if (rows.isNotEmpty() && offset + rows.size < total) OmsTogglePill("下一页", false, { offset += rows.size })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AgentDispatchSheetContent(
     coordinator: CockpitRuntimeCoordinator,
     macConnected: Boolean,
@@ -2754,14 +2860,22 @@ private fun AgentDispatchSheetContent(
 ) {
     val palette = OmsTheme.colors
     val scope = rememberCoroutineScope()
-    var selectedWorkspacePath by remember(projects, initialProjectPath) {
+    var selectedWorkspacePath by remember(initialProjectPath) {
         mutableStateOf(
             initialProjectPath.trim().ifBlank { projects.firstOrNull()?.projectPath.orEmpty() }
         )
     }
     var showProjectPickerDialog by remember { mutableStateOf(false) }
     var projectSearchText by remember { mutableStateOf("") }
-    var targetResumeSessionId by remember { mutableStateOf("") }
+    // Hold the selected session independently of the rolling recent catalog.
+    var chosenResumeSession by remember { mutableStateOf<RemoteAgentSessionUi?>(null) }
+    var showHistory by remember { mutableStateOf(false) }
+    var historyProjectOnly by remember { mutableStateOf(false) }
+    LaunchedEffect(projects, initialProjectPath) {
+        if (selectedWorkspacePath.isBlank() && chosenResumeSession == null) {
+            selectedWorkspacePath = projects.firstOrNull()?.projectPath.orEmpty()
+        }
+    }
     var showSessionDropdown by remember { mutableStateOf(false) }
     var newBackend by remember(initialBackend) {
         mutableStateOf(
@@ -2783,8 +2897,16 @@ private fun AgentDispatchSheetContent(
         if (norm.isEmpty()) sessions
         else sessions.filter { it.workspacePath.trim().trimEnd('/') == norm }
     }
-    val chosenResumeSession = remember(projectSessions, targetResumeSessionId) {
-        projectSessions.firstOrNull { it.sessionId == targetResumeSessionId }
+    if (showHistory) {
+        AgyHistoryDialog(
+            coordinator, onClose = { showHistory = false }, dispatch = true,
+            projectOnly = historyProjectOnly, initialQuery = if (historyProjectOnly) projectSearchText else ""
+        ) { session ->
+            selectedWorkspacePath = session.workspacePath
+            chosenResumeSession = if (historyProjectOnly) null else session
+            newBackend = session.backend
+            showHistory = false
+        }
     }
 
     Column(
@@ -2795,7 +2917,15 @@ private fun AgentDispatchSheetContent(
             .padding(horizontal = 18.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("远程派单至 Mac 重脑", color = palette.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("远程派单", color = palette.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            if (newBackend == "agy") {
+                OmsTogglePill("跨项目查找历史", false, {
+                    historyProjectOnly = false
+                    showHistory = true
+                }, icon = OmsIcons.Clock)
+            }
+        }
 
         // 1. Target Project Selector
         OmsSurfaceCard(
@@ -2848,7 +2978,7 @@ private fun AgentDispatchSheetContent(
                         Text("会话模式", color = palette.textTertiary, fontSize = 11.sp)
                         Text(
                             text = if (chosenResumeSession == null) "开启全新独立会话"
-                            else "接续：${chosenResumeSession.title}",
+                            else "接续：${chosenResumeSession?.title}",
                             color = palette.textPrimary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -2868,12 +2998,21 @@ private fun AgentDispatchSheetContent(
                 DropdownMenuItem(
                     text = { Text("开启全新独立会话", color = palette.accent, fontWeight = FontWeight.SemiBold) },
                     onClick = {
-                        targetResumeSessionId = ""
+                        chosenResumeSession = null
                         showSessionDropdown = false
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("搜索 Antigravity 全部历史会话", color = palette.accent) },
+                    onClick = {
+                        showSessionDropdown = false
+                        historyProjectOnly = false
+                        showHistory = true
                     }
                 )
                 projectSessions.forEach { sess ->
                     DropdownMenuItem(
+                        enabled = sess.canContinue && sess.status != "running",
                         text = {
                             Column {
                                 Text(
@@ -2890,7 +3029,7 @@ private fun AgentDispatchSheetContent(
                             }
                         },
                         onClick = {
-                            targetResumeSessionId = sess.sessionId
+                            chosenResumeSession = sess
                             newBackend = sess.backend
                             showSessionDropdown = false
                         }
@@ -2949,12 +3088,13 @@ private fun AgentDispatchSheetContent(
                 isDispatching = true
                 scope.launch {
                     try {
-                        if (chosenResumeSession != null) {
+                        val target = chosenResumeSession
+                        if (target != null) {
                             coordinator.continueRemoteAgentSession(
-                                backend = chosenResumeSession.backend,
-                                sessionId = chosenResumeSession.sessionId,
+                                backend = target.backend,
+                                sessionId = target.sessionId,
                                 prompt = promptText.trim(),
-                                workspacePath = selectedWorkspacePath.trim()
+                                workspacePath = target.workspacePath
                             )
                         } else {
                             coordinator.startRemoteAgentSession(
@@ -3023,6 +3163,13 @@ private fun AgentDispatchSheetContent(
                     )
                 }
                 Spacer(modifier = Modifier.height(10.dp))
+                if (newBackend == "agy") {
+                    OmsTogglePill("从历史会话查找项目", false, {
+                        showProjectPickerDialog = false
+                        historyProjectOnly = true
+                        showHistory = true
+                    }, icon = OmsIcons.Clock)
+                }
                 LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(items = visibleProjects, key = { it.projectPath }) { proj ->
                         val isSel = proj.projectPath.trimEnd('/') == selectedWorkspacePath.trimEnd('/')
@@ -3031,7 +3178,7 @@ private fun AgentDispatchSheetContent(
                                 .fillMaxWidth()
                                 .omsBounceClick(scaleDown = 0.98f, shape = RoundedCornerShape(12.dp)) {
                                     selectedWorkspacePath = proj.projectPath
-                                    targetResumeSessionId = ""
+                                    chosenResumeSession = null
                                     showProjectPickerDialog = false
                                 }
                                 .background(if (isSel) palette.accentSoft else palette.subtleSurface, RoundedCornerShape(12.dp))

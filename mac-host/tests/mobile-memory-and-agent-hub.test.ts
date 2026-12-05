@@ -222,11 +222,31 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
         prompt: "再加一个超时边界用例",
       });
 
-      // Resume existing Antigravity conversation
+      // Age the target out of the rolling catalog and resume it via history.
+      const transcript = path.join(agyConvDir, "transcript.jsonl");
+      fs.writeFileSync(transcript, JSON.stringify({
+        type: "USER_INPUT", content: `<user_information>Command Working Directory: ${workspaceDir}</user_information><USER_REQUEST>旧项目接续</USER_REQUEST>`,
+      }));
+      fs.utimesSync(transcript, 1, 1);
+      fs.mkdirSync(path.join(tmpDir, "conversations"));
+      fs.writeFileSync(path.join(tmpDir, "conversations", "conv-uuid-1234.db"), "");
+      for (let i = 0; i < 41; i++) {
+        const logs = path.join(tmpDir, "agy_brain", "recent-" + i, ".system_generated", "logs");
+        fs.mkdirSync(logs, { recursive: true });
+        fs.writeFileSync(path.join(logs, "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", content: "新会话" }));
+      }
+      expect(hub.listSessions(96).some(s => s.sessionId === "conv-uuid-1234")).toBe(false);
+      const history = hub.listAgyHistory("旧项目接续");
+      expect(history.total).toBe(1);
+      const target = history.sessions[0]!;
+      expect(target.canContinue).toBe(true);
+      expect(target.workspacePath).toBe(workspaceDir);
+      expect(hub.listAgyHistory("recent-0").sessions[0]?.canContinue).toBe(false);
       hub.continueSession({
         clientRequestId: "req_2",
-        backend: "agy",
-        sessionId: "conv-uuid-1234",
+        backend: target.backend,
+        sessionId: target.sessionId,
+        workspacePath: target.workspacePath,
         prompt: "同步检查一下类型定义",
       });
 
@@ -243,6 +263,7 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
         "再加一个超时边界用例",
       ]);
       expect(spawnedSpecs[1].command).toBe("agy");
+      expect(spawnedSpecs[1].cwd).toBe(workspaceDir);
       expect(spawnedSpecs[1].args).toEqual([
         "--conversation",
         "conv-uuid-1234",
@@ -445,6 +466,21 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
       0,
       "2026-11-20 12:15:33+00:00",
     ]);
+    // Push the original project beyond the old 140-row SQL limit. A history
+    // entry needs local backing, not just a stale row in the summary table.
+    const conversations = path.join(agyRoot, "conversations");
+    fs.mkdirSync(conversations);
+    fs.writeFileSync(path.join(conversations, "conv-agy-001.db"), "");
+    adb.transaction(() => {
+      for (let i = 0; i < 155; i++) {
+        const id = `other-${i}`;
+        adb.run("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+          id, "Other project", "", JSON.stringify([`file://${tmpDir}`]), "IDLE",
+          i === 152 ? 1 : 0, i === 153 ? 1 : 0, "2026-11-21 12:15:33+00:00",
+        ]);
+        if (i !== 154) fs.writeFileSync(path.join(conversations, id + ".db"), "");
+      }
+    })();
     adb.close();
 
     fs.writeFileSync(
@@ -484,6 +520,24 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
       expect(agySess?.title).toBe("OMS App Redesign Proposal");
       expect(agySess?.workspacePath).toBe(projDir);
       expect(agySess?.projectDisplayName).toBe("AI调研分析");
+
+      const first = hub.listAgyHistory();
+      expect(first.total).toBe(153);
+      expect(first.sessions).toHaveLength(30);
+      const rows = [];
+      for (let i = 0; i < first.total; i += 30) rows.push(...hub.listAgyHistory("", i).sessions);
+      expect(new Set(rows.map(s => s.sessionId)).size).toBe(first.total);
+      expect(rows.some(s => ["other-152", "other-153", "other-154"].includes(s.sessionId))).toBe(false);
+      expect(hub.listAgyHistory("AI_RESEARCH").sessions[0]?.sessionId).toBe("conv-agy-001");
+      expect(hub.listAgyHistory("redesign").sessions[0]?.canContinue).toBe(true);
+      expect(hub.listAgyHistory("other project", 150).sessions).toHaveLength(2);
+      expect(hub.listAgyHistory("missing-project").total).toBe(0);
+      expect(hub.getSessionDetail("agy", "other-151").session.workspacePath).toBe(tmpDir);
+      expect(hub.getSessionDetail("agy", "conv-agy-001").session.title).toBe("OMS App Redesign Proposal");
+      expect(() => hub.continueSession({
+        backend: "agy", sessionId: "conv-agy-001", clientRequestId: "gone",
+        prompt: "test", workspacePath: path.join(tmpDir, "gone"),
+      })).toThrow("目录已不可用");
 
       expect(cat.quotas?.codex.available).toBe(true);
       expect(cat.quotas?.codex.planLabel).toBe("Pro Lite");

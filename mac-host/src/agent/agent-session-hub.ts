@@ -745,6 +745,10 @@ export class AgentSessionHub extends EventEmitter {
 
   public continueSession(params: AgentSessionContinueParams): AgentSessionSummary {
     const targetSessionId = this.resolveAliasedSessionId(params.backend, params.sessionId);
+    if (params.backend === "agy" && params.workspacePath && path.isAbsolute(params.workspacePath)
+        && !this.isAgyWorkspaceAvailable(params.workspacePath)) {
+      throw new Error("原 Antigravity 项目目录已不可用，请重新选择工作区");
+    }
     if (params.backend === "agy" && this.isAgyConversationRunningOnDesktop(targetSessionId)) {
       throw new Error("该 Antigravity 会话正在 Mac 桌面端执行中，请等待当前轮次完成后再接续");
     }
@@ -982,10 +986,18 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   private openSqliteReadonlyWithWal(dbPath: string): Database {
+    let db: Database | undefined;
     try {
-      return new Database(dbPath, { readonly: true });
-    } catch {
-      return new Database(`file:${dbPath}?immutable=1`, { readonly: true });
+      db = new Database(dbPath, { readonly: true });
+      // SQLite may defer opening the WAL until the first read, even after
+      // the constructor succeeded. Exercise that read inside the fallback.
+      db.query("SELECT count(*) FROM sqlite_master").get();
+      return db;
+    } catch (error) {
+      db?.close();
+      // Immutable mode ignores WAL frames. Never use it with pending writes.
+      if (fs.statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size) throw error;
+      return new Database(`${pathToFileURL(dbPath).href}?immutable=1`, { readonly: true });
     }
   }
 
@@ -3577,15 +3589,10 @@ export class AgentSessionHub extends EventEmitter {
       }
     >();
 
-    const dbCandidates = [path.join(path.dirname(this.agyBrainDir), "conversation_summaries.db")];
-    const isDefaultHome =
-      process.env.OMS_TEST_ISOLATION !== "1" &&
-      path.resolve(this.agyBrainDir) ===
-        path.resolve(path.join(os.homedir(), ".gemini", "antigravity", "brain"));
-    if (isDefaultHome) {
-      dbCandidates.push(path.join(os.homedir(), ".gemini", "antigravity-cli", "conversation_summaries.db"));
-    }
-
+    const dbCandidates = new Set([
+      path.join(path.dirname(this.agyBrainDir), "conversation_summaries.db"),
+      path.join(this.agyCliDir, "conversation_summaries.db"),
+    ]);
     for (const dbPath of dbCandidates) {
       if (!fs.existsSync(dbPath)) continue;
       try {
@@ -3593,11 +3600,9 @@ export class AgentSessionHub extends EventEmitter {
         try {
           const rows = db
             .query(
-              `SELECT conversation_id, title, preview, workspace_uris, status,
+              `SELECT conversation_id, title, substr(preview, 1, 180) AS preview, workspace_uris, status,
                       nesting_depth, killed, last_modified_time
-               FROM conversation_summaries
-               ORDER BY last_modified_time DESC
-               LIMIT 140`
+               FROM conversation_summaries`
             )
             .all() as Array<Record<string, any>>;
           for (const r of rows) {
@@ -3607,7 +3612,7 @@ export class AgentSessionHub extends EventEmitter {
             try {
               const uris = JSON.parse(String(r.workspace_uris || "[]"));
               if (Array.isArray(uris) && typeof uris[0] === "string" && uris[0].startsWith("file://")) {
-                wsPath = fileURLToPath(uris[0]).replace(/\/+$/, "");
+                wsPath = path.normalize(fileURLToPath(uris[0])).replace(/\/+$/, "") || "/";
               }
             } catch {
               // ignore uri parse
@@ -3938,19 +3943,44 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   private getAgyBrainSearchDirs(): string[] {
-    const dirs = [this.agyBrainDir];
-    const cliBrain = path.join(this.agyCliDir, "brain");
-    const isDefaultHome =
-      process.env.OMS_TEST_ISOLATION !== "1" &&
-      path.resolve(this.agyBrainDir) ===
-        path.resolve(path.join(os.homedir(), ".gemini", "antigravity", "brain"));
-    if ((isDefaultHome || !this.hasCustomCliSpawner) && path.resolve(cliBrain) !== path.resolve(this.agyBrainDir)) {
-      if (fs.existsSync(cliBrain)) dirs.push(cliBrain);
-    }
-    return dirs;
+    return [...new Set([this.agyBrainDir, path.join(this.agyCliDir, "brain")])];
   }
 
-  private scanAgySessions(maxCount: number): AgentSessionSummary[] {
+  private agyHistoryCache?: { at: number; rows: AgentSessionSummary[] };
+
+  // The normal multi-agent catalog stays small. Search the entire local history
+  // before slicing so old workspaces are not pushed out by other backends.
+  public listAgyHistory(query = "", offset = 0) {
+    const q = String(query).trim().toLowerCase();
+    const start = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+    if (!this.agyHistoryCache || Date.now() - this.agyHistoryCache.at > 15_000) {
+      const rows = this.scanAgySessions(Infinity, true)
+        .sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.sessionId.localeCompare(b.sessionId));
+      this.agyHistoryCache = { at: Date.now(), rows };
+    }
+    const sessions = this.agyHistoryCache.rows.filter(s => !q ||
+      [s.title, s.workspacePath, s.projectDisplayName, s.sessionId].some(field => field?.toLowerCase().includes(q)));
+    const page = sessions.slice(start, start + 30).map(s => ({
+      ...s, title: s.title.slice(0, 180), lastSummary: "",
+      canContinue: s.canContinue && this.hasAgyDatabase(s.sessionId) && this.isAgyWorkspaceAvailable(s.workspacePath),
+    }));
+    return { sessions: page, total: sessions.length, offset: start };
+  }
+
+  private isAgyWorkspaceAvailable(workspace: string): boolean {
+    try {
+      return path.isAbsolute(workspace) && fs.statSync(workspace).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+
+  private hasAgyDatabase(id: string): boolean {
+    return [path.dirname(this.agyBrainDir), this.agyCliDir].some(root =>
+      fs.existsSync(path.join(root, "conversations", `${id}.db`)));
+  }
+
+  private scanAgySessions(maxCount: number, history = false): AgentSessionSummary[] {
     const agyMetaMap = this.loadAgySummaryMetadata();
     const brainDirs = this.getAgyBrainSearchDirs();
     if (brainDirs.every((d) => !fs.existsSync(d)) && agyMetaMap.size === 0) return [];
@@ -3985,9 +4015,30 @@ export class AgentSessionHub extends EventEmitter {
       }
     }
 
+    // A local conversation database can outlive the generated transcript.
+    // Summary rows alone may be stale references to deleted conversations.
+    if (history) {
+      for (const [id, meta] of agyMetaMap) {
+        if (meta.killed || meta.nestingDepth > 0 || bestByConvId.has(id) || !/^[a-zA-Z0-9_-]+$/.test(id)) continue;
+        if (this.hasAgyDatabase(id)) {
+          bestByConvId.set(id, { convId: id, transcriptPath: "", mtimeMs: meta.updatedAtMs, size: 0 });
+        }
+      }
+    }
     const candidates = Array.from(bestByConvId.values()).sort((a, b) => b.mtimeMs - a.mtimeMs);
     const out: AgentSessionSummary[] = [];
     for (const c of candidates.slice(0, maxCount)) {
+      const meta = agyMetaMap.get(c.convId);
+      // Avoid parsing every transcript when the index already identifies the project.
+      if (history && meta && (!c.transcriptPath || (meta.workspacePath &&
+          (meta.title || this.readAgyAnnotationTitle(path.dirname(this.agyBrainDir), c.convId))))) {
+        out.push(this.enrichAgySessionWithMeta({
+          sessionId: c.convId, backend: "agy", origin: "desktop", title: meta.title,
+          workspacePath: meta.workspacePath, status: meta.status, lastSummary: "",
+          updatedAtMs: c.mtimeMs, canContinue: Boolean(meta.workspacePath),
+        }, meta));
+        continue;
+      }
       const cached = this.fileSummaryCache.get(c.transcriptPath);
       let baseSummary: AgentSessionSummary | null = null;
       if (cached && cached.mtimeMs === c.mtimeMs && cached.size === c.size) {
@@ -4004,8 +4055,13 @@ export class AgentSessionHub extends EventEmitter {
       }
       if (!baseSummary) continue;
 
-      const meta = agyMetaMap.get(c.convId);
-      out.push(this.enrichAgySessionWithMeta(baseSummary, meta));
+      const summary = this.enrichAgySessionWithMeta(baseSummary, meta);
+      if (history && !meta?.workspacePath && !baseSummary.workspacePath) {
+        summary.workspacePath = "";
+        summary.projectDisplayName = "未归属工作区";
+        summary.canContinue = false;
+      }
+      out.push(summary);
     }
     return out;
   }
@@ -4028,8 +4084,9 @@ export class AgentSessionHub extends EventEmitter {
       session.workspacePath && path.isAbsolute(session.workspacePath) && !session.workspacePath.includes("\\")
         ? session.workspacePath
         : "";
-    const ws = (meta?.workspacePath || validDiskWs || this.defaultWorkspacePath).trim().replace(/\/+$/, "");
-    const annTitle = this.readAgyAnnotationTitle(path.dirname(this.agyBrainDir), session.sessionId);
+    const rawWorkspace = meta?.workspacePath || validDiskWs || this.defaultWorkspacePath;
+    const ws = rawWorkspace ? rawWorkspace.trim().replace(/\/+$/, "") || "/" : "";
+    const annTitle = meta?.title ? "" : this.readAgyAnnotationTitle(path.dirname(this.agyBrainDir), session.sessionId);
     const preferredTitle =
       meta?.title?.trim() ||
       annTitle ||
@@ -4047,6 +4104,7 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   private readAgySessionDetail(conversationId: string): AgentSessionDetailResult | null {
+    if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) return null;
     let bestTp = "";
     let bestMtimeMs = -1;
     for (const bDir of this.getAgyBrainSearchDirs()) {
@@ -4061,7 +4119,19 @@ export class AgentSessionHub extends EventEmitter {
         } catch {}
       }
     }
-    if (!bestTp) return null;
+    if (!bestTp) {
+      if (!this.hasAgyDatabase(conversationId)) return null;
+      const meta = this.loadAgySummaryMetadata().get(conversationId);
+      if (!meta || meta.killed || meta.nestingDepth > 0) return null;
+      return {
+        session: this.enrichAgySessionWithMeta({
+          sessionId: conversationId, backend: "agy", origin: "desktop", title: meta.title,
+          workspacePath: meta.workspacePath, status: meta.status, lastSummary: meta.preview,
+          updatedAtMs: meta.updatedAtMs, canContinue: true,
+        }, meta),
+        steps: [],
+      };
+    }
     try {
       const detail = this.parseAgyTranscript(conversationId, bestTp, bestMtimeMs, true);
       if (!detail) return null;
@@ -4088,7 +4158,7 @@ export class AgentSessionHub extends EventEmitter {
       );
       let title = "";
       let lastSummary = "";
-      let workspacePath = this.defaultWorkspacePath;
+      let workspacePath = "";
       const steps: AgentStepItem[] = [];
 
       for (const line of lines) {
@@ -4103,13 +4173,13 @@ export class AgentSessionHub extends EventEmitter {
         const content = typeof obj.content === "string" ? obj.content : "";
 
         // Strictly anchor inside `<user_information>` block and validate absolute path so source-code tool outputs never match!
-        if (!workspacePath || workspacePath === this.defaultWorkspacePath) {
+        if (!workspacePath) {
           const infoMatch = content.match(
             /<user_information>[\s\S]*?Command Working Directory:\s*([^\r\n<]+)[\s\S]*?<\/user_information>/
           );
           const candidate = infoMatch?.[1]?.trim() || "";
           if (candidate.startsWith("/") && !candidate.includes("\\")) {
-            workspacePath = candidate.replace(/\/+$/, "");
+            workspacePath = candidate.replace(/\/+$/, "") || "/";
           }
         }
 

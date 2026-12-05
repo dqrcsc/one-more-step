@@ -312,6 +312,7 @@ class CockpitRuntimeCoordinator(
     private val _selectedAgentStepsFlow = MutableStateFlow<List<RemoteAgentStepUi>>(emptyList())
     val selectedAgentStepsFlow: StateFlow<List<RemoteAgentStepUi>> = _selectedAgentStepsFlow
 
+    private val agentDetailGeneration = java.util.concurrent.atomic.AtomicLong()
     private val _selectedAgentSessionFlow = MutableStateFlow<RemoteAgentSessionUi?>(null)
     val selectedAgentSessionFlow: StateFlow<RemoteAgentSessionUi?> = _selectedAgentSessionFlow
 
@@ -2838,6 +2839,18 @@ class CockpitRuntimeCoordinator(
     // Milestone 3: Mac Heavy-Brain Hub (Codex & Antigravity Monitor / Dispatch / Resume)
     // =========================================================================
 
+    suspend fun loadAgyHistory(query: String, offset: Int): Pair<List<RemoteAgentSessionUi>, Int> {
+        val ticket = macScope.ticket()
+        val result = transportClient.callHostRpc(
+            "agent.agy.history", JSONObject().put("query", query).put("offset", offset), 15_000L, ticket.macId
+        ) ?: error("未收到 Mac 回复，请检查连接后重试")
+        check(accepts(ticket)) { "已切换 Mac，请重新打开历史会话" }
+        val rows = result.optJSONArray("sessions") ?: error("历史会话不可用，请确认 Mac 服务已更新")
+        val sessions = List(rows.length()) { parseSessionJson(rows.getJSONObject(it)) }
+        check(result.getInt("offset") == offset && sessions.all { it.backend == "agy" && it.sessionId.isNotBlank() })
+        return sessions to result.getInt("total")
+    }
+
     fun refreshAgentSessions() {
         if (transportClient.activeTierFlow.value == "DISCONNECTED") return
         val ticket = macScope.ticket()
@@ -2867,8 +2880,8 @@ class CockpitRuntimeCoordinator(
             catalogGeneration.incrementAndGet()
             _isRefreshingChisuFlow.value = false
             _chisuArticlesFlow.value = emptyList()
-            _selectedAgentSessionFlow.value = null
-            _selectedAgentStepsFlow.value = emptyList()
+            closeSelectedAgentSession()
+            _agentSessionsFlow.value = emptyList()
             _agentProjectsFlow.value = emptyList()
         }
         if (macId.isBlank()) return
@@ -3251,6 +3264,9 @@ class CockpitRuntimeCoordinator(
     }
 
     fun selectAndLoadAgentSession(session: RemoteAgentSessionUi, preserveExistingStepsWhileLoading: Boolean = false) {
+        val ticket = macScope.ticket()
+        val generation = agentDetailGeneration.incrementAndGet()
+        _isLoadingAgentDetailFlow.value = false
         _selectedAgentSessionFlow.value = session
         if (!preserveExistingStepsWhileLoading) {
             _selectedAgentStepsFlow.value = emptyList()
@@ -3262,13 +3278,13 @@ class CockpitRuntimeCoordinator(
                 val resp = transportClient.callHostRpc(
                     "agent.session.detail",
                     JSONObject().put("backend", session.backend).put("sessionId", session.sessionId),
-                    15_000L
+                    15_000L, ticket.macId
                 )
+                if (!accepts(ticket) || generation != agentDetailGeneration.get()) return@launch
                 resp?.optJSONObject("session")?.let { parsedSess ->
-                    val currentSel = _selectedAgentSessionFlow.value
-                    if (currentSel != null && currentSel.backend == session.backend) {
-                        _selectedAgentSessionFlow.value = parseSessionJson(parsedSess)
-                    }
+                    val detail = parseSessionJson(parsedSess)
+                    if (detail.backend != session.backend) return@launch
+                    _selectedAgentSessionFlow.value = detail.copy(canContinue = session.canContinue && detail.canContinue)
                 }
                 val stepsArr = resp?.optJSONArray("steps")
                 if (stepsArr != null) {
@@ -3283,12 +3299,13 @@ class CockpitRuntimeCoordinator(
                 }
             } catch (_: Throwable) {
             } finally {
-                _isLoadingAgentDetailFlow.value = false
+                if (generation == agentDetailGeneration.get()) _isLoadingAgentDetailFlow.value = false
             }
         }
     }
 
     fun closeSelectedAgentSession() {
+        agentDetailGeneration.incrementAndGet()
         _selectedAgentSessionFlow.value = null
         _selectedAgentStepsFlow.value = emptyList()
         _isLoadingAgentDetailFlow.value = false
@@ -3307,8 +3324,11 @@ class CockpitRuntimeCoordinator(
             if (workspacePath.isNotBlank()) put("workspacePath", workspacePath.trim())
             if (titleHint.isNotBlank()) put("titleHint", titleHint.trim())
         }
-        val resp = transportClient.callHostRpc("agent.session.start", req, 10_000L)
-        val sObj = resp?.optJSONObject("session") ?: return@withContext null
+        val ticket = macScope.ticket()
+        val resp = transportClient.callHostRpc("agent.session.start", req, 10_000L, ticket.macId)
+        check(accepts(ticket)) { "已切换 Mac，请检查原电脑上的任务状态" }
+        val sObj = resp?.optJSONObject("session")
+            ?: error(resp?.optJSONObject("error")?.optString("message") ?: "未收到派单回执，请先核对任务状态")
         val created = parseSessionJson(sObj)
         vibrateConfirm()
         refreshAgentSessions()
@@ -3329,8 +3349,11 @@ class CockpitRuntimeCoordinator(
             put("prompt", prompt)
             if (workspacePath.isNotBlank()) put("workspacePath", workspacePath.trim())
         }
-        val resp = transportClient.callHostRpc("agent.session.continue", req, 10_000L)
-        val sObj = resp?.optJSONObject("session") ?: return@withContext null
+        val ticket = macScope.ticket()
+        val resp = transportClient.callHostRpc("agent.session.continue", req, 10_000L, ticket.macId)
+        check(accepts(ticket)) { "已切换 Mac，请检查原电脑上的任务状态" }
+        val sObj = resp?.optJSONObject("session")
+            ?: error(resp?.optJSONObject("error")?.optString("message") ?: "未收到接续回执，请先核对原会话")
         val resumed = parseSessionJson(sObj)
         vibrateConfirm()
         refreshAgentSessions()
