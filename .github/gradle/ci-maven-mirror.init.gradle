@@ -19,3 +19,10 @@ beforeSettings { settings ->
         }
     }
 }
+
+allprojects {
+    tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
+        systemProperty("robolectric.dependency.repo.url", googleMavenCentralMirror)
+        systemProperty("robolectric.dependency.repo.id", "google-maven-central-mirror")
+    }
+}
