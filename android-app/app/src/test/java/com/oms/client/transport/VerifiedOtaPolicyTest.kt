@@ -119,4 +119,43 @@ class VerifiedOtaPolicyTest {
         assertEquals(0L to bytes.size.toLong(), progressSnapshots.first())
         assertEquals(bytes.size.toLong() to bytes.size.toLong(), progressSnapshots.last())
     }
+
+    @Test fun `cloud relay policy pins paired HTTPS origin and rejects cross-origin or plaintext redirects`() {
+        val origin = VerifiedOtaPolicy.deriveRelayOrigin("wss://110.40.131.173/oms-wan/v2")
+        assertEquals("https://110.40.131.173", origin)
+        assertNull(VerifiedOtaPolicy.deriveRelayOrigin("ws://110.40.131.173/oms-wan/v2"))
+        assertNull(VerifiedOtaPolicy.deriveRelayOrigin("https://user:pass@110.40.131.173/oms-wan/v2"))
+
+        val cloudMeta = metadata().copy(
+            url = "https://110.40.131.173/oms-wan/ota/apk/OneMoreStep-v4.4.3-80.apk",
+            versionName = "4.4.3",
+            versionCode = 80,
+            source = VerifiedOtaPolicy.Source.CLOUD_RELAY_HTTPS,
+            trustedRelayOrigin = origin
+        )
+        cloudMeta.validate()
+
+        // Missing trustedRelayOrigin, wrong host, or wrong path must be rejected
+        assertThrows(IllegalArgumentException::class.java) { cloudMeta.copy(trustedRelayOrigin = null).validate() }
+        assertThrows(IllegalArgumentException::class.java) {
+            cloudMeta.copy(url = "https://evil.example.com/oms-wan/ota/apk/OneMoreStep.apk").validate()
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            cloudMeta.copy(url = "https://110.40.131.173/other/OneMoreStep.apk").validate()
+        }
+
+        // Redirects off the paired relay origin are strictly rejected
+        val sameOriginHop = VerifiedOtaPolicy.validateRedirectTarget(
+            cloudMeta,
+            cloudMeta.url,
+            "/oms-wan/ota/apk/OneMoreStep-v4.4.3-80-alt.apk"
+        )
+        assertEquals("https://110.40.131.173/oms-wan/ota/apk/OneMoreStep-v4.4.3-80-alt.apk", sameOriginHop)
+        assertThrows(IllegalArgumentException::class.java) {
+            VerifiedOtaPolicy.validateRedirectTarget(cloudMeta, cloudMeta.url, "https://github.com/dqrcsc/one-more-step/releases/download/v4.4.3/app.apk")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            VerifiedOtaPolicy.validateRedirectTarget(cloudMeta, cloudMeta.url, "http://110.40.131.173/oms-wan/ota/apk/OneMoreStep.apk")
+        }
+    }
 }

@@ -82,4 +82,25 @@ class OtaVersionPolicyTest {
         // Matching asset digest suppresses update even if tag string differs slightly
         assertFalse(OtaVersionPolicy.hasGithubReleaseUpdate("1.6.2", "v1.6.3", shaA, shaA))
     }
+
+    @Test
+    fun cloudRelayUpdateAndCandidateComparisonWorkConsistently() {
+        assertTrue(OtaVersionPolicy.hasCloudRelayUpdate("4.4.2", 79, shaA, "4.4.3", 80, shaB))
+        assertTrue(OtaVersionPolicy.hasCloudRelayUpdate("4.4.2", 79, shaA, "4.4.2", 79, shaB))
+        assertFalse(OtaVersionPolicy.hasCloudRelayUpdate("4.4.2", 79, shaA, "4.4.2", 79, shaA))
+        assertFalse(OtaVersionPolicy.hasCloudRelayUpdate("4.4.3", 80, shaA, "4.4.2", 79, shaB))
+
+        assertTrue(
+            OtaVersionPolicy.compareRemoteCandidates(
+                "4.4.3", 80, "2026-12-05T10:00:00Z",
+                "4.4.2", 79, "2026-12-05T11:00:00Z"
+            ) > 0
+        )
+        assertTrue(
+            OtaVersionPolicy.compareRemoteCandidates(
+                "4.4.2", 79, "2026-12-05T11:00:00Z",
+                "4.4.2", 79, "2026-12-05T10:00:00Z"
+            ) > 0
+        )
+    }
 }

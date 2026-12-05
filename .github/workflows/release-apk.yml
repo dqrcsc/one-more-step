@@ -1,0 +1,261 @@
+name: Release APK & Cloud OTA
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "OTA channel (release or hotfix)"
+        required: false
+        default: "release"
+        type: choice
+        options:
+          - release
+          - hotfix
+      publish_github_release:
+        description: "Create or update GitHub Release (ignored when tag already triggers release)"
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: "Optional release notes for Cloud OTA / GitHub Release"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Host & Android Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck & Host Tests
+        run: |
+          bun run typecheck
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          bun run test && bun run test:wx
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Android JVM unit tests
+        working-directory: android-app
+        run: ./gradlew --no-daemon :core:net-proxy:test :core:ai-engine:test :app:testDebugUnitTest
+
+  build-and-publish:
+    name: Build Signed APK & Publish OTA
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read Android version metadata
+        id: meta
+        run: |
+          GRADLE_FILE="android-app/app/build.gradle.kts"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$GRADLE_FILE" | head -n 1)"
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$GRADLE_FILE" | head -n 1)"
+          if [[ -z "$VERSION_CODE" || -z "$VERSION_NAME" ]]; then
+            echo "Failed to read versionCode/versionName from $GRADLE_FILE" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            EXPECTED_TAG="v${VERSION_NAME}"
+            if [[ "${GITHUB_REF_NAME}" != "$EXPECTED_TAG" ]]; then
+              echo "Tag ${GITHUB_REF_NAME} does not match android versionName ${EXPECTED_TAG}" >&2
+              exit 1
+            fi
+          fi
+          CHANNEL="${{ inputs.channel || 'release' }}"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "Detected OneMoreStep v${VERSION_NAME} (versionCode=${VERSION_CODE}, channel=${CHANNEL})"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode signing keystore
+        env:
+          OMS_KEYSTORE_BASE64: ${{ secrets.OMS_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -z "$OMS_KEYSTORE_BASE64" ]]; then
+            echo "::error::Missing repository secret OMS_KEYSTORE_BASE64. Upload your signing keystore (base64) so OTA APKs match installed app signatures."
+            exit 1
+          fi
+          printf '%s' "$OMS_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$RUNNER_TEMP/oms-release.keystore"
+          chmod 600 "$RUNNER_TEMP/oms-release.keystore"
+
+      - name: Build signed Release APK
+        working-directory: android-app
+        env:
+          OMS_KEYSTORE_FILE: ${{ runner.temp }}/oms-release.keystore
+          OMS_KEYSTORE_PASSWORD: ${{ secrets.OMS_KEYSTORE_PASSWORD || 'android' }}
+          OMS_KEY_ALIAS: ${{ secrets.OMS_KEY_ALIAS || 'androiddebugkey' }}
+          OMS_KEY_PASSWORD: ${{ secrets.OMS_KEY_PASSWORD || 'android' }}
+        run: ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Verify APK signature and compute digests
+        id: apk
+        env:
+          EXPECTED_CERT_SHA256: ${{ secrets.OMS_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          SRC_APK="android-app/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$SRC_APK" ]]; then
+            echo "Release APK not found: $SRC_APK" >&2
+            exit 1
+          fi
+
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)"
+          CERTS="$("$APKSIGNER" verify --print-certs "$SRC_APK")"
+          echo "$CERTS"
+          ACTUAL_CERT="$(awk '/^Signer #1 certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$CERTS" | head -n 1)"
+          if [[ -n "$EXPECTED_CERT_SHA256" ]]; then
+            NORM_EXPECTED="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            if [[ "$ACTUAL_CERT" != "$NORM_EXPECTED" ]]; then
+              echo "::error::APK signing certificate ${ACTUAL_CERT} does not match OMS_RELEASE_CERT_SHA256 ${NORM_EXPECTED}"
+              exit 1
+            fi
+          fi
+
+          VERSION_NAME="${{ steps.meta.outputs.version_name }}"
+          VERSION_CODE="${{ steps.meta.outputs.version_code }}"
+          SHA256="$(sha256sum "$SRC_APK" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -c%s "$SRC_APK")"
+          SHORT_SHA="${SHA256:0:8}"
+
+          mkdir -p dist
+          RELEASE_APK_NAME="OneMoreStep-v${VERSION_NAME}.apk"
+          CLOUD_APK_NAME="OneMoreStep-v${VERSION_NAME}-${VERSION_CODE}-${SHORT_SHA}.apk"
+          cp "$SRC_APK" "dist/${RELEASE_APK_NAME}"
+          printf '%s  %s\n' "$SHA256" "$RELEASE_APK_NAME" > "dist/${RELEASE_APK_NAME}.sha256"
+
+          echo "path=dist/${RELEASE_APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_name=${RELEASE_APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "cloud_name=${CLOUD_APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "size_bytes=${SIZE_BYTES}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${ACTUAL_CERT}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OneMoreStep-v${{ steps.meta.outputs.version_name }}-vc${{ steps.meta.outputs.version_code }}
+          path: |
+            dist/${{ steps.apk.outputs.release_name }}
+            dist/${{ steps.apk.outputs.release_name }}.sha256
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || inputs.publish_github_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          APK_PATH: ${{ steps.apk.outputs.path }}
+          SHA_PATH: ${{ steps.apk.outputs.path }}.sha256
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" "$SHA_PATH" --clobber
+          else
+            if [[ -n "$CUSTOM_NOTES" ]]; then
+              gh release create "$TAG" "$APK_PATH" "$SHA_PATH" --title "$TAG" --notes "$CUSTOM_NOTES"
+            else
+              gh release create "$TAG" "$APK_PATH" "$SHA_PATH" --title "$TAG" --generate-notes
+            fi
+          fi
+
+      - name: Publish APK to Tencent Cloud WAN Relay OTA
+        env:
+          OMS_OTA_BASE_URL: ${{ secrets.OMS_OTA_BASE_URL }}
+          OMS_OTA_PUBLISH_TOKEN: ${{ secrets.OMS_OTA_PUBLISH_TOKEN }}
+          APK_PATH: ${{ steps.apk.outputs.path }}
+          CLOUD_APK_NAME: ${{ steps.apk.outputs.cloud_name }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          SHA256: ${{ steps.apk.outputs.sha256 }}
+          SIZE_BYTES: ${{ steps.apk.outputs.size_bytes }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OMS_OTA_BASE_URL" || -z "$OMS_OTA_PUBLISH_TOKEN" ]]; then
+            echo "OMS_OTA_BASE_URL or OMS_OTA_PUBLISH_TOKEN secret not set; skipping Tencent Cloud OTA upload."
+            exit 0
+          fi
+          BASE="${OMS_OTA_BASE_URL%/}"
+          NOTES_TEXT="${CUSTOM_NOTES:-$(git log -1 --pretty=%s)}"
+          NOTES_B64="$(printf '%s' "$NOTES_TEXT" | base64 -w 0)"
+
+          echo "Uploading ${CLOUD_APK_NAME} (${SIZE_BYTES} bytes, sha256=${SHA256}) to cloud OTA..."
+          curl -fsS --retry 3 --retry-delay 2 --max-time 180 \
+            -X PUT "${BASE}/oms-wan/ota/upload" \
+            -H "Authorization: Bearer ${OMS_OTA_PUBLISH_TOKEN}" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            -H "X-OMS-Version-Name: ${VERSION_NAME}" \
+            -H "X-OMS-Version-Code: ${VERSION_CODE}" \
+            -H "X-OMS-Sha256: ${SHA256}" \
+            -H "X-OMS-Apk-Filename: ${CLOUD_APK_NAME}" \
+            -H "X-OMS-Channel: ${CHANNEL}" \
+            -H "X-OMS-Release-Notes-B64: ${NOTES_B64}" \
+            --data-binary "@${APK_PATH}"
+
+          echo ""
+          echo "Verifying published cloud OTA manifest..."
+          MANIFEST="$(curl -fsS --max-time 15 \
+            -H "Authorization: Bearer ${OMS_OTA_PUBLISH_TOKEN}" \
+            "${BASE}/oms-wan/ota/latest.json")"
+          echo "$MANIFEST"
+          python3 - "$MANIFEST" "$SHA256" "$SIZE_BYTES" "$VERSION_CODE" <<'PY'
+          import json, sys
+          m = json.loads(sys.argv[1])
+          assert m.get("ok") is True and m.get("available") is True, f"Invalid manifest: {m}"
+          assert m.get("sha256", "").lower() == sys.argv[2].lower(), "SHA-256 mismatch in manifest"
+          assert int(m.get("sizeBytes", 0)) == int(sys.argv[3]), "sizeBytes mismatch in manifest"
+          assert int(m.get("versionCode", 0)) == int(sys.argv[4]), "versionCode mismatch in manifest"
+          print("Cloud OTA manifest verified successfully.")
+          PY
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/oms-release.keystore"

@@ -62,14 +62,38 @@ export declare class RoomMailboxStore {
 
 export interface WanRelayCoreOptions {
   authToken: string;
+  otaPublishToken?: string;
   storageDir?: string;
   maxRoomItems?: number;
   ttlMs?: number;
 }
 
+export interface CloudOtaManifest {
+  versionName: string;
+  versionCode: number;
+  sha256: string;
+  sizeBytes: number;
+  apkFilename: string;
+  downloadPath: string;
+  releaseNotes: string;
+  channel: "release" | "hotfix";
+  updatedAtMs: number;
+  updatedAtIso: string;
+}
+
+export declare class OtaReleaseStore {
+  storageDir: string;
+  constructor(options?: { storageDir?: string });
+  isConfigured(): boolean;
+  getLatestManifest(): CloudOtaManifest | null;
+  resolveApkFile(filename: string): { filePath: string; size: number; filename: string } | null;
+}
+
 export declare class OmsWanRelayCore {
   authToken: string;
+  otaPublishToken: string;
   mailbox: RoomMailboxStore;
+  otaStore: OtaReleaseStore;
   rooms: Map<string, unknown>;
   constructor(optionsOrToken: string | WanRelayCoreOptions);
   getHealthSnapshot(): {
@@ -79,7 +103,16 @@ export declare class OmsWanRelayCore {
     protocolVersions: number[];
     activeRooms: number;
     pairedRooms: number;
+    otaAvailable: boolean;
+    otaVersionName: string | null;
+    otaVersionCode: number | null;
     uptimeSec: number;
+  };
+  isAuthorizedForOtaRead(authHeader: string | null | undefined): boolean;
+  isAuthorizedForOtaPublish(authHeader: string | null | undefined): boolean;
+  handleOtaLatestHttp(authHeader: string | null | undefined): {
+    status: number;
+    body: Record<string, unknown>;
   };
   validateUpgradeParams(
     pathname: string,

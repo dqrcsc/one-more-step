@@ -18,6 +18,14 @@ const DEFAULT_TTL_MS = 72 * 3600 * 1000;
 const MAX_ENVELOPE_CIPHERTEXT_B64 = 262_144; // ~192 KB per mailbox control/diff envelope
 const MAX_ACKED_MSG_ID_HISTORY = 512;
 
+const MAX_OTA_APK_BYTES = 128 * 1024 * 1024; // 128 MiB cap (matches Android VerifiedOtaPolicy)
+const OTA_KEEP_RECENT_FILES = 3;
+const OTA_FILENAME_RE = /^[A-Za-z0-9._-]{1,128}\.apk$/;
+const OTA_SHA256_RE = /^[0-9a-f]{64}$/i;
+const OTA_SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$/;
+const OTA_CHANNELS = new Set(["release", "hotfix"]);
+const MAX_OTA_RELEASE_NOTES_CHARS = 4096;
+
 const VALID_MAILBOX_CATEGORIES = new Set([
   "agent_event",
   "agent_cmd",
@@ -372,6 +380,317 @@ export class RoomMailboxStore {
   }
 }
 
+function sanitizeOtaFilename(raw) {
+  const name = String(raw || "").trim();
+  if (!name || name.includes("..") || name.includes("/") || name.includes("\\")) return null;
+  if (!OTA_FILENAME_RE.test(name)) return null;
+  return name;
+}
+
+function extractOtaApkFilename(pathname) {
+  let tail = null;
+  if (pathname.startsWith("/oms-wan/ota/apk/")) {
+    tail = pathname.slice("/oms-wan/ota/apk/".length);
+  } else if (pathname.startsWith("/ota/apk/")) {
+    tail = pathname.slice("/ota/apk/".length);
+  }
+  if (!tail || tail.includes("/")) return null;
+  try {
+    tail = decodeURIComponent(tail);
+  } catch {
+    return null;
+  }
+  return sanitizeOtaFilename(tail);
+}
+
+function parseOtaUploadMetadata(headers, url) {
+  const getHeader = (name) => {
+    if (typeof headers?.get === "function") {
+      return headers.get(name) || "";
+    }
+    const val = headers?.[name.toLowerCase()];
+    return Array.isArray(val) ? String(val[0] || "") : String(val || "");
+  };
+  const versionName = (
+    getHeader("x-oms-version-name") ||
+    url.searchParams.get("versionName") ||
+    ""
+  )
+    .trim()
+    .replace(/^v/i, "");
+  if (!OTA_SEMVER_RE.test(versionName)) {
+    return { ok: false, status: 400, error: "Invalid versionName (expected SemVer, e.g. 4.4.3)" };
+  }
+  const versionCodeRaw = (
+    getHeader("x-oms-version-code") ||
+    url.searchParams.get("versionCode") ||
+    ""
+  ).trim();
+  if (!/^[1-9]\d{0,8}$/.test(versionCodeRaw)) {
+    return { ok: false, status: 400, error: "Invalid versionCode (expected positive integer)" };
+  }
+  const versionCode = Number(versionCodeRaw);
+  const sha256 = (getHeader("x-oms-sha256") || url.searchParams.get("sha256") || "")
+    .trim()
+    .toLowerCase();
+  if (!OTA_SHA256_RE.test(sha256)) {
+    return { ok: false, status: 400, error: "Invalid sha256 (expected 64 hex chars)" };
+  }
+  const channelRaw = (
+    getHeader("x-oms-channel") ||
+    url.searchParams.get("channel") ||
+    "release"
+  )
+    .trim()
+    .toLowerCase();
+  const channel = OTA_CHANNELS.has(channelRaw) ? channelRaw : "release";
+
+  const requestedFilename = (
+    getHeader("x-oms-apk-filename") ||
+    url.searchParams.get("filename") ||
+    ""
+  ).trim();
+  const defaultFilename = `OneMoreStep-v${versionName}-${versionCode}-${sha256.slice(0, 8)}.apk`;
+  const apkFilename = requestedFilename ? sanitizeOtaFilename(requestedFilename) : defaultFilename;
+  if (!apkFilename) {
+    return { ok: false, status: 400, error: "Invalid apkFilename" };
+  }
+
+  let releaseNotes = "";
+  const notesB64 = getHeader("x-oms-release-notes-b64").trim();
+  if (notesB64) {
+    try {
+      releaseNotes = Buffer.from(notesB64, "base64").toString("utf8");
+    } catch {
+      releaseNotes = "";
+    }
+  } else {
+    releaseNotes = getHeader("x-oms-release-notes") || url.searchParams.get("releaseNotes") || "";
+  }
+  if (releaseNotes.length > MAX_OTA_RELEASE_NOTES_CHARS) {
+    releaseNotes = releaseNotes.slice(0, MAX_OTA_RELEASE_NOTES_CHARS);
+  }
+
+  return {
+    ok: true,
+    meta: {
+      versionName,
+      versionCode,
+      sha256,
+      apkFilename,
+      channel,
+      releaseNotes: releaseNotes.trim(),
+    },
+  };
+}
+
+function parseByteRange(rangeHeader, fileSize) {
+  if (!rangeHeader || typeof rangeHeader !== "string") return null;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!m) return { invalid: true };
+  const startRaw = m[1];
+  const endRaw = m[2];
+  if (!startRaw && !endRaw) return { invalid: true };
+  let start;
+  let end;
+  if (!startRaw) {
+    const suffixLen = Number(endRaw);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return { invalid: true };
+    start = Math.max(0, fileSize - suffixLen);
+    end = fileSize - 1;
+  } else {
+    start = Number(startRaw);
+    end = endRaw ? Number(endRaw) : fileSize - 1;
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      start >= fileSize ||
+      end < start
+    ) {
+      return { invalid: true };
+    }
+    end = Math.min(end, fileSize - 1);
+  }
+  return { invalid: false, start, end };
+}
+
+export class OtaReleaseStore {
+  constructor({ storageDir = "" } = {}) {
+    this.storageDir = storageDir ? path.resolve(String(storageDir)) : "";
+    this.tmpSeq = 0;
+    this.cachedManifest = null;
+    if (this.storageDir) {
+      fs.mkdirSync(this.storageDir, { recursive: true, mode: 0o700 });
+      try {
+        fs.chmodSync(this.storageDir, 0o700);
+      } catch {}
+      this.loadLatestFromDisk();
+    }
+  }
+
+  isConfigured() {
+    return Boolean(this.storageDir);
+  }
+
+  latestJsonPath() {
+    if (!this.storageDir) throw new Error("OTA storageDir is not configured");
+    return path.join(this.storageDir, "latest.json");
+  }
+
+  apkFilePath(filename) {
+    const safe = sanitizeOtaFilename(filename);
+    if (!safe || !this.storageDir) return null;
+    const target = path.resolve(this.storageDir, safe);
+    if (path.dirname(target) !== this.storageDir || path.basename(target) !== safe) {
+      return null;
+    }
+    return target;
+  }
+
+  loadLatestFromDisk() {
+    this.cachedManifest = null;
+    if (!this.storageDir) return null;
+    const filePath = this.latestJsonPath();
+    if (!fs.existsSync(filePath)) return null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (
+        !raw ||
+        typeof raw !== "object" ||
+        !OTA_SEMVER_RE.test(String(raw.versionName || "")) ||
+        !Number.isSafeInteger(raw.versionCode) ||
+        raw.versionCode <= 0 ||
+        !OTA_SHA256_RE.test(String(raw.sha256 || "")) ||
+        !Number.isSafeInteger(raw.sizeBytes) ||
+        raw.sizeBytes <= 0
+      ) {
+        return null;
+      }
+      const safeName = sanitizeOtaFilename(raw.apkFilename);
+      if (!safeName) return null;
+      const apkPath = this.apkFilePath(safeName);
+      if (!apkPath || !fs.existsSync(apkPath)) return null;
+      const stat = fs.statSync(apkPath);
+      if (!stat.isFile() || stat.size !== raw.sizeBytes) return null;
+      this.cachedManifest = {
+        versionName: String(raw.versionName),
+        versionCode: raw.versionCode,
+        sha256: String(raw.sha256).toLowerCase(),
+        sizeBytes: raw.sizeBytes,
+        apkFilename: safeName,
+        downloadPath: `/oms-wan/ota/apk/${encodeURIComponent(safeName)}`,
+        releaseNotes: typeof raw.releaseNotes === "string" ? raw.releaseNotes : "",
+        channel: OTA_CHANNELS.has(raw.channel) ? raw.channel : "release",
+        updatedAtMs: Number(raw.updatedAtMs) || Math.floor(stat.mtimeMs),
+        updatedAtIso:
+          typeof raw.updatedAtIso === "string" && raw.updatedAtIso
+            ? raw.updatedAtIso
+            : new Date(stat.mtimeMs).toISOString(),
+      };
+      return this.cachedManifest;
+    } catch {
+      return null;
+    }
+  }
+
+  getLatestManifest() {
+    if (!this.storageDir) return null;
+    if (!this.cachedManifest) {
+      return this.loadLatestFromDisk();
+    }
+    const apkPath = this.apkFilePath(this.cachedManifest.apkFilename);
+    if (!apkPath || !fs.existsSync(apkPath)) {
+      this.cachedManifest = null;
+      return null;
+    }
+    return this.cachedManifest;
+  }
+
+  resolveApkFile(filename) {
+    const filePath = this.apkFilePath(filename);
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    try {
+      const stat = fs.lstatSync(filePath);
+      if (!stat.isFile() || stat.size <= 0) return null;
+      return { filePath, size: stat.size, filename: path.basename(filePath) };
+    } catch {
+      return null;
+    }
+  }
+
+  createUploadTempPath() {
+    if (!this.storageDir) throw new Error("OTA storageDir is not configured");
+    this.tmpSeq += 1;
+    return path.join(this.storageDir, `.upload-${process.pid}-${Date.now()}-${this.tmpSeq}.tmp`);
+  }
+
+  commitUploadedApk(tmpPath, meta, actualSize, actualSha256) {
+    if (!this.storageDir) throw new Error("OTA storageDir is not configured");
+    if (actualSize <= 0 || actualSize > MAX_OTA_APK_BYTES) {
+      throw new Error("Uploaded APK size out of bounds");
+    }
+    if (actualSha256.toLowerCase() !== meta.sha256.toLowerCase()) {
+      throw new Error("Uploaded APK SHA-256 mismatch");
+    }
+    const finalApkPath = this.apkFilePath(meta.apkFilename);
+    if (!finalApkPath) throw new Error("Invalid target APK path");
+    fs.renameSync(tmpPath, finalApkPath);
+
+    const nowMs = Date.now();
+    const manifest = {
+      versionName: meta.versionName,
+      versionCode: meta.versionCode,
+      sha256: actualSha256.toLowerCase(),
+      sizeBytes: actualSize,
+      apkFilename: meta.apkFilename,
+      downloadPath: `/oms-wan/ota/apk/${encodeURIComponent(meta.apkFilename)}`,
+      releaseNotes: meta.releaseNotes || "",
+      channel: meta.channel || "release",
+      updatedAtMs: nowMs,
+      updatedAtIso: new Date(nowMs).toISOString(),
+    };
+
+    const latestPath = this.latestJsonPath();
+    this.tmpSeq += 1;
+    const tmpManifestPath = `${latestPath}.${process.pid}.${this.tmpSeq}.tmp`;
+    fs.writeFileSync(tmpManifestPath, JSON.stringify(manifest, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpManifestPath, latestPath);
+    this.cachedManifest = manifest;
+    this.pruneOldApks(meta.apkFilename);
+    return manifest;
+  }
+
+  pruneOldApks(keepActiveFilename) {
+    if (!this.storageDir) return;
+    try {
+      const apkEntries = [];
+      for (const entry of fs.readdirSync(this.storageDir)) {
+        if (!entry.endsWith(".apk")) continue;
+        const p = this.apkFilePath(entry);
+        if (!p) continue;
+        try {
+          const st = fs.lstatSync(p);
+          if (st.isFile()) {
+            apkEntries.push({ name: entry, path: p, mtimeMs: st.mtimeMs });
+          }
+        } catch {}
+      }
+      apkEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      let kept = 0;
+      for (const item of apkEntries) {
+        if (item.name === keepActiveFilename || kept < OTA_KEEP_RECENT_FILES) {
+          kept += 1;
+          continue;
+        }
+        try {
+          fs.unlinkSync(item.path);
+        } catch {}
+      }
+    } catch {}
+  }
+}
+
 export class OmsWanRelayCore {
   constructor(optionsOrToken) {
     const opts =
@@ -384,10 +703,14 @@ export class OmsWanRelayCore {
     }
     this.startedAtMs = Date.now();
     this.rooms = new Map();
+    this.otaPublishToken = String(opts.otaPublishToken || "").trim();
     this.mailbox = new RoomMailboxStore({
       storageDir: opts.storageDir || "",
       maxRoomItems: opts.maxRoomItems,
       ttlMs: opts.ttlMs,
+    });
+    this.otaStore = new OtaReleaseStore({
+      storageDir: opts.storageDir ? path.join(path.resolve(String(opts.storageDir)), "ota") : "",
     });
   }
 
@@ -396,14 +719,48 @@ export class OmsWanRelayCore {
     for (const r of this.rooms.values()) {
       if (r.host && r.phone && r.pairId) pairedRooms++;
     }
+    const latestOta = this.otaStore.getLatestManifest();
     return {
       ok: true,
       service: "oms-wan-relay",
-      version: "2.0.0",
+      version: "2.1.0",
       protocolVersions: [1, 2],
       activeRooms: this.rooms.size,
       pairedRooms,
+      otaAvailable: Boolean(latestOta),
+      otaVersionName: latestOta?.versionName ?? null,
+      otaVersionCode: latestOta?.versionCode ?? null,
       uptimeSec: Math.floor((Date.now() - this.startedAtMs) / 1000),
+    };
+  }
+
+  isAuthorizedForOtaRead(authHeader) {
+    if (verifyBearerToken(authHeader, this.authToken)) return true;
+    if (this.otaPublishToken.length >= 16 && verifyBearerToken(authHeader, this.otaPublishToken)) {
+      return true;
+    }
+    return false;
+  }
+
+  isAuthorizedForOtaPublish(authHeader) {
+    return this.otaPublishToken.length >= 16 && verifyBearerToken(authHeader, this.otaPublishToken);
+  }
+
+  handleOtaLatestHttp(authHeader) {
+    if (!this.isAuthorizedForOtaRead(authHeader)) {
+      return { status: 401, body: { ok: false, error: "Unauthorized" } };
+    }
+    const manifest = this.otaStore.getLatestManifest();
+    if (!manifest) {
+      return { status: 200, body: { ok: true, available: false } };
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        available: true,
+        ...manifest,
+      },
     };
   }
 
@@ -883,7 +1240,7 @@ export function startBunWanRelayServer(options) {
   const bunServer = globalThis.Bun.serve({
     hostname: options?.host || "127.0.0.1",
     port: options?.port ?? 0,
-    fetch(req, srv) {
+    async fetch(req, srv) {
       const url = new URL(req.url);
       if (
         req.method === "GET" &&
@@ -909,6 +1266,184 @@ export function startBunWanRelayServer(options) {
             "Cache-Control": "no-store",
           },
         });
+      }
+      if (
+        req.method === "GET" &&
+        (url.pathname === "/oms-wan/ota/latest.json" || url.pathname === "/ota/latest.json")
+      ) {
+        const latest = core.handleOtaLatestHttp(req.headers.get("authorization"));
+        return new Response(JSON.stringify(latest.body), {
+          status: latest.status,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      if (
+        (req.method === "GET" || req.method === "HEAD") &&
+        (url.pathname.startsWith("/oms-wan/ota/apk/") || url.pathname.startsWith("/ota/apk/"))
+      ) {
+        if (!core.isAuthorizedForOtaRead(req.headers.get("authorization"))) {
+          return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+        }
+        const filename = extractOtaApkFilename(url.pathname);
+        if (!filename) {
+          return new Response(JSON.stringify({ ok: false, error: "Invalid filename" }), {
+            status: 400,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+        }
+        const found = core.otaStore.resolveApkFile(filename);
+        if (!found) {
+          return new Response(JSON.stringify({ ok: false, error: "APK not found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+        }
+        const range = parseByteRange(req.headers.get("range"), found.size);
+        if (range?.invalid) {
+          return new Response(null, {
+            status: 416,
+            headers: { "Content-Range": `bytes */${found.size}` },
+          });
+        }
+        const commonHeaders = {
+          "Content-Type": "application/vnd.android.package-archive",
+          "Content-Disposition": `attachment; filename="${found.filename}"`,
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "X-Content-Type-Options": "nosniff",
+        };
+        const bunFile = globalThis.Bun.file(found.filePath);
+        if (range) {
+          const partLen = range.end - range.start + 1;
+          const headers = {
+            ...commonHeaders,
+            "Content-Range": `bytes ${range.start}-${range.end}/${found.size}`,
+            "Content-Length": String(partLen),
+          };
+          return new Response(
+            req.method === "HEAD" ? null : bunFile.slice(range.start, range.end + 1),
+            { status: 206, headers },
+          );
+        }
+        const headers = { ...commonHeaders, "Content-Length": String(found.size) };
+        return new Response(req.method === "HEAD" ? null : bunFile, { status: 200, headers });
+      }
+      if (
+        req.method === "PUT" &&
+        (url.pathname === "/oms-wan/ota/upload" || url.pathname === "/ota/upload")
+      ) {
+        if (!core.otaStore.isConfigured() || core.otaPublishToken.length < 16) {
+          return new Response(JSON.stringify({ ok: false, error: "OTA publish not configured" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+        }
+        if (!core.isAuthorizedForOtaPublish(req.headers.get("authorization"))) {
+          return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+        }
+        const parsed = parseOtaUploadMetadata(req.headers, url);
+        if (!parsed.ok) {
+          return new Response(JSON.stringify({ ok: false, error: parsed.error }), {
+            status: parsed.status,
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+          });
+        }
+        const tmpPath = core.otaStore.createUploadTempPath();
+        let committed = false;
+        try {
+          const body = req.body;
+          if (!body) {
+            return new Response(JSON.stringify({ ok: false, error: "Empty request body" }), {
+              status: 400,
+              headers: { "Content-Type": "application/json; charset=utf-8" },
+            });
+          }
+          const reader = body.getReader();
+          const hash = crypto.createHash("sha256");
+          const out = fs.createWriteStream(tmpPath, { mode: 0o600 });
+          let totalBytes = 0;
+          let headerBytes = Buffer.alloc(0);
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const buf = Buffer.from(value);
+              totalBytes += buf.length;
+              if (totalBytes > MAX_OTA_APK_BYTES) {
+                throw Object.assign(new Error("APK exceeds 128 MiB limit"), { statusCode: 413 });
+              }
+              if (headerBytes.length < 4) {
+                headerBytes = Buffer.concat([headerBytes, buf.subarray(0, 4 - headerBytes.length)]);
+              }
+              hash.update(buf);
+              if (!out.write(buf)) {
+                await new Promise((resolve, reject) => {
+                  out.once("drain", resolve);
+                  out.once("error", reject);
+                });
+              }
+            }
+            await new Promise((resolve, reject) => {
+              out.end((err) => (err ? reject(err) : resolve()));
+            });
+          } finally {
+            out.destroy();
+          }
+          if (
+            totalBytes < 4 ||
+            headerBytes[0] !== 0x50 ||
+            headerBytes[1] !== 0x4b ||
+            headerBytes[2] !== 0x03 ||
+            headerBytes[3] !== 0x04
+          ) {
+            return new Response(
+              JSON.stringify({ ok: false, error: "Uploaded file is not a valid APK/ZIP archive" }),
+              { status: 400, headers: { "Content-Type": "application/json; charset=utf-8" } },
+            );
+          }
+          const actualSha = hash.digest("hex");
+          if (actualSha !== parsed.meta.sha256) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                error: "SHA-256 mismatch",
+                expected: parsed.meta.sha256,
+                actual: actualSha,
+              }),
+              { status: 400, headers: { "Content-Type": "application/json; charset=utf-8" } },
+            );
+          }
+          const manifest = core.otaStore.commitUploadedApk(tmpPath, parsed.meta, totalBytes, actualSha);
+          committed = true;
+          return new Response(JSON.stringify({ ok: true, manifest }), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+          });
+        } catch (err) {
+          const status = err?.statusCode || 500;
+          return new Response(
+            JSON.stringify({ ok: false, error: err?.message || "Upload failed" }),
+            { status, headers: { "Content-Type": "application/json; charset=utf-8" } },
+          );
+        } finally {
+          if (!committed) {
+            try {
+              fs.unlinkSync(tmpPath);
+            } catch {}
+          }
+        }
       }
       if ((req.headers.get("upgrade") || "").toLowerCase() === "websocket") {
         const roomId = (url.searchParams.get("room") || "").trim();
@@ -1031,6 +1566,212 @@ export function createOmsWanRelayServer(options) {
       return;
     }
 
+    if (
+      req.method === "GET" &&
+      (url.pathname === "/oms-wan/ota/latest.json" || url.pathname === "/ota/latest.json")
+    ) {
+      const latest = core.handleOtaLatestHttp(req.headers["authorization"]);
+      res.writeHead(latest.status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify(latest.body));
+      return;
+    }
+
+    if (
+      (req.method === "GET" || req.method === "HEAD") &&
+      (url.pathname.startsWith("/oms-wan/ota/apk/") || url.pathname.startsWith("/ota/apk/"))
+    ) {
+      if (!core.isAuthorizedForOtaRead(req.headers["authorization"])) {
+        res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Unauthorized" }));
+        return;
+      }
+      const filename = extractOtaApkFilename(url.pathname);
+      if (!filename) {
+        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Invalid filename" }));
+        return;
+      }
+      const found = core.otaStore.resolveApkFile(filename);
+      if (!found) {
+        res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "APK not found" }));
+        return;
+      }
+      const range = parseByteRange(req.headers["range"], found.size);
+      if (range?.invalid) {
+        res.writeHead(416, { "Content-Range": `bytes */${found.size}` });
+        res.end();
+        return;
+      }
+      const commonHeaders = {
+        "Content-Type": "application/vnd.android.package-archive",
+        "Content-Disposition": `attachment; filename="${found.filename}"`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+      };
+      if (range) {
+        const partLen = range.end - range.start + 1;
+        res.writeHead(206, {
+          ...commonHeaders,
+          "Content-Range": `bytes ${range.start}-${range.end}/${found.size}`,
+          "Content-Length": String(partLen),
+        });
+        if (req.method === "HEAD") {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(found.filePath, { start: range.start, end: range.end });
+        stream.on("error", () => {
+          try {
+            res.destroy();
+          } catch {}
+        });
+        stream.pipe(res);
+        return;
+      }
+      res.writeHead(200, {
+        ...commonHeaders,
+        "Content-Length": String(found.size),
+      });
+      if (req.method === "HEAD") {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(found.filePath);
+      stream.on("error", () => {
+        try {
+          res.destroy();
+        } catch {}
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    if (
+      req.method === "PUT" &&
+      (url.pathname === "/oms-wan/ota/upload" || url.pathname === "/ota/upload")
+    ) {
+      if (!core.otaStore.isConfigured() || core.otaPublishToken.length < 16) {
+        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "OTA publish not configured" }));
+        return;
+      }
+      if (!core.isAuthorizedForOtaPublish(req.headers["authorization"])) {
+        res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Unauthorized" }));
+        return;
+      }
+      const parsed = parseOtaUploadMetadata(req.headers, url);
+      if (!parsed.ok) {
+        res.writeHead(parsed.status, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: parsed.error }));
+        return;
+      }
+      const tmpPath = core.otaStore.createUploadTempPath();
+      const out = fs.createWriteStream(tmpPath, { mode: 0o600 });
+      const hash = crypto.createHash("sha256");
+      let totalBytes = 0;
+      let headerBytes = Buffer.alloc(0);
+      let settled = false;
+      let committed = false;
+
+      const cleanupTmp = () => {
+        if (committed) return;
+        try {
+          out.destroy();
+        } catch {}
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {}
+      };
+      const fail = (status, bodyObj) => {
+        if (settled) return;
+        settled = true;
+        cleanupTmp();
+        if (!res.writableEnded) {
+          res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(bodyObj));
+        }
+      };
+
+      out.on("error", (err) => fail(500, { ok: false, error: err?.message || "Write failed" }));
+      req.on("aborted", () => {
+        settled = true;
+        cleanupTmp();
+      });
+      req.on("error", (err) => fail(400, { ok: false, error: err?.message || "Upload interrupted" }));
+
+      req.on("data", (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_OTA_APK_BYTES) {
+          req.pause();
+          fail(413, { ok: false, error: "APK exceeds 128 MiB limit" });
+          return;
+        }
+        if (headerBytes.length < 4) {
+          headerBytes = Buffer.concat([headerBytes, buf.subarray(0, 4 - headerBytes.length)]);
+        }
+        hash.update(buf);
+        if (!out.write(buf)) {
+          req.pause();
+          out.once("drain", () => {
+            if (!settled) req.resume();
+          });
+        }
+      });
+
+      req.on("end", () => {
+        if (settled) return;
+        out.end(() => {
+          if (settled) return;
+          if (
+            totalBytes < 4 ||
+            headerBytes[0] !== 0x50 ||
+            headerBytes[1] !== 0x4b ||
+            headerBytes[2] !== 0x03 ||
+            headerBytes[3] !== 0x04
+          ) {
+            fail(400, { ok: false, error: "Uploaded file is not a valid APK/ZIP archive" });
+            return;
+          }
+          const actualSha = hash.digest("hex");
+          if (actualSha !== parsed.meta.sha256) {
+            fail(400, {
+              ok: false,
+              error: "SHA-256 mismatch",
+              expected: parsed.meta.sha256,
+              actual: actualSha,
+            });
+            return;
+          }
+          try {
+            const manifest = core.otaStore.commitUploadedApk(
+              tmpPath,
+              parsed.meta,
+              totalBytes,
+              actualSha,
+            );
+            committed = true;
+            settled = true;
+            res.writeHead(200, {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            });
+            res.end(JSON.stringify({ ok: true, manifest }));
+          } catch (err) {
+            fail(500, { ok: false, error: err?.message || "Commit failed" });
+          }
+        });
+      });
+      return;
+    }
+
     res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
     res.end(JSON.stringify({ ok: false, error: "Not Found" }));
   });
@@ -1147,6 +1888,7 @@ if (isExecutedDirectly()) {
   const port = Number(process.env.OMS_RELAY_PORT ?? process.env.PORT ?? 8788);
   const host = process.env.OMS_RELAY_HOST || "0.0.0.0";
   const authToken = process.env.OMS_RELAY_AUTH_TOKEN || "";
+  const otaPublishToken = process.env.OMS_OTA_PUBLISH_TOKEN || "";
   const storageDir = process.env.OMS_RELAY_STORAGE_DIR || "";
   const maxRoomItems = process.env.OMS_RELAY_MAX_ROOM_ITEMS
     ? Number(process.env.OMS_RELAY_MAX_ROOM_ITEMS)
@@ -1154,6 +1896,7 @@ if (isExecutedDirectly()) {
   const ttlMs = process.env.OMS_RELAY_TTL_MS ? Number(process.env.OMS_RELAY_TTL_MS) : undefined;
   const { server, stop } = createOmsWanRelayServer({
     authToken,
+    otaPublishToken,
     storageDir,
     maxRoomItems,
     ttlMs,

@@ -45,6 +45,7 @@
     "build:native": "cd mac-host && bun run build:bt && bun run build:hud && bun run build:ctl",
     "build:apk": "bun run scripts/run-gradle.ts assembleRelease",
     "build:apk:debug": "bun run scripts/run-gradle.ts assembleDebug",
+    "publish:apk": "bun run scripts/publish-apk-cloud.ts",
     "test:android": "bun run scripts/run-gradle.ts :core:net-proxy:test :core:ai-engine:test :app:testDebugUnitTest --no-daemon",
     "test": "bun test mac-host shared-protocol",
     "test:wx": "cd wechat-context && bun run test",

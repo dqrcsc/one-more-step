@@ -67,6 +67,7 @@ class VerifiedOtaInstaller(private val context: Context) {
         client: OkHttpClient,
         fallbackHttpsClient: OkHttpClient = client,
         directFallbackHttpsClient: OkHttpClient? = null,
+        authorizationHeader: String? = null,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): File = prepareMutex.withLock {
         metadata.validate()
@@ -100,7 +101,7 @@ class VerifiedOtaInstaller(private val context: Context) {
                 var committed = false
                 try {
                     downloadContext.ensureActive()
-                    executeFollowingValidatedRedirects(metadata, primaryClient, httpsClient).use { response ->
+                    executeFollowingValidatedRedirects(metadata, primaryClient, httpsClient, authorizationHeader).use { response ->
                         if (!response.isSuccessful) throw OtaDownloadNetworkException("APK 下载失败：HTTP ${response.code}")
                         val body = checkNotNull(response.body) { "APK 下载内容为空" }
                         val length = body.contentLength()
@@ -181,6 +182,7 @@ class VerifiedOtaInstaller(private val context: Context) {
         client: OkHttpClient,
         fallbackHttpsClient: OkHttpClient = client,
         directFallbackHttpsClient: OkHttpClient? = null,
+        authorizationHeader: String? = null,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ) {
         val verifiedApk = prepareVerifiedApk(
@@ -188,6 +190,7 @@ class VerifiedOtaInstaller(private val context: Context) {
             client = client,
             fallbackHttpsClient = fallbackHttpsClient,
             directFallbackHttpsClient = directFallbackHttpsClient,
+            authorizationHeader = authorizationHeader,
             onProgress = onProgress
         )
         check(launchSystemInstaller(verifiedApk)) {
@@ -198,7 +201,8 @@ class VerifiedOtaInstaller(private val context: Context) {
     private fun executeFollowingValidatedRedirects(
         metadata: VerifiedOtaPolicy.Metadata,
         initialClient: OkHttpClient,
-        httpsClient: OkHttpClient
+        httpsClient: OkHttpClient,
+        authorizationHeader: String? = null
     ): Response {
         var currentUrl = metadata.url
         for (hop in 0..VerifiedOtaPolicy.MAX_REDIRECT_HOPS) {
@@ -210,8 +214,16 @@ class VerifiedOtaInstaller(private val context: Context) {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build()
+            val reqBuilder = Request.Builder().url(currentUrl).get()
+            if (
+                !authorizationHeader.isNullOrBlank() &&
+                metadata.source == VerifiedOtaPolicy.Source.CLOUD_RELAY_HTTPS &&
+                VerifiedOtaPolicy.isTrustedRelayUrl(currentUrl, metadata.trustedRelayOrigin)
+            ) {
+                reqBuilder.header("Authorization", authorizationHeader)
+            }
             val response = otaNetworkIo {
-                hopClient.newCall(Request.Builder().url(currentUrl).get().build()).execute()
+                hopClient.newCall(reqBuilder.build()).execute()
             }
             if (response.code in setOf(301, 302, 303, 307, 308)) {
                 val loc = response.header("Location")

@@ -69,6 +69,51 @@ object OtaVersionPolicy {
     }
 
     /**
+     * Evaluate whether an APK hosted on the paired Tencent Cloud WAN relay (`/oms-wan/ota/latest.json`)
+     * is a valid upgrade or hotfix over the currently installed APK.
+     */
+    fun hasCloudRelayUpdate(
+        localVersionName: String,
+        localVersionCode: Int,
+        localSha256: String,
+        remoteVersionName: String,
+        remoteVersionCode: Int,
+        remoteSha256: String
+    ): Boolean = hasMacHostUpdate(
+        localVersionName = localVersionName,
+        localVersionCode = localVersionCode,
+        localSha256 = localSha256,
+        remoteVersionName = remoteVersionName,
+        remoteVersionCode = remoteVersionCode,
+        remoteSha256 = remoteSha256
+    )
+
+    /**
+     * Compare two remote OTA candidates by (versionCode, semVer, updatedAtIso).
+     * Returns > 0 when candidate A is strictly newer than B, < 0 when B is newer, 0 when equal.
+     */
+    fun compareRemoteCandidates(
+        aVersionName: String,
+        aVersionCode: Int,
+        aUpdatedAtIso: String,
+        bVersionName: String,
+        bVersionCode: Int,
+        bUpdatedAtIso: String
+    ): Int {
+        if (aVersionCode > 0 && bVersionCode > 0 && aVersionCode != bVersionCode) {
+            return aVersionCode.compareTo(bVersionCode)
+        }
+        val semCmp = compareSemVer(aVersionName, bVersionName)
+        if (semCmp != null && semCmp != 0) {
+            return semCmp
+        }
+        if (aUpdatedAtIso.isNotBlank() && bUpdatedAtIso.isNotBlank() && aUpdatedAtIso != bUpdatedAtIso) {
+            return aUpdatedAtIso.compareTo(bUpdatedAtIso)
+        }
+        return 0
+    }
+
+    /**
      * Evaluate whether a GitHub Release tag represents a strictly newer semantic version than installed.
      */
     fun hasGithubReleaseUpdate(

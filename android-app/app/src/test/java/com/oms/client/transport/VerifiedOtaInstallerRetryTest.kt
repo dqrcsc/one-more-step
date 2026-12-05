@@ -158,4 +158,46 @@ class VerifiedOtaInstallerRetryTest {
         assertTrue(error is IOException); assertEquals(1,proxyCalls); assertEquals(1,directCalls)
         noPartialFiles()
     }
+
+    @Test fun authorizationHeaderIsSentOnlyToTrustedCloudRelayOrigin() = runBlocking {
+        val observedHeaders = mutableListOf<String?>()
+        val relayClient = client { chain ->
+            observedHeaders.add(chain.request().header("Authorization"))
+            response(chain)
+        }
+        val cloudMeta = VerifiedOtaPolicy.Metadata(
+            url = "https://110.40.131.173/oms-wan/ota/apk/OneMoreStep-v4.4.3.apk",
+            sha256 = sha,
+            size = bytes.size.toLong(),
+            versionName = "4.4.3",
+            versionCode = 80,
+            source = VerifiedOtaPolicy.Source.CLOUD_RELAY_HTTPS,
+            trustedRelayOrigin = "https://110.40.131.173"
+        )
+        runCatching {
+            VerifiedOtaInstaller(context).prepareVerifiedApk(
+                metadata = cloudMeta,
+                client = relayClient,
+                fallbackHttpsClient = relayClient,
+                authorizationHeader = "Bearer secret-relay-token"
+            )
+        }
+        assertEquals(listOf("Bearer secret-relay-token"), observedHeaders)
+
+        // Never leak Authorization header to GitHub downloads even if caller accidentally supplies it
+        val ghHeaders = mutableListOf<String?>()
+        val ghClient = client { chain ->
+            ghHeaders.add(chain.request().header("Authorization"))
+            response(chain)
+        }
+        runCatching {
+            VerifiedOtaInstaller(context).prepareVerifiedApk(
+                metadata = metadata(lan = false),
+                client = ghClient,
+                fallbackHttpsClient = ghClient,
+                authorizationHeader = "Bearer secret-relay-token"
+            )
+        }
+        assertEquals(listOf<String?>(null), ghHeaders)
+    }
 }

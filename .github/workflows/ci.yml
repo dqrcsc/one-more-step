@@ -5,11 +5,20 @@ on:
     branches: ["main", "master"]
   pull_request:
     branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     name: Typecheck & Test (Bun)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,8 +43,9 @@ jobs:
         run: bun run test && bun run test:wx
 
   android-test:
-    name: Android Unit Tests (Gradle)
+    name: Android Unit Tests & Release Compile (Gradle)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,6 +56,26 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Run Android JVM unit tests
         working-directory: android-app
-        run: ./gradlew :core:net-proxy:test :core:ai-engine:test :app:testDebugUnitTest
+        run: ./gradlew --no-daemon :core:net-proxy:test :core:ai-engine:test :app:testDebugUnitTest
+
+      - name: Verify Release APK compilation (ephemeral CI signing)
+        working-directory: android-app
+        run: |
+          export OMS_KEYSTORE_FILE="$RUNNER_TEMP/ci-ephemeral.keystore"
+          export OMS_KEYSTORE_PASSWORD="android"
+          export OMS_KEY_ALIAS="androiddebugkey"
+          export OMS_KEY_PASSWORD="android"
+          keytool -genkeypair \
+            -keystore "$OMS_KEYSTORE_FILE" \
+            -storetype PKCS12 \
+            -alias "$OMS_KEY_ALIAS" \
+            -storepass "$OMS_KEYSTORE_PASSWORD" \
+            -keypass "$OMS_KEY_PASSWORD" \
+            -keyalg RSA -keysize 2048 -validity 30 \
+            -dname "CN=OneMoreStep CI Check"
+          ./gradlew --no-daemon :app:assembleRelease

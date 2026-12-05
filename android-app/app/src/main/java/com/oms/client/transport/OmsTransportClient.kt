@@ -138,7 +138,10 @@ data class OtaCheckResult(
     val remoteUpdatedAtIso: String = "",
     val downloadUrl: String = "",
     val message: String = "",
-    val integritySource: VerifiedOtaPolicy.Source? = null
+    val integritySource: VerifiedOtaPolicy.Source? = null,
+    val cloudRelayOrigin: String? = null,
+    val cloudFallbackUrl: String? = null,
+    val releaseNotes: String = ""
 )
 
 /**
@@ -2655,13 +2658,120 @@ class OmsTransportClient(
 
     private fun toVerifiedMetadata(ota: OtaCheckResult): VerifiedOtaPolicy.Metadata {
         return VerifiedOtaPolicy.Metadata(
-            ota.downloadUrl,
-            ota.remoteSha256,
-            ota.remoteSizeBytes,
-            ota.remoteVersionName,
-            ota.remoteVersionCode.toLong(),
-            ota.integritySource
+            url = ota.downloadUrl,
+            sha256 = ota.remoteSha256,
+            size = ota.remoteSizeBytes,
+            versionName = ota.remoteVersionName,
+            versionCode = ota.remoteVersionCode.toLong(),
+            source = ota.integritySource,
+            trustedRelayOrigin = ota.cloudRelayOrigin
         )
+    }
+
+    private fun resolveCloudRelayOtaEndpoints(relayCfg: WanRelayStoredConfig): Triple<String, String, String>? {
+        val origin = VerifiedOtaPolicy.deriveRelayOrigin(relayCfg.wssUrl) ?: return null
+        val httpUrl = relayCfg.wssUrl
+            .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+            .toHttpUrlOrNull() ?: return null
+        val useOmsWanPrefix = httpUrl.encodedPath.startsWith("/oms-wan/") || httpUrl.encodedPath == "/oms-wan"
+        val basePath = if (useOmsWanPrefix) "/oms-wan/ota" else "/ota"
+        return Triple(origin, "$origin$basePath/latest.json", "$origin$basePath/apk/")
+    }
+
+    private fun fetchCloudRelayOtaCandidate(
+        relayCfg: WanRelayStoredConfig,
+        localVerName: String,
+        localVerCode: Int,
+        localSha: String
+    ): OtaCheckResult? {
+        val (origin, latestUrl, apkBaseUrl) = resolveCloudRelayOtaEndpoints(relayCfg) ?: return null
+        val client = buildWanOkHttpClient(relayCfg.caCertPem).newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .build()
+        val req = Request.Builder()
+            .url(latestUrl)
+            .header("Authorization", "Bearer ${relayCfg.authToken}")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        val bodyText = runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string() else null
+            }
+        }.getOrNull() ?: return null
+
+        return runCatching {
+            val json = JSONObject(bodyText)
+            if (!json.optBoolean("ok", false)) return@runCatching null
+            if (!json.optBoolean("available", false)) {
+                return@runCatching OtaCheckResult(
+                    ok = true,
+                    hasUpdate = false,
+                    localVersionName = localVerName,
+                    localVersionCode = localVerCode,
+                    localSha256 = localSha,
+                    message = "✅ 当前已是最新版本 (v$localVerName)",
+                    integritySource = VerifiedOtaPolicy.Source.CLOUD_RELAY_HTTPS,
+                    cloudRelayOrigin = origin
+                )
+            }
+            val remoteVerName = json.optString("versionName", "").trim().removePrefix("v")
+            val remoteVerCode = json.optInt("versionCode", 0)
+            val remoteSha = json.optString("sha256", "").trim().lowercase()
+            val remoteSize = json.optLong("sizeBytes", 0L)
+            val remoteUpdatedIso = json.optString("updatedAtIso", "")
+            val apkFilename = json.optString("apkFilename", "").trim()
+            val downloadPath = json.optString("downloadPath", "").trim()
+            val releaseNotes = json.optString("releaseNotes", "").trim()
+            val resolvedUrl = when {
+                downloadPath.startsWith("/oms-wan/ota/apk/") || downloadPath.startsWith("/ota/apk/") ->
+                    "$origin$downloadPath"
+                apkFilename.isNotBlank() ->
+                    "$apkBaseUrl$apkFilename"
+                else -> ""
+            }
+            VerifiedOtaPolicy.Metadata(
+                url = resolvedUrl,
+                sha256 = remoteSha,
+                size = remoteSize,
+                versionName = remoteVerName,
+                versionCode = remoteVerCode.toLong(),
+                source = VerifiedOtaPolicy.Source.CLOUD_RELAY_HTTPS,
+                trustedRelayOrigin = origin
+            ).validate()
+            val hasUpdate = OtaVersionPolicy.hasCloudRelayUpdate(
+                localVersionName = localVerName,
+                localVersionCode = localVerCode,
+                localSha256 = localSha,
+                remoteVersionName = remoteVerName,
+                remoteVersionCode = remoteVerCode,
+                remoteSha256 = remoteSha
+            )
+            OtaCheckResult(
+                ok = true,
+                hasUpdate = hasUpdate,
+                localVersionName = localVerName,
+                localVersionCode = localVerCode,
+                localSha256 = localSha,
+                remoteVersionName = remoteVerName,
+                remoteVersionCode = remoteVerCode,
+                remoteSha256 = remoteSha,
+                remoteSizeBytes = remoteSize,
+                remoteUpdatedAtIso = remoteUpdatedIso,
+                downloadUrl = resolvedUrl,
+                message = if (hasUpdate) {
+                    "发现新版本 v$remoteVerName (腾讯云加速)"
+                } else {
+                    "✅ 当前已是最新版本 (v$localVerName)"
+                },
+                integritySource = VerifiedOtaPolicy.Source.CLOUD_RELAY_HTTPS,
+                cloudRelayOrigin = origin,
+                cloudFallbackUrl = resolvedUrl,
+                releaseNotes = releaseNotes
+            )
+        }.getOrNull()
     }
 
     private fun resolveGithubHttpsClient(): OkHttpClient {
@@ -2679,13 +2789,19 @@ class OmsTransportClient(
     ): String {
         check(ota.ok && ota.hasUpdate) { ota.message.ifBlank { "当前没有可安装的更新" } }
         val metadata = toVerifiedMetadata(ota)
+        val relayCfg = com.oms.client.OmsApplication.instance?.edgeStore?.loadWanRelayConfig()
+        val isCloudRelay = ota.integritySource == VerifiedOtaPolicy.Source.CLOUD_RELAY_HTTPS
         val githubHttpsClient = resolveGithubHttpsClient()
         val isLanHttp = ota.downloadUrl.startsWith("http://", ignoreCase = true)
-        val initialClient = if (isLanHttp) {
-            buildLanOkHttpClient()
-        } else {
-            githubHttpsClient
+        val cloudClient = if (relayCfg != null) buildWanOkHttpClient(relayCfg.caCertPem) else baseHttpClient
+        val cloudAuthHeader = relayCfg?.authToken?.takeIf { it.isNotBlank() }?.let { "Bearer $it" }
+        val initialClient = when {
+            isCloudRelay -> cloudClient
+            isLanHttp -> buildLanOkHttpClient()
+            else -> githubHttpsClient
         }
+        val fallbackHttpsClient = if (isCloudRelay) cloudClient else githubHttpsClient
+        val directFallbackClient = if (isCloudRelay) null else baseHttpClient.takeIf { it !== githubHttpsClient }
         _otaStateFlow.value = OtaUiState.Downloading(
             ota = ota,
             downloadedBytes = 0L,
@@ -2706,21 +2822,44 @@ class OmsTransportClient(
                 otaInstaller.prepareVerifiedApk(
                     metadata = metadata,
                     client = initialClient,
-                    fallbackHttpsClient = githubHttpsClient,
-                    directFallbackHttpsClient = baseHttpClient.takeIf { it !== githubHttpsClient },
+                    fallbackHttpsClient = fallbackHttpsClient,
+                    directFallbackHttpsClient = directFallbackClient,
+                    authorizationHeader = if (isCloudRelay) cloudAuthHeader else null,
                     onProgress = progressReporter
                 )
             } catch (lanErr: OtaDownloadNetworkException) {
                 if (!isLanHttp) throw lanErr
-                val ghFallbackUrl = "https://github.com/dqrcsc/one-more-step/releases/download/v${ota.remoteVersionName}/OneMoreStep-v${ota.remoteVersionName}.apk"
-                val ghMetadata = metadata.copy(url = ghFallbackUrl)
-                otaInstaller.prepareVerifiedApk(
-                    metadata = ghMetadata,
-                    client = githubHttpsClient,
-                    fallbackHttpsClient = githubHttpsClient,
-                    directFallbackHttpsClient = baseHttpClient.takeIf { it !== githubHttpsClient },
-                    onProgress = progressReporter
-                )
+                val cloudUrl = ota.cloudFallbackUrl?.takeIf { it.isNotBlank() }
+                val cloudOrigin = ota.cloudRelayOrigin?.takeIf { it.isNotBlank() }
+                if (cloudUrl != null && cloudOrigin != null && cloudAuthHeader != null) {
+                    val cloudMetadata = metadata.copy(
+                        url = cloudUrl,
+                        source = VerifiedOtaPolicy.Source.CLOUD_RELAY_HTTPS,
+                        trustedRelayOrigin = cloudOrigin
+                    )
+                    otaInstaller.prepareVerifiedApk(
+                        metadata = cloudMetadata,
+                        client = cloudClient,
+                        fallbackHttpsClient = cloudClient,
+                        directFallbackHttpsClient = null,
+                        authorizationHeader = cloudAuthHeader,
+                        onProgress = progressReporter
+                    )
+                } else {
+                    val ghFallbackUrl = "https://github.com/dqrcsc/one-more-step/releases/download/v${ota.remoteVersionName}/OneMoreStep-v${ota.remoteVersionName}.apk"
+                    val ghMetadata = metadata.copy(
+                        url = ghFallbackUrl,
+                        source = VerifiedOtaPolicy.Source.GITHUB_HTTPS,
+                        trustedRelayOrigin = null
+                    )
+                    otaInstaller.prepareVerifiedApk(
+                        metadata = ghMetadata,
+                        client = githubHttpsClient,
+                        fallbackHttpsClient = githubHttpsClient,
+                        directFallbackHttpsClient = baseHttpClient.takeIf { it !== githubHttpsClient },
+                        onProgress = progressReporter
+                    )
+                }
             }
         } catch (cancel: CancellationException) {
             throw cancel
@@ -2907,8 +3046,11 @@ class OmsTransportClient(
             val (localVerName, localVerCode, localSha) = getInstalledApkInfo()
             val paired = repo.getPairedMac()
             val port = paired?.lanPort ?: 19527
+            val relayCfg = com.oms.client.OmsApplication.instance?.edgeStore?.loadWanRelayConfig()
 
-            // 1. Priority 1: Query Mac directly over the active encrypted channel (works over LAN_WS, BT_RFCOMM, and WAN_WEBRTC!)
+            // 1. Query paired Mac over active encrypted channel (LAN_WS / BT_RFCOMM / WAN_WEBRTC)
+            var macCandidate: OtaCheckResult? = null
+            var macLanReachable = false
             val activeSrc = runCatching { activeSource() }.getOrNull()
             if (activeSrc != null && paired != null) {
                 try {
@@ -2938,6 +3080,7 @@ class OmsTransportClient(
                                     probeMacHttpInfo(it, port, 900, checkTcpFirst = false)?.macId == paired!!.macId
                                 }
                             }
+                            macLanReachable = !reachableLanIp.isNullOrBlank()
                             val resolvedDownloadUrl = if (!reachableLanIp.isNullOrBlank()) {
                                 "http://$reachableLanIp:$port/OneMoreStep.apk?t=${System.currentTimeMillis()}"
                             } else {
@@ -2953,40 +3096,79 @@ class OmsTransportClient(
                                 remoteVersionCode = remoteVerCode,
                                 remoteSha256 = remoteSha
                             )
-
-                            mainHandler.post {
-                                onResult(
-                                    OtaCheckResult(
-                                        ok = true,
-                                        hasUpdate = hasUpdate,
-                                        localVersionName = localVerName,
-                                        localVersionCode = localVerCode,
-                                        localSha256 = localSha,
-                                        remoteVersionName = remoteVerName,
-                                        remoteVersionCode = remoteVerCode,
-                                        remoteSha256 = remoteSha,
-                                        integritySource = VerifiedOtaPolicy.Source.AUTHENTICATED_RPC,
-                                        remoteSizeBytes = remoteSize,
-                                        remoteUpdatedAtIso = remoteUpdatedIso,
-                                        downloadUrl = resolvedDownloadUrl,
-                                        message = if (hasUpdate) {
-                                            "发现新版本 v$remoteVerName"
-                                        } else {
-                                            "✅ 当前已是最新版本 (v$localVerName)"
-                                        }
-                                    )
-                                )
-                            }
-                            return@launch
+                            macCandidate = OtaCheckResult(
+                                ok = true,
+                                hasUpdate = hasUpdate,
+                                localVersionName = localVerName,
+                                localVersionCode = localVerCode,
+                                localSha256 = localSha,
+                                remoteVersionName = remoteVerName,
+                                remoteVersionCode = remoteVerCode,
+                                remoteSha256 = remoteSha,
+                                integritySource = VerifiedOtaPolicy.Source.AUTHENTICATED_RPC,
+                                remoteSizeBytes = remoteSize,
+                                remoteUpdatedAtIso = remoteUpdatedIso,
+                                downloadUrl = resolvedDownloadUrl,
+                                message = if (hasUpdate) {
+                                    "发现新版本 v$remoteVerName"
+                                } else {
+                                    "✅ 当前已是最新版本 (v$localVerName)"
+                                }
+                            )
                         }
                     }
                 } catch (_: Throwable) {
-                    // Only the HTTPS GitHub API is a trusted fallback for update metadata.
+                    // Continue to Tencent Cloud Relay and GitHub fallback
                 }
             }
 
+            // 2. Query paired Tencent Cloud WAN Relay (/oms-wan/ota/latest.json)
+            // Works even when Mac is offline/asleep or office Wi-Fi isolates LAN!
+            val cloudCandidate = if (relayCfg != null) {
+                fetchCloudRelayOtaCandidate(relayCfg, localVerName, localVerCode, localSha)
+            } else null
+
+            val selectedFromMacOrCloud: OtaCheckResult? = when {
+                macCandidate != null && cloudCandidate != null && cloudCandidate.remoteSha256.isNotBlank() -> {
+                    val sameBinary = macCandidate.remoteSha256.equals(cloudCandidate.remoteSha256, ignoreCase = true)
+                    if (sameBinary) {
+                        if (macLanReachable) {
+                            macCandidate.copy(
+                                cloudRelayOrigin = cloudCandidate.cloudRelayOrigin,
+                                cloudFallbackUrl = cloudCandidate.downloadUrl,
+                                releaseNotes = cloudCandidate.releaseNotes
+                            )
+                        } else {
+                            cloudCandidate
+                        }
+                    } else {
+                        val cmp = OtaVersionPolicy.compareRemoteCandidates(
+                            cloudCandidate.remoteVersionName,
+                            cloudCandidate.remoteVersionCode,
+                            cloudCandidate.remoteUpdatedAtIso,
+                            macCandidate.remoteVersionName,
+                            macCandidate.remoteVersionCode,
+                            macCandidate.remoteUpdatedAtIso
+                        )
+                        when {
+                            cmp > 0 -> cloudCandidate
+                            !macLanReachable && cloudCandidate.hasUpdate -> cloudCandidate
+                            else -> macCandidate
+                        }
+                    }
+                }
+                macCandidate != null -> macCandidate
+                cloudCandidate != null && (cloudCandidate.hasUpdate || cloudCandidate.remoteSha256.isNotBlank()) -> cloudCandidate
+                else -> null
+            }
+
+            if (selectedFromMacOrCloud != null) {
+                mainHandler.post { onResult(selectedFromMacOrCloud) }
+                return@launch
+            }
+
             // Plain HTTP /apk/version cannot authenticate a digest, even on a paired LAN.
-            // 3. Priority 3: Fallback to GitHub Releases API when LAN HTTP is isolated/unreachable
+            // 3. Priority 3: Fallback to GitHub Releases API when Mac & Tencent Cloud Relay are unavailable
             try {
                 val primaryGhClient = resolveGithubHttpsClient()
                 val ghClients = if (primaryGhClient !== baseHttpClient) {
