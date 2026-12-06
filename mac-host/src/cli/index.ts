@@ -261,28 +261,14 @@ const HELP_SECTIONS: Record<string, string> = {
   oms agents cancel <codex|agy> <sessionId>     中止正在运行的受管 Agent 会话
   oms mcp                                       以标准 stdio 模式启动 MCP Server（暴露全套手机协同与邮箱秘书 Tools）`,
 
-  mail: `【八、邮箱智能秘书：163/126/QQ 接管、降噪简报、语音播报与审批发信 (mail)】
-  oms mail status                               查看已接入邮箱、分类计数、最近简报与待审批草稿总览
-  oms mail add --email <addr> [--code <auth> | --stdin] [--provider 163|126|qq|custom] [--label <name>]
-                                                加密接入邮箱授权码并自动校验 IMAP/SMTP 连通性（支持网易 163/126 ID 握手）
-  oms mail accounts | test <email> | remove <email>
-                                                列出账号 / 测试连通性 / 移除邮箱账号
-  oms mail sync [--account <id>]                立即增量同步新邮件、执行规则+AI分诊并同步待办到秘书记忆
-  oms mail list [--category urgent|action|digest|noise|all] [--unread] [--q <kw>] [--hours N] [--limit N]
-                                                查看已分诊的邮件摘要列表
-  oms mail show <mailId>                        查看单封邮件正文、附件元数据、AI摘要与提取的待办
-  oms mail brief [--sync] [--push] [--tts] [--hours N]
-                                                生成极简邮件简报（可选 --push 推手机、--tts 开启通勤语音播报）
-  oms mail archive-noise [--dry-run] [--account <id>]
-                                                一键将低优广告/噪音标为已读并移入 OMS-Archive（零物理删除）
-  oms mail mark-read <mailId...>                将指定邮件标为已读
-  oms mail draft <mailId> [--instruction "..."] [--body "..."]
-                                                为指定邮件生成回复草稿（仅保存草稿，绝不自动外发）
-  oms mail drafts [--status draft|sent|discarded]
-                                                列出已保存的回复草稿
-  oms mail send <draftId> --confirm             显式确认后通过 SMTP 发送指定草稿
-  oms mail config [--schedule 08:30,18:30] [--tts on|off] [--poll-min 10] [--vip a@b.com] [--mute promo.com]
-                                                查看或修改早晚简报时间、语音播报、轮询间隔、VIP 与静音域名`,
+  mail: `【八、邮箱智能秘书 & 首席参谋主 Agent (mail / chief)】
+  oms mail status | add | sync | list | show | brief | archive-noise | draft | send | config
+                                                163/126/QQ 邮箱接管、分诊简报、语音播报、安全归档与审批发信
+  oms chief brief [--sync] [--push] [--tts]     生成首席参谋每日晨报（钉钉日程 + 邮箱重点 + HuggingFace 模型雷达）
+  oms chief radar [--refresh] [--q <kw>] [--push] [--tts]
+                                                获取今日 HuggingFace 热门/新模型雷达精选
+  oms chief schedule [today|tomorrow|week|next] 查询钉钉日程与今日/逾期待办
+  oms chief prepare [会议主题] [--deep] [--push] 跨邮箱/钉钉/知识库生成会前准备包（--deep 派 Mac 后台深度准备）`,
 };
 
 const CMD_TO_HELP_SECTION: Record<string, string> = {
@@ -328,6 +314,8 @@ const CMD_TO_HELP_SECTION: Record<string, string> = {
   wechat: "wx",
   mail: "mail",
   email: "mail",
+  chief: "mail",
+  radar: "mail",
   agents: "agents",
   agent: "agents",
   mcp: "agents",
@@ -1733,6 +1721,62 @@ async function main() {
           Object.keys(patch).length > 0 ? { patch } : {}
         );
         console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      printStructuredHelp("mail");
+      break;
+    }
+
+    case "chief":
+    case "radar": {
+      const chiefSub = cmd === "radar" ? "radar" : (sub || "brief").toLowerCase();
+      if (chiefSub === "radar" || chiefSub === "hf") {
+        const res = await ipc.call(
+          "chief.hf_radar",
+          {
+            refresh: Boolean(flags.refresh),
+            query: typeof flags.q === "string" ? flags.q : typeof flags.query === "string" ? flags.query : undefined,
+            limit: flags.limit !== undefined ? Number(flags.limit) : undefined,
+            pushToPhone: Boolean(flags.push),
+            speakTts: Boolean(flags.tts),
+          },
+          60000
+        );
+        console.log(flags.json ? JSON.stringify(res, null, 2) : res.markdown || res.spokenSummary);
+        break;
+      }
+      if (chiefSub === "schedule" || chiefSub === "calendar") {
+        const range = positional[1] || (typeof flags.range === "string" ? flags.range : "today");
+        const res = await ipc.call("chief.schedule", { range, includeTodos: !flags["no-todos"] }, 30000);
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (chiefSub === "prepare" || chiefSub === "prep") {
+        const meetingTitle = positional.slice(1).join(" ").trim() || (typeof flags.title === "string" ? flags.title : "");
+        const res = await ipc.call(
+          "chief.prepare_meeting",
+          {
+            meetingTitle,
+            deepPrep: Boolean(flags.deep),
+            pushToPhone: flags["no-push"] ? false : Boolean(flags.push || true),
+          },
+          60000
+        );
+        console.log(flags.json ? JSON.stringify(res, null, 2) : res.markdown || res.spokenSummary);
+        break;
+      }
+      if (chiefSub === "brief" || chiefSub === "daily") {
+        const res = await ipc.call(
+          "chief.daily_brief",
+          {
+            syncFirst: Boolean(flags.sync),
+            refreshRadar: Boolean(flags.refresh),
+            pushToPhone: Boolean(flags.push),
+            speakTts: Boolean(flags.tts),
+          },
+          120000
+        );
+        console.log(flags.json ? JSON.stringify(res, null, 2) : res.markdown || res.spokenSummary);
         break;
       }
       printStructuredHelp("mail");

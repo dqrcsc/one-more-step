@@ -425,7 +425,8 @@ class CockpitRuntimeCoordinator(
             refreshProxyUiState()
         },
         roleRouteProvider = { cat -> _roleRoutesFlow.value[cat] ?: cat.defaultRoute() },
-        quotaTracker = llmEngine.quotaTracker
+        quotaTracker = llmEngine.quotaTracker,
+        chiefToolExecutor = { toolName, argsJson -> executeLiveVoiceChiefTool(toolName, argsJson) }
     )
 
     val creativeEngine = CreativeMediaEngine(
@@ -675,8 +676,14 @@ class CockpitRuntimeCoordinator(
 
         val devPrompt = buildString {
             append(baseDevPrompt)
-            append("\n\n【v4.1 首席随身助理（Chief-of-Staff）端/Mac 分流与多步工具准则】：")
-            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖日程/待办/知识库只读检索、手机应用与导航、**可配置 Mac 多智能体调度（`mac_agent_dispatch`、`routing_policy_manage`、`mac_agent_inspect_diff`）**、以及 **AI 多镜头影视工坊与音乐制作工坊（`studio_plan_video`、`studio_plan_song`）**。")
+            append("\n\n【v4.5 首席随身秘书（Chief-of-Staff 主 Agent）端/Mac 分流与多步工具准则】：")
+            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖：**随身总管实况工具（邮箱 `chief_check_mail`/`chief_mail_action`、钉钉日程待办 `chief_check_schedule`、自动联动备会 `chief_prepare_meeting`、HuggingFace 每日热门模型雷达 `chief_hf_radar`、一键综合简报 `chief_daily_brief`）**、日程/待办/知识库只读检索、手机应用与导航、**可配置 Mac 多智能体调度（`mac_agent_dispatch`、`routing_policy_manage`、`mac_agent_inspect_diff`）**、以及 **AI 多镜头影视工坊与音乐制作工坊（`studio_plan_video`、`studio_plan_song`）**。")
+            append("\n- 【首席秘书优先直连工具】：")
+            append("\n  · 问邮箱有没有需要关注的/重要邮件 → 立即调用 `chief_check_mail`；要求回复邮件先调用 `chief_mail_action(action=\"draft_reply\")` 给用户确认草稿，**绝不在用户明确确认前调用 `send_draft(confirmed=true)`**。")
+            append("\n  · 问钉钉会议日程或钉钉待办 → 立即调用 `chief_check_schedule`。")
+            append("\n  · 问会议需要提前准备什么或「帮我准备好」 → 立即调用 `chief_prepare_meeting`（如需深度调研或长文稿可置 `deepPrep=true`）。")
+            append("\n  · 问 HuggingFace 今天有哪些流行/最新/值得关注的模型 → 立即调用 `chief_hf_radar`。")
+            append("\n  · 问今天整体安排/早晚报 → 立即调用 `chief_daily_brief`。")
             append("\n- 【端侧直解 vs Mac 派单边界（支持隐式意图识别，无需用户显式说“让电脑/让 Antigravity”）】：")
             append("\n  1. 留在手机端直接完成：日常问答/深度思考/联网搜索/文案或思路草稿、手机原生操作（日历/闹钟/待办/打开App/导航/打电话）、只读检索知识库或尺素（`vault_and_chisu_search`）、轻量查看 Mac 项目/Diff 或锁屏唤醒（`mac_list_workspaces` / `mac_agent_inspect_diff` / `mac_device_control`）。")
             append("\n  2. 自动派发给 Mac Agent（调用 `mac_agent_dispatch`）：凡涉及读写本地代码仓库、修 Bug/加功能/跑测试/构建打包、**青简/OMS 自身问题诊断与自我进化**、向个人知识库 Vault **写入/整理笔记**、调用 Mac 本地文件/钉钉 CLI(`dws`)/3D硬件/专属 Skill 或长耗时后台重活——即使用户没提“电脑”或具体 Agent 名字，也要主动识别并派单。")
@@ -1773,6 +1780,34 @@ class CockpitRuntimeCoordinator(
                 )
             }
 
+            "chief_check_mail",
+            "chief_mail_action",
+            "chief_check_schedule",
+            "chief_prepare_meeting",
+            "chief_hf_radar",
+            "chief_daily_brief" -> {
+                val resObj = executeChiefToolOnMac(inv.name, args)
+                val ok = resObj.optBoolean("ok", false)
+                val badge = when (inv.name) {
+                    "chief_check_mail" -> if (ok) "已核查邮箱重点邮件" else "邮箱暂未连通"
+                    "chief_mail_action" -> if (ok) "已执行邮件操作" else "邮件操作待确认"
+                    "chief_check_schedule" -> if (ok) "已查询钉钉日程与待办" else "钉钉日程暂未连通"
+                    "chief_prepare_meeting" -> if (ok) "已准备会议材料清单" else "会前准备暂未完成"
+                    "chief_hf_radar" -> if (ok) "已拉取 HuggingFace 热门模型" else "模型雷达暂不可用"
+                    "chief_daily_brief" -> if (ok) "已汇总今日随身总管简报" else "综合简报暂不可用"
+                    else -> inv.name
+                }
+                if (ok && (inv.name == "chief_check_mail" || inv.name == "chief_mail_action")) {
+                    runCatching { refreshMailOverview() }
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = resObj.toString().take(8000),
+                    stepBadge = badge
+                )
+            }
+
             else -> AssistantToolExecutionResult(
                 callId = inv.callId,
                 name = inv.name,
@@ -1972,6 +2007,80 @@ class CockpitRuntimeCoordinator(
             "\n来源：" + completed.sources.take(3).joinToString("、") { it.title.ifBlank { it.uri } }
         } else ""
         (completed.fullText.trim() + srcNote).ifBlank { "未检索到相关公开网页信息。" }
+    }
+
+    private fun mapToJsonObject(map: Map<String, Any?>): JSONObject {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            when (v) {
+                null -> Unit
+                is Boolean, is Int, is Long, is Double, is Float, is String -> obj.put(k, v)
+                is Number -> obj.put(k, v.toDouble())
+                is Map<*, *> -> {
+                    @Suppress("UNCHECKED_CAST")
+                    obj.put(k, mapToJsonObject(v as Map<String, Any?>))
+                }
+                is List<*> -> {
+                    val arr = JSONArray()
+                    for (item in v) arr.put(item)
+                    obj.put(k, arr)
+                }
+                else -> obj.put(k, v.toString())
+            }
+        }
+        return obj
+    }
+
+    private suspend fun executeChiefToolOnMac(
+        toolName: String,
+        argsMap: Map<String, Any?>
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val req = JSONObject()
+            .put("tool", toolName)
+            .put("args", mapToJsonObject(argsMap))
+        val timeoutMs = when (toolName) {
+            "chief_prepare_meeting", "chief_hf_radar", "chief_daily_brief" -> 50_000L
+            else -> 35_000L
+        }
+        val resp = runCatching {
+            transportClient.callHostRpc("chief.tool.execute", req, timeoutMs)
+        }.getOrNull()
+        if (resp != null) {
+            return@withContext resp
+        }
+        JSONObject()
+            .put("ok", false)
+            .put("tool", toolName)
+            .put(
+                "spokenSummary",
+                "当前手机与家里 Mac 的加密通道未连接，暂时无法读取 Mac 端的邮箱、钉钉日程或 HuggingFace 雷达，请稍等网络恢复后再试。"
+            )
+            .put("error", "mac_offline_or_timeout")
+    }
+
+    private suspend fun executeLiveVoiceChiefTool(
+        toolName: String,
+        argsJson: String
+    ): String = withContext(Dispatchers.IO) {
+        val parsedArgs = runCatching {
+            if (argsJson.isBlank()) emptyMap() else MiniJson.parseObject(argsJson)
+        }.getOrDefault(emptyMap())
+        val resObj = executeChiefToolOnMac(toolName, parsedArgs)
+        val spoken = resObj.optString("spokenSummary").trim()
+        val dataObj = resObj.opt("data")
+        val compact = JSONObject()
+            .put("ok", resObj.optBoolean("ok", false))
+            .put("tool", toolName)
+            .put("spokenSummary", spoken)
+        if (dataObj != null) {
+            val dataStr = dataObj.toString()
+            if (dataStr.length <= 2600) {
+                compact.put("data", dataObj)
+            } else {
+                compact.put("dataPreview", dataStr.take(2400))
+            }
+        }
+        compact.toString()
     }
 
     suspend fun identifyBotanicalSpecimen(

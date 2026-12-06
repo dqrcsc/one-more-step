@@ -63,6 +63,7 @@ import { buildEdgeSyncPayloadFromHost } from "../wechat/edge-proxy-bootstrap.js"
 import { MobileMemoryMirror } from "../memory/mobile-memory-mirror.js";
 import { SecretaryCore } from "../memory/secretary-core.js";
 import { MailSecretaryService } from "../mail/mail-service.js";
+import { ChiefAgentHub } from "../chief/chief-agent-hub.js";
 import {
   MacChromeHandoffController,
   validateHttpUrl,
@@ -169,6 +170,7 @@ export class OmsDaemon {
   public readonly memoryMirror: MobileMemoryMirror;
   public readonly secretary: SecretaryCore;
   public readonly mail: MailSecretaryService;
+  public readonly chief: ChiefAgentHub;
   public readonly routingPolicy: AgentRoutingPolicyStore;
   public readonly agentHub: AgentSessionHub;
   public readonly macControl: MacOsController;
@@ -372,6 +374,95 @@ export class OmsDaemon {
     this.agentHub = new AgentSessionHub({
       omsHomeDir: this.homeDir,
       defaultWorkspacePath: repoRoot,
+    });
+    this.chief = new ChiefAgentHub({
+      homeDir: this.homeDir,
+      mail: this.mail,
+      hooks: {
+        getOpenCommitments: () =>
+          this.secretary.listCommitments(false).map((c) => ({
+            title: c.title,
+            dueHint: c.dueHint,
+            source: c.source,
+          })),
+        searchVaultNotes: (query, limit = 5) => {
+          try {
+            const keywords = query
+              .split(/[\s,，、；;:/|]+/)
+              .map((k) => k.trim())
+              .filter((k) => k.length >= 2)
+              .slice(0, 8);
+            const hits = searchRelatedVaultNotes({
+              title: query,
+              keywords,
+              limit,
+            });
+            return hits.map((h) => ({
+              title: String(h.title || h.relativePath || ""),
+              relPath: String(h.relativePath || ""),
+              snippet: String(h.excerpt || ""),
+            }));
+          } catch {
+            return [];
+          }
+        },
+        dispatchMacAgent: async ({ prompt, titleHint, backend, workspacePath }) => {
+          try {
+            const started = this.agentHub.startSession({
+              clientRequestId: `chief_${generateUuidV7()}`,
+              backend: backend || "agy",
+              prompt,
+              titleHint,
+              workspacePath,
+            });
+            return {
+              ok: true,
+              backend: started.backend,
+              sessionId: started.sessionId,
+              message: `已派单 ${started.backend} (${started.sessionId})`,
+            };
+          } catch (err: any) {
+            return { ok: false, message: err?.message || String(err) };
+          }
+        },
+        pushMarkdownToPhone: async ({ title, fileName, markdown, speakTts, ttsScript }) => {
+          let pushed = false;
+          let ttsPlayed = false;
+          this.showMacDesktopNotification(title, (ttsScript || markdown).slice(0, 120));
+          if (this.session.getActiveTier() === "DISCONNECTED") {
+            return { pushed, ttsPlayed };
+          }
+          try {
+            await this.session.pushStreamToPhone({
+              fileName,
+              mimeType: "text/markdown",
+              data: new TextEncoder().encode(markdown),
+              title,
+            });
+            pushed = true;
+          } catch {}
+          if (speakTts && ttsScript?.trim()) {
+            try {
+              const neuralTts = await this.synthesizeNeuralTts(ttsScript);
+              await this.session.callPhone("notify.send", {
+                title,
+                body: ttsScript,
+                level: "silent",
+                ttsSpeak: true,
+                audioPolicy: "media_commute",
+                useAlarmStream: false,
+                forceSpeakerAlarmStream: false,
+                audioBase64: neuralTts?.audioBase64,
+                voiceId: neuralTts?.voiceId,
+                repeatCount: 1,
+              });
+              ttsPlayed = true;
+            } catch {}
+          }
+          return { pushed, ttsPlayed };
+        },
+        onLog: (msg) => console.log(msg),
+      },
     });
     this.agentHub.on("session_event", (evt: AgentSessionStreamEventParams) => {
       const tier = this.session.getActiveTier();
@@ -2379,6 +2470,16 @@ export class OmsDaemon {
             const p = (req.params || {}) as Record<string, any>;
             const res = this.mail.discardDraft(String(p.draftId || ""));
             reply({ result: res as unknown as Record<string, unknown> });
+          } else if (req.method === "chief.tool.execute") {
+            const p = (req.params || {}) as Record<string, any>;
+            const toolName = String(p.tool || p.name || "").trim();
+            const toolArgs = (p.args && typeof p.args === "object" ? p.args : p) as Record<string, any>;
+            void this.chief
+              .executeTool(toolName, toolArgs)
+              .then((res) => reply({ result: res as unknown as Record<string, unknown> }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Chief tool failed" } })
+              );
           } else {
             reply({ result: { ack: true } });
           }
@@ -3549,6 +3650,7 @@ export class OmsDaemon {
       this.ensureStayAwakePowerMonitor();
       this.syncAirpodsConfigToBridgeAndPhone();
       this.mail.startScheduler();
+      this.chief.startScheduler();
 
       if (process.platform === "darwin" && process.env.OMS_DISABLE_OSASCRIPT !== "1") {
         const hudBin = path.join(macHostRoot, "bin", "oms-mac-hud");
@@ -5313,6 +5415,26 @@ export class OmsDaemon {
         });
       }
 
+      // ===== Chief-of-Staff Unified Tool Bus =====
+      case "chief.tool.execute": {
+        return await this.chief.executeTool(
+          String(params.tool || params.name || ""),
+          (params.args && typeof params.args === "object" ? params.args : params) as Record<string, any>
+        );
+      }
+      case "chief.hf_radar": {
+        return await this.chief.executeTool("chief_hf_radar", params);
+      }
+      case "chief.schedule": {
+        return await this.chief.executeTool("chief_check_schedule", params);
+      }
+      case "chief.prepare_meeting": {
+        return await this.chief.executeTool("chief_prepare_meeting", params);
+      }
+      case "chief.daily_brief": {
+        return await this.chief.executeTool("chief_daily_brief", params);
+      }
+
       default:
         throw new Error(`Unknown IPC action: ${action}`);
     }
@@ -5411,6 +5533,7 @@ export class OmsDaemon {
     this.stopStayAwakeProcess();
     this.flowBridge.dispose();
     this.agentHub.stopAll();
+    this.chief.dispose();
     this.mail.dispose();
     this.memoryMirror.close();
     this.macControl.resetHidState();

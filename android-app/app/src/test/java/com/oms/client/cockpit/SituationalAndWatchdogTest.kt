@@ -99,4 +99,15 @@ class SituationalAndWatchdogTest {
             AssistantToolCatalog.matchWorkspacePath("3D外壳", listOf(projects[0]), emptyList())
         )
     }
+
+    @Test
+    fun assistantToolCatalogExposesChiefOfStaffTools() {
+        val names = AssistantToolCatalog.ALL_TOOLS.map { it.name }.toSet()
+        assertTrue("chief_check_mail" in names)
+        assertTrue("chief_mail_action" in names)
+        assertTrue("chief_check_schedule" in names)
+        assertTrue("chief_prepare_meeting" in names)
+        assertTrue("chief_hf_radar" in names)
+        assertTrue("chief_daily_brief" in names)
+    }
 }

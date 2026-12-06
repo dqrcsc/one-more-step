@@ -968,7 +968,7 @@ fun LiveVoiceAndGlassModal(
                     val isWalk = selectedMode == RealtimeBackendMode.OPENAI_WALK_TALK
                     LiveModeChip(
                         icon = OmsIcons.Waveform,
-                        label = "散步语音",
+                        label = "随身秘书通话",
                         selected = isWalk,
                         onClick = { selectedMode = RealtimeBackendMode.OPENAI_WALK_TALK }
                     )

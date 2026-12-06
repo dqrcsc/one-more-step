@@ -584,4 +584,74 @@ class AiEngineUnitTest {
         assertEquals("add", legacyParsed.deltas[0].op)
         assertEquals("回复偏好先给结论", legacyParsed.deltas[0].text)
     }
+
+    @Test
+    fun realtimeVoiceMountsChiefOfStaffToolsForBothOpenAiAndGeminiLive() {
+        // 1. Live instructions reflect Chief-of-Staff phone-call persona and safety rule
+        val instructions = RealtimeVoiceSessionEngine.buildLiveInstructions(
+            RealtimeBackendMode.OPENAI_WALK_TALK,
+            RealtimeSessionOptions(mode = RealtimeBackendMode.OPENAI_WALK_TALK, enableChiefTools = true)
+        )
+        assertTrue(instructions.contains("chief_check_mail"))
+        assertTrue(instructions.contains("chief_check_schedule"))
+        assertTrue(instructions.contains("chief_prepare_meeting"))
+        assertTrue(instructions.contains("chief_hf_radar"))
+        assertTrue(instructions.contains("confirmed=true"))
+
+        // 2. OpenAI Realtime mounts web_search + 7 Chief-of-Staff tools
+        val oaiPayload = RealtimeVoiceSessionEngine.buildOpenAiSessionUpdatePayload(
+            instructions = instructions,
+            voice = "marin",
+            enableWebSearchTool = true,
+            enableChiefTools = true
+        )
+        val oaiSess = oaiPayload["session"] as Map<*, *>
+        val oaiTools = oaiSess["tools"] as List<*>
+        assertEquals(8, oaiTools.size)
+        val oaiNames = oaiTools.map { (it as Map<*, *>)["name"].toString() }.toSet()
+        assertTrue("web_search" in oaiNames)
+        assertTrue("chief_check_mail" in oaiNames)
+        assertTrue("chief_mail_action" in oaiNames)
+        assertTrue("chief_check_schedule" in oaiNames)
+        assertTrue("chief_prepare_meeting" in oaiNames)
+        assertTrue("chief_hf_radar" in oaiNames)
+        assertTrue("chief_daily_brief" in oaiNames)
+        assertTrue("chief_dispatch_task" in oaiNames)
+
+        // 3. Gemini Live mounts googleSearch + functionDeclarations with 7 Chief-of-Staff tools & parses toolCall
+        val gemPayload = RealtimeVoiceSessionEngine.buildGeminiLiveSetupPayload(
+            model = AiModelCatalog.GEMINI_LIVE,
+            instructions = instructions,
+            voice = "Puck",
+            enableChiefTools = true
+        )
+        val gemSetup = gemPayload["setup"] as Map<*, *>
+        val gemTools = gemSetup["tools"] as List<*>
+        assertEquals(2, gemTools.size)
+        val fnDeclList = (gemTools[1] as Map<*, *>)["functionDeclarations"] as List<*>
+        assertEquals(7, fnDeclList.size)
+
+        val capturedGemCalls = mutableListOf<RealtimeVoiceSessionEngine.Companion.GeminiToolCallRequest>()
+        RealtimeVoiceSessionEngine.parseGeminiLiveServerEvent(
+            rawJson = """{"toolCall":{"functionCalls":[{"id":"gc_1","name":"chief_prepare_meeting","args":{"meetingQuery":"架构评审","deepPrep":true}}]}}""",
+            model = AiModelCatalog.GEMINI_LIVE,
+            onSetupAck = {},
+            listener = object : RealtimeSessionListener {
+                override fun onSessionReady(mode: RealtimeBackendMode, modelId: String) {}
+                override fun onPcm24kAudioOut(pcm24kMonoLe: ByteArray) {}
+                override fun onUserTranscript(text: String, isFinal: Boolean) {}
+                override fun onAssistantTranscriptDelta(delta: String) {}
+                override fun onTurnComplete() {}
+                override fun onInterruptedBargeIn() {}
+                override fun onError(message: String) { fail(message) }
+                override fun onClosed() {}
+            },
+            onToolCalls = { capturedGemCalls.addAll(it) }
+        )
+        assertEquals(1, capturedGemCalls.size)
+        assertEquals("gc_1", capturedGemCalls[0].id)
+        assertEquals("chief_prepare_meeting", capturedGemCalls[0].name)
+        assertEquals("架构评审", capturedGemCalls[0].args["meetingQuery"])
+        assertEquals(true, capturedGemCalls[0].args["deepPrep"])
+    }
 }

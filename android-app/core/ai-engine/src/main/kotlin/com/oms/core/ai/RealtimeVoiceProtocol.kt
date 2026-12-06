@@ -80,7 +80,8 @@ data class RealtimeSessionOptions(
     val mode: RealtimeBackendMode,
     val englishOnlyFluencyMode: Boolean = false,
     val voiceName: String = "",
-    val extraContextSummary: String = ""
+    val extraContextSummary: String = "",
+    val enableChiefTools: Boolean = true
 )
 
 interface RealtimeSessionListener {
@@ -109,7 +110,8 @@ class RealtimeVoiceSessionEngine(
     private val onNodeHandshakeFailed: ((host: String, geoBlocked: Boolean) -> Unit)? = null,
     private val setupTimeoutMs: Long = 9000L,
     private val roleRouteProvider: ((ModelRoleCategory) -> ModelRoleRoute)? = null,
-    private val quotaTracker: ProviderQuotaHealthTracker = ProviderQuotaHealthTracker()
+    private val quotaTracker: ProviderQuotaHealthTracker = ProviderQuotaHealthTracker(),
+    private val chiefToolExecutor: (suspend (toolName: String, argsJson: String) -> String)? = null
 ) {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -283,6 +285,7 @@ class RealtimeVoiceSessionEngine(
             }
         }
 
+        val mountChiefTools = chiefToolExecutor != null && options.enableChiefTools
         if (effectiveMode == RealtimeBackendMode.OPENAI_WALK_TALK) {
             activeWebSocket = httpClientProvider().newWebSocket(
                 req,
@@ -291,6 +294,7 @@ class RealtimeVoiceSessionEngine(
                     model = model,
                     instructions = instructions,
                     voice = RealtimeVoiceCatalog.resolveVoice(RealtimeBackendMode.OPENAI_WALK_TALK, options.voiceName).id,
+                    enableChiefTools = mountChiefTools,
                     listener = listener,
                     onRetryBeforeReady = handlePreReadyFailure
                 )
@@ -303,6 +307,7 @@ class RealtimeVoiceSessionEngine(
                     model = model,
                     instructions = instructions,
                     voice = RealtimeVoiceCatalog.resolveVoice(RealtimeBackendMode.GEMINI_GLASS_LIVE, options.voiceName).id,
+                    enableChiefTools = mountChiefTools,
                     listener = listener,
                     onRetryBeforeReady = handlePreReadyFailure
                 )
@@ -418,6 +423,7 @@ class RealtimeVoiceSessionEngine(
         model: String,
         instructions: String,
         voice: String,
+        enableChiefTools: Boolean,
         listener: RealtimeSessionListener,
         onRetryBeforeReady: ((reason: String, isGeo: Boolean) -> Unit)?
     ): WebSocketListener = object : WebSocketListener() {
@@ -435,7 +441,8 @@ class RealtimeVoiceSessionEngine(
                     buildOpenAiSessionUpdatePayload(
                         instructions = instructions,
                         voice = voice,
-                        enableWebSearchTool = webSearchExecutor != null
+                        enableWebSearchTool = webSearchExecutor != null,
+                        enableChiefTools = enableChiefTools
                     )
                 )
             )
@@ -487,6 +494,7 @@ class RealtimeVoiceSessionEngine(
         model: String,
         instructions: String,
         voice: String,
+        enableChiefTools: Boolean,
         listener: RealtimeSessionListener,
         onRetryBeforeReady: ((reason: String, isGeo: Boolean) -> Unit)?
     ): WebSocketListener = object : WebSocketListener() {
@@ -494,17 +502,26 @@ class RealtimeVoiceSessionEngine(
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (sessionGen.get() != myGen) return
-            webSocket.send(MiniJson.stringify(buildGeminiLiveSetupPayload(model, instructions, voice)))
+            webSocket.send(
+                MiniJson.stringify(
+                    buildGeminiLiveSetupPayload(
+                        model = model,
+                        instructions = instructions,
+                        voice = voice,
+                        enableChiefTools = enableChiefTools
+                    )
+                )
+            )
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (sessionGen.get() != myGen) return
-            handleGeminiLiveServerMessage(text, model, readyAcked, listener)
+            handleGeminiLiveServerMessage(myGen, webSocket, text, model, readyAcked, listener)
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
             if (sessionGen.get() != myGen) return
-            handleGeminiLiveServerMessage(bytes.utf8(), model, readyAcked, listener)
+            handleGeminiLiveServerMessage(myGen, webSocket, bytes.utf8(), model, readyAcked, listener)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -553,28 +570,163 @@ class RealtimeVoiceSessionEngine(
     }
 
     companion object {
+        private data class VoiceToolSpec(
+            val name: String,
+            val description: String,
+            val properties: Map<String, Pair<String, String>>, // key -> (jsonType, description)
+            val required: List<String> = emptyList()
+        )
+
+        private val CHIEF_VOICE_TOOLS: List<VoiceToolSpec> = listOf(
+            VoiceToolSpec(
+                name = "chief_check_mail",
+                description = "Check the user's email inbox on Mac for important/actionable messages, unread mail, or pending reply drafts.",
+                properties = mapOf(
+                    "sync" to ("boolean" to "Set true to sync fresh mail from IMAP first (default false for fast reply; true if user asks to refresh)"),
+                    "filter" to ("string" to "important | all | unread | pending_drafts"),
+                    "query" to ("string" to "Optional keyword, sender, or subject filter"),
+                    "limit" to ("integer" to "Max emails to return, default 6")
+                )
+            ),
+            VoiceToolSpec(
+                name = "chief_mail_action",
+                description = "Perform an email action: draft_reply (safe), archive_noise (safe), mark_read (safe), or send_draft (REQUIRES explicit user verbal confirmation with confirmed=true).",
+                properties = mapOf(
+                    "action" to ("string" to "draft_reply | send_draft | archive_noise | mark_read"),
+                    "mailId" to ("string" to "Target email ID"),
+                    "draftId" to ("string" to "Target draft ID when sending a draft"),
+                    "instruction" to ("string" to "User reply intent when drafting a reply"),
+                    "confirmed" to ("boolean" to "Must be true ONLY after the user explicitly confirmed sending the email")
+                ),
+                required = listOf("action")
+            ),
+            VoiceToolSpec(
+                name = "chief_check_schedule",
+                description = "Check the user's DingTalk calendar meetings and pending/overdue DingTalk todos.",
+                properties = mapOf(
+                    "range" to ("string" to "today | tomorrow | week | next (default today)"),
+                    "includeTodos" to ("boolean" to "Include DingTalk pending & overdue todos, default true")
+                )
+            ),
+            VoiceToolSpec(
+                name = "chief_prepare_meeting",
+                description = "Prepare briefing notes, agenda, related emails, vault context, and preparation checklist for an upcoming meeting. Set deepPrep=true when the user asks you to produce thorough materials/documents via Mac Agent.",
+                properties = mapOf(
+                    "meetingQuery" to ("string" to "Meeting title or keyword; leave empty for the next upcoming meeting"),
+                    "deepPrep" to ("boolean" to "Dispatch Mac background Agent for deep research/material generation when user asks to prepare materials in full"),
+                    "pushToPhone" to ("boolean" to "Save and push prep brief markdown to phone, default true")
+                )
+            ),
+            VoiceToolSpec(
+                name = "chief_hf_radar",
+                description = "Fetch today's trending and noteworthy new AI models from HuggingFace (LLM, VLM, audio, video, agent, code).",
+                properties = mapOf(
+                    "refresh" to ("boolean" to "Set true to live-fetch fresh rankings from HuggingFace"),
+                    "track" to ("string" to "all | llm | vlm | audio | video | agent | code"),
+                    "limit" to ("integer" to "Number of top models to return, default 5")
+                )
+            ),
+            VoiceToolSpec(
+                name = "chief_daily_brief",
+                description = "Generate a concise one-shot executive briefing combining today's DingTalk schedule, urgent emails, pending todos, and top HuggingFace trending models.",
+                properties = mapOf(
+                    "refreshRadar" to ("boolean" to "Refresh HuggingFace radar live if needed")
+                )
+            ),
+            VoiceToolSpec(
+                name = "chief_dispatch_task",
+                description = "Delegate a heavy background task (document writing, coding, deep research, multi-step analysis) to the user's Mac Agent.",
+                properties = mapOf(
+                    "prompt" to ("string" to "Clear, complete task instruction for the Mac Agent"),
+                    "titleHint" to ("string" to "Short task title"),
+                    "backend" to ("string" to "agy | codex (default agy)")
+                ),
+                required = listOf("prompt")
+            )
+        )
+
+        private fun buildOpenAiChiefTools(): List<Map<String, Any?>> = CHIEF_VOICE_TOOLS.map { spec ->
+            val props = LinkedHashMap<String, Any?>()
+            for ((k, v) in spec.properties) {
+                props[k] = linkedMapOf("type" to v.first, "description" to v.second)
+            }
+            val params = linkedMapOf<String, Any?>(
+                "type" to "object",
+                "properties" to props
+            )
+            if (spec.required.isNotEmpty()) params["required"] = spec.required
+            linkedMapOf(
+                "type" to "function",
+                "name" to spec.name,
+                "description" to spec.description,
+                "parameters" to params
+            )
+        }
+
+        private fun buildGeminiChiefFunctionDeclarations(): List<Map<String, Any?>> = CHIEF_VOICE_TOOLS.map { spec ->
+            val props = LinkedHashMap<String, Any?>()
+            for ((k, v) in spec.properties) {
+                props[k] = linkedMapOf("type" to v.first.uppercase(), "description" to v.second)
+            }
+            val params = linkedMapOf<String, Any?>(
+                "type" to "OBJECT",
+                "properties" to props
+            )
+            if (spec.required.isNotEmpty()) params["required"] = spec.required
+            linkedMapOf(
+                "name" to spec.name,
+                "description" to spec.description,
+                "parameters" to params
+            )
+        }
+
+        fun friendlyStatusHintForChiefTool(toolName: String): String = when (toolName) {
+            "chief_check_mail" -> "正在核查邮箱重点邮件…"
+            "chief_mail_action" -> "正在处理邮件草稿与操作…"
+            "chief_check_schedule" -> "正在查询钉钉日程与待办…"
+            "chief_prepare_meeting" -> "正在联动钉钉、邮箱与知识库备会…"
+            "chief_hf_radar" -> "正在获取 HuggingFace 热门新模型…"
+            "chief_daily_brief" -> "正在汇总今日日程、邮件与模型雷达…"
+            "chief_dispatch_task" -> "正在派单给 Mac 后台智能体…"
+            else -> "正在联动随身秘书工具…"
+        }
+
         fun buildLiveInstructions(mode: RealtimeBackendMode, options: RealtimeSessionOptions): String {
             return buildString {
                 if (mode == RealtimeBackendMode.GEMINI_GLASS_LIVE) {
                     if (options.englishOnlyFluencyMode) {
-                        appendLine("You are the user's real-time multimodal Google Glass vision & voice companion.")
+                        appendLine("You are the user's real-time multimodal Google Glass vision & voice Chief-of-Staff companion.")
                         appendLine("You continuously receive live JPEG frames from the user's phone camera (`realtimeInput.video`) along with live audio, and you have live Google Search grounding enabled.")
                         appendLine("Speak ONLY natural, concise English (2 to 4 sentences). Directly describe what you see in the live camera frame whenever asked, and use Google Search immediately for live weather, news, prices, or factual lookups.")
                     } else {
-                        appendLine("你是用户的随身实时视觉与语音伴游助手（青简·咫尺 Live 镜头模式）。")
-                        appendLine("你正在持续接收用户手机摄像头传来的实时画面帧（realtimeInput.video）与双向语音，并已挂载实时 Google 搜索工具。")
+                        appendLine("你是用户的随身首席秘书与实时视觉伴游助手（青简·咫尺 Live 镜头模式）。")
+                        appendLine("你正在持续接收用户手机摄像头传来的实时画面帧（realtimeInput.video）与双向语音，并已挂载实时 Google 搜索与 Mac 随身总管工具。")
                         appendLine("当用户询问「能看到吗 / 这是什么 / 帮我看看」时，请直接根据最新收到的摄像头画面具体描述你看到的物体、文字、颜色或植物特征；当问及天气、今日新闻、价格或实时事实，请直接调用联网检索核实后自然口语作答（每次 2~4 句，方便随时打断）。")
                     }
                 } else if (options.englishOnlyFluencyMode) {
-                    appendLine("You are the user's crisp, thoughtful English walking partner on AirPods.")
+                    appendLine("You are the user's crisp, thoughtful English Chief-of-Staff and walking partner on AirPods.")
                     appendLine("Speak ONLY natural, idiomatic English at a comfortable conversational pace.")
                     appendLine("Keep each spoken turn concise (2 to 4 sentences) so dialogue flows naturally back and forth.")
                     appendLine("You have a live `web_search` tool: whenever the user asks about today's weather, breaking news, prices, schedules, or current facts, call `web_search` immediately and answer with accurate up-to-date facts.")
                     appendLine("Do NOT interrupt the conversation flow with pedantic grammar drills unless the user explicitly asks how to phrase something better.")
                 } else {
-                    appendLine("你是用户的随身散步深度对谈伙伴（青简·咫尺 Live）。")
-                    appendLine("请用自然、敏锐、不啰嗦的口语与用户对谈或头脑风暴，每次回应控制在 2~5 句话，像老朋友并肩散步交谈一样留白。")
+                    appendLine("你是用户的「随身首席秘书（Chief-of-Staff 主 Agent）」兼自然通话伙伴（青简·咫尺 Live）。")
+                    appendLine("请像真实打电话一样用自然、温暖、干练、不啰嗦的口语对话，每次回应控制在 2~5 句话，绝不念出 Markdown 符号、星号或冗长链接，留出空间方便用户随时插话追问。")
                     appendLine("你已具备实时联网搜索工具 `web_search`：只要用户问到天气、今日新闻、近期动态、股价汇率、赛事比分或任何需要核实的实时信息，请立即调用 `web_search` 查询最新结果后再回答，切勿说自己无法联网。")
+                }
+                if (options.enableChiefTools) {
+                    if (options.englishOnlyFluencyMode) {
+                        appendLine("You are also connected to the user's Mac Chief-of-Staff hub with live tools: `chief_check_mail` (email inbox), `chief_mail_action` (draft/archive/send mail — NEVER pass confirmed=true on send_draft without explicit verbal confirmation), `chief_check_schedule` (DingTalk meetings & todos), `chief_prepare_meeting` (meeting prep brief & deepPrep dispatch), `chief_hf_radar` (daily trending HuggingFace AI models), `chief_daily_brief` (combined executive brief), and `chief_dispatch_task` (delegate heavy work to Mac Agent). Invoke these immediately when relevant and summarize results naturally like a phone call.")
+                    } else {
+                        appendLine("\n【随身首席秘书实时工具（已直连家里 Mac，随时可调）】：")
+                        appendLine("- 问邮箱有没有要关注的/重要邮件/待发草稿 → 立即调用 `chief_check_mail`。")
+                        appendLine("- 问钉钉今天/明天/本周日程、下场会议或待办 → 立即调用 `chief_check_schedule`。")
+                        appendLine("- 问某个会议需要提前准备什么、或让你「帮我准备好」 → 立即调用 `chief_prepare_meeting`（若需深度写文档或调研，设 `deepPrep=true`）。")
+                        appendLine("- 问 HuggingFace 今天有什么热门/流行/值得关注的新模型 → 立即调用 `chief_hf_radar`。")
+                        appendLine("- 问今天整体安排/来个早报或总览 → 立即调用 `chief_daily_brief`。")
+                        appendLine("- 要求回复邮件 → 先调 `chief_mail_action(action=\"draft_reply\")` 起草并口头复述要点；**未经用户明确口头确认「确认发送」，严禁调用 `send_draft(confirmed=true)`**！")
+                        appendLine("- 涉及写代码、写长文、深度调研等重活 → 立即调用 `chief_dispatch_task` 派给家里 Mac 后台执行，并简洁告知已开始。")
+                    }
                 }
                 if (options.extraContextSummary.isNotBlank()) {
                     appendLine("\n【用户近期背景摘要（仅在话题相关时自然呼应）】")
@@ -586,7 +738,8 @@ class RealtimeVoiceSessionEngine(
         fun buildOpenAiSessionUpdatePayload(
             instructions: String,
             voice: String,
-            enableWebSearchTool: Boolean = true
+            enableWebSearchTool: Boolean = true,
+            enableChiefTools: Boolean = false
         ): Map<String, Any?> {
             val sessionMap = linkedMapOf<String, Any?>(
                 "type" to "realtime",
@@ -607,9 +760,9 @@ class RealtimeVoiceSessionEngine(
                     )
                 )
             )
+            val toolsList = ArrayList<Map<String, Any?>>()
             if (enableWebSearchTool) {
-                sessionMap["tool_choice"] = "auto"
-                sessionMap["tools"] = listOf(
+                toolsList.add(
                     linkedMapOf(
                         "type" to "function",
                         "name" to "web_search",
@@ -627,14 +780,31 @@ class RealtimeVoiceSessionEngine(
                     )
                 )
             }
+            if (enableChiefTools) {
+                toolsList.addAll(buildOpenAiChiefTools())
+            }
+            if (toolsList.isNotEmpty()) {
+                sessionMap["tool_choice"] = "auto"
+                sessionMap["tools"] = toolsList
+            }
             return linkedMapOf(
                 "type" to "session.update",
                 "session" to sessionMap
             )
         }
 
-        fun buildGeminiLiveSetupPayload(model: String, instructions: String, voice: String): Map<String, Any?> {
+        fun buildGeminiLiveSetupPayload(
+            model: String,
+            instructions: String,
+            voice: String,
+            enableChiefTools: Boolean = false
+        ): Map<String, Any?> {
             val normalizedModel = if (model.startsWith("models/")) model else "models/$model"
+            val toolsList = ArrayList<Map<String, Any?>>()
+            toolsList.add(linkedMapOf("googleSearch" to linkedMapOf<String, Any?>()))
+            if (enableChiefTools) {
+                toolsList.add(linkedMapOf("functionDeclarations" to buildGeminiChiefFunctionDeclarations()))
+            }
             return linkedMapOf(
                 "setup" to linkedMapOf(
                     "model" to normalizedModel,
@@ -651,7 +821,7 @@ class RealtimeVoiceSessionEngine(
                     "contextWindowCompression" to linkedMapOf(
                         "slidingWindow" to linkedMapOf<String, Any?>()
                     ),
-                    "tools" to listOf(linkedMapOf("googleSearch" to linkedMapOf<String, Any?>())),
+                    "tools" to toolsList,
                     "systemInstruction" to linkedMapOf(
                         "parts" to listOf(linkedMapOf("text" to instructions))
                     )
@@ -663,6 +833,12 @@ class RealtimeVoiceSessionEngine(
             val callId: String,
             val name: String,
             val argumentsJson: String
+        )
+
+        data class GeminiToolCallRequest(
+            val id: String,
+            val name: String,
+            val args: Map<String, Any?>
         )
 
         @Suppress("UNCHECKED_CAST")
@@ -723,7 +899,8 @@ class RealtimeVoiceSessionEngine(
             rawJson: String,
             model: String,
             onSetupAck: () -> Unit,
-            listener: RealtimeSessionListener
+            listener: RealtimeSessionListener,
+            onToolCalls: ((List<GeminiToolCallRequest>) -> Unit)? = null
         ) {
             val obj = runCatching { MiniJson.parseObject(rawJson) }.getOrNull() ?: return
             if (obj.containsKey("setupComplete")) {
@@ -736,6 +913,21 @@ class RealtimeVoiceSessionEngine(
             if (errObj != null) {
                 listener.onError(errObj["message"]?.toString() ?: "Gemini Live 错误")
                 return
+            }
+            val toolCallObj = obj["toolCall"] as? Map<String, Any?>
+            if (toolCallObj != null) {
+                val rawCalls = toolCallObj["functionCalls"] as? List<*> ?: emptyList<Any?>()
+                val parsed = rawCalls.mapNotNull { item ->
+                    val m = item as? Map<String, Any?> ?: return@mapNotNull null
+                    val id = m["id"]?.toString().orEmpty().ifBlank { m["name"]?.toString().orEmpty() }
+                    val name = m["name"]?.toString().orEmpty()
+                    if (name.isBlank()) return@mapNotNull null
+                    val args = (m["args"] as? Map<String, Any?>) ?: emptyMap()
+                    GeminiToolCallRequest(id = id, name = name, args = args)
+                }
+                if (parsed.isNotEmpty()) {
+                    onToolCalls?.invoke(parsed)
+                }
             }
             val content = obj["serverContent"] as? Map<String, Any?> ?: return
             if (content["interrupted"] == true) {
@@ -772,7 +964,8 @@ class RealtimeVoiceSessionEngine(
         listener: RealtimeSessionListener
     ) {
         parseOpenAiServerEvent(text, listener) { fnReq ->
-            if (fnReq.name == "web_search" && handledToolCallIds.add(fnReq.callId)) {
+            if (!handledToolCallIds.add(fnReq.callId)) return@parseOpenAiServerEvent
+            if (fnReq.name == "web_search") {
                 val query = runCatching {
                     MiniJson.parseObject(fnReq.argumentsJson)["query"]?.toString()?.trim().orEmpty()
                 }.getOrDefault("").ifBlank { fnReq.argumentsJson.take(120) }
@@ -784,27 +977,50 @@ class RealtimeVoiceSessionEngine(
                     } catch (e: Throwable) {
                         "联网检索暂未返回结果：${e.message ?: "network error"}"
                     }
-                    if (sessionGen.get() != myGen || !isConnected.get()) return@launch
-                    listener.onStatusHint("")
-                    val itemPayload = linkedMapOf(
-                        "type" to "conversation.item.create",
-                        "item" to linkedMapOf(
-                            "type" to "function_call_output",
-                            "call_id" to fnReq.callId,
-                            "output" to output.take(4000)
-                        )
-                    )
-                    val triggerResponse = linkedMapOf("type" to "response.create")
-                    runCatching {
-                        webSocket.send(MiniJson.stringify(itemPayload))
-                        webSocket.send(MiniJson.stringify(triggerResponse))
+                    sendOpenAiToolOutput(myGen, webSocket, fnReq.callId, output, listener)
+                }
+            } else if (fnReq.name.startsWith("chief_")) {
+                val executor = chiefToolExecutor ?: return@parseOpenAiServerEvent
+                listener.onStatusHint(friendlyStatusHintForChiefTool(fnReq.name))
+                engineScope.launch {
+                    val output = try {
+                        executor(fnReq.name, fnReq.argumentsJson)
+                    } catch (e: Throwable) {
+                        """{"ok":false,"spokenSummary":"随身秘书工具执行遇到异常：${(e.message ?: "unknown").replace("\"", "'")}"}"""
                     }
+                    sendOpenAiToolOutput(myGen, webSocket, fnReq.callId, output, listener)
                 }
             }
         }
     }
 
+    private fun sendOpenAiToolOutput(
+        myGen: Int,
+        webSocket: WebSocket,
+        callId: String,
+        output: String,
+        listener: RealtimeSessionListener
+    ) {
+        if (sessionGen.get() != myGen || !isConnected.get()) return
+        listener.onStatusHint("")
+        val itemPayload = linkedMapOf(
+            "type" to "conversation.item.create",
+            "item" to linkedMapOf(
+                "type" to "function_call_output",
+                "call_id" to callId,
+                "output" to output.take(4000)
+            )
+        )
+        val triggerResponse = linkedMapOf("type" to "response.create")
+        runCatching {
+            webSocket.send(MiniJson.stringify(itemPayload))
+            webSocket.send(MiniJson.stringify(triggerResponse))
+        }
+    }
+
     private fun handleGeminiLiveServerMessage(
+        myGen: Int,
+        webSocket: WebSocket,
         text: String,
         model: String,
         readyAcked: AtomicBoolean,
@@ -819,7 +1035,38 @@ class RealtimeVoiceSessionEngine(
                 isConnected.set(true)
                 quotaTracker.recordSuccess("gemini")
             },
-            listener = listener
+            listener = listener,
+            onToolCalls = { calls ->
+                val executor = chiefToolExecutor ?: return@parseGeminiLiveServerEvent
+                val freshCalls = calls.filter { handledToolCallIds.add(it.id) }
+                if (freshCalls.isEmpty()) return@parseGeminiLiveServerEvent
+                listener.onStatusHint(friendlyStatusHintForChiefTool(freshCalls.first().name))
+                engineScope.launch {
+                    val responses = ArrayList<Map<String, Any?>>()
+                    for (call in freshCalls) {
+                        val output = try {
+                            executor(call.name, MiniJson.stringify(call.args))
+                        } catch (e: Throwable) {
+                            """{"ok":false,"spokenSummary":"随身秘书工具执行异常：${(e.message ?: "unknown").replace("\"", "'")}"}"""
+                        }
+                        responses.add(
+                            linkedMapOf(
+                                "id" to call.id,
+                                "name" to call.name,
+                                "response" to linkedMapOf("result" to output.take(4000))
+                            )
+                        )
+                    }
+                    if (sessionGen.get() != myGen || !isConnected.get()) return@launch
+                    listener.onStatusHint("")
+                    val payload = linkedMapOf(
+                        "toolResponse" to linkedMapOf(
+                            "functionResponses" to responses
+                        )
+                    )
+                    runCatching { webSocket.send(MiniJson.stringify(payload)) }
+                }
+            }
         )
     }
 }

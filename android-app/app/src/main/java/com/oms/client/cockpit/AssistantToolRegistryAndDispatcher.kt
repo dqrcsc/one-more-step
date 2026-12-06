@@ -233,6 +233,75 @@ object AssistantToolCatalog {
                 ),
                 required = listOf("prompt")
             )
+        ),
+
+        // Domain 6: Chief-of-Staff 主 Agent (Mail + DingTalk Schedule/Todos + Meeting Prep + HuggingFace Radar)
+        AssistantToolSpec(
+            name = "chief_check_mail",
+            description = "查看用户的邮箱收件箱：筛选需要关注的重点/待处理邮件、未读邮件、或待确认回复草稿。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "sync" to boolProp("是否先实时拉取最新 IMAP 邮件（默认 false 秒级读取缓存，用户要求刷新时传 true）"),
+                    "filter" to stringProp("important | all | unread | pending_drafts"),
+                    "query" to stringProp("可选发件人/主题/关键词筛选"),
+                    "limit" to intProp("返回条数上限，默认 8")
+                )
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_mail_action",
+            description = "执行邮件动作：draft_reply（AI 起草回复，安全）、archive_noise（批量归档推广通知到 OMS-Archive，安全）、mark_read（标为已读，安全）、send_draft（真正发信，必须用户明确二次确认后才可传 confirmed=true）。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "action" to stringProp("draft_reply | send_draft | archive_noise | mark_read"),
+                    "mailId" to stringProp("目标邮件 ID"),
+                    "draftId" to stringProp("发送草稿时的 draftId"),
+                    "instruction" to stringProp("起草回复时的意图与要点"),
+                    "confirmed" to boolProp("仅在用户明确确认发送邮件时传 true，默认 false")
+                ),
+                required = listOf("action")
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_check_schedule",
+            description = "查询用户的钉钉日历会议安排与钉钉待办/逾期任务。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "range" to stringProp("today | tomorrow | week | next（默认 today）"),
+                    "includeTodos" to boolProp("是否附带钉钉待办与逾期任务，默认 true")
+                )
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_prepare_meeting",
+            description = "为指定会议或下一场即将开始的会议自动做会前准备：联动钉钉日程、相关往来邮件、个人知识库 Vault 与待办承诺，生成结构化会前准备清单并同步推送到手机；若用户要求「帮我把材料/调研彻底准备好」，传 deepPrep=true 同步派发 Mac 后台 Agent 深度产文。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "meetingQuery" to stringProp("会议主题或关键词；留空自动选择下一场最近会议"),
+                    "deepPrep" to boolProp("是否同时派单给 Mac 后台智能体做深度调研/材料撰稿，默认 false"),
+                    "pushToPhone" to boolProp("是否将生成的会前简报推送到手机，默认 true")
+                )
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_hf_radar",
+            description = "获取 HuggingFace 每日热门、流行、值得关注的开源 AI 模型雷达（支持按 llm/vlm/audio/video/agent/code 赛道筛选与实时刷新）。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "refresh" to boolProp("是否立即在线拉取 HuggingFace 最新榜单，默认 false（当天无缓存时自动拉取）"),
+                    "track" to stringProp("all | llm | vlm | audio | video | agent | code"),
+                    "limit" to intProp("返回模型条数，默认 6")
+                )
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_daily_brief",
+            description = "一键生成随身总管综合简报：合并今日钉钉会议、重点邮件、待办与今日 HuggingFace 热门新模型。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "refreshRadar" to boolProp("是否同时刷新 HuggingFace 榜单")
+                )
+            )
         )
     )
 
