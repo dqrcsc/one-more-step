@@ -25,6 +25,9 @@ export interface ChiefAgentHooks {
     speakTts?: boolean;
     ttsScript?: string;
   }) => Promise<{ pushed: boolean; ttsPlayed: boolean }>;
+  publishCloudSnapshot?: (
+    snapshot: Record<string, unknown>
+  ) => Promise<{ ok: boolean; updatedAtMs?: number; error?: string }>;
   onLog?: (msg: string) => void;
 }
 
@@ -67,6 +70,8 @@ export class ChiefAgentHub {
   private readonly llmInvoker: MailLlmInvoker;
   private readonly hooks: ChiefAgentHooks;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
+  private initialSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastCloudSnapshotAtMs = 0;
 
   constructor(opts: {
     homeDir: string;
@@ -97,6 +102,13 @@ export class ChiefAgentHub {
       void this.runSchedulerTick();
     }, 60_000);
     (this.schedulerTimer as any).unref?.();
+    if (this.hooks.publishCloudSnapshot && !this.initialSnapshotTimer) {
+      this.initialSnapshotTimer = setTimeout(() => {
+        this.initialSnapshotTimer = null;
+        void this.publishCloudSnapshotNow().catch(() => {});
+      }, 12_000);
+      (this.initialSnapshotTimer as any).unref?.();
+    }
   }
 
   public stopScheduler(): void {
@@ -104,27 +116,151 @@ export class ChiefAgentHub {
       clearInterval(this.schedulerTimer);
       this.schedulerTimer = null;
     }
+    if (this.initialSnapshotTimer) {
+      clearTimeout(this.initialSnapshotTimer);
+      this.initialSnapshotTimer = null;
+    }
   }
 
   public dispose(): void {
     this.stopScheduler();
   }
 
-  public async runSchedulerTick(nowMs = Date.now()): Promise<{ hfRefreshed: boolean }> {
-    const cfg = this.hfRadar.getConfig();
-    if (!cfg.enabled) return { hfRefreshed: false };
+  public async buildCloudSnapshotPayload(nowMs = Date.now()): Promise<Record<string, unknown>> {
     const d = new Date(nowMs);
-    const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-    if (hhmm === cfg.scheduleTime && !this.hfRadar.hasTodaySnapshot(nowMs)) {
-      try {
-        await this.hfRadar.fetchAndCurate({ forceRefresh: true, nowMs });
-        this.hooks.onLog?.(`[chief] daily HuggingFace radar updated at ${hhmm}`);
-        return { hfRefreshed: true };
-      } catch (err: any) {
-        this.hooks.onLog?.(`[chief] daily HuggingFace radar failed: ${err?.message || err}`);
+    const dateKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+    const mailStatus = this.mail.getStatus();
+    const activeMails = this.mail
+      .listMessages({ limit: 15, includeArchived: false })
+      .filter((m) => m.category !== "noise")
+      .slice(0, 12)
+      .map((m) => ({
+        id: m.id,
+        fromName: m.fromName,
+        fromEmail: m.fromEmail,
+        subject: m.subject.slice(0, 100),
+        category: m.category,
+        needsReply: m.needsReply,
+        oneLineSummary: (m.oneLineSummary || m.snippet || "").slice(0, 140),
+        dateMs: m.dateMs,
+      }));
+    const pendingDrafts = this.mail.listDrafts("draft").slice(0, 5).map((dr) => ({
+      draftId: dr.draftId,
+      to: dr.to,
+      subject: dr.subject.slice(0, 80),
+    }));
+
+    const [todaySched, tomorrowSched, dueTodos, overdueTodos] = await Promise.all([
+      this.dingtalk.getSchedule("today").catch(() => ({ ok: false, range: "today" as const, count: 0, events: [] as DingTalkEventItem[] })),
+      this.dingtalk.getSchedule("tomorrow").catch(() => ({ ok: false, range: "tomorrow" as const, count: 0, events: [] as DingTalkEventItem[] })),
+      this.dingtalk.getTodos("due_today").catch(() => ({ ok: false, mode: "due_today" as const, count: 0, tasks: [] as DingTalkTodoItem[] })),
+      this.dingtalk.getTodos("overdue").catch(() => ({ ok: false, mode: "overdue" as const, count: 0, tasks: [] as DingTalkTodoItem[] })),
+    ]);
+
+    const latestRadar = this.hfRadar.getCachedSnapshot(dateKey);
+    const commitments = (this.hooks.getOpenCommitments?.() || []).slice(0, 10);
+
+    return {
+      v: 1,
+      generatedAtMs: nowMs,
+      dateKey,
+      mail: {
+        accountCount: mailStatus.accountCount,
+        counts: mailStatus.counts,
+        messages: activeMails,
+        pendingDrafts,
+      },
+      schedule: {
+        dingtalkOk: Boolean(todaySched.ok || tomorrowSched.ok),
+        today: todaySched.events.slice(0, 10).map((e) => ({
+          title: e.title.slice(0, 90),
+          timeWindow: formatEventTimeWindow(e),
+          startTime: e.startTime,
+          endTime: e.endTime,
+          location: e.location || "",
+          organizer: e.organizer || "",
+        })),
+        tomorrow: tomorrowSched.events.slice(0, 10).map((e) => ({
+          title: e.title.slice(0, 90),
+          timeWindow: formatEventTimeWindow(e),
+          startTime: e.startTime,
+          endTime: e.endTime,
+          location: e.location || "",
+          organizer: e.organizer || "",
+        })),
+        dueTodayTodos: dueTodos.tasks.slice(0, 8).map((t) => ({
+          title: t.title.slice(0, 90),
+          dueTime: t.dueTime || "",
+        })),
+        overdueTodos: overdueTodos.tasks.slice(0, 8).map((t) => ({
+          title: t.title.slice(0, 90),
+          dueTime: t.dueTime || "",
+        })),
+      },
+      radar: latestRadar
+        ? {
+            dateKey: latestRadar.dateKey,
+            generatedAtMs: latestRadar.generatedAtMs,
+            items: latestRadar.items.slice(0, 8).map((it) => ({
+              id: it.id,
+              track: it.track,
+              likes: it.likes,
+              downloads: it.downloads,
+              whyWatch: it.whyWatch.slice(0, 120),
+              useCase: it.useCase.slice(0, 100),
+              url: it.url,
+            })),
+          }
+        : null,
+      commitments,
+    };
+  }
+
+  public async publishCloudSnapshotNow(nowMs = Date.now()): Promise<{ ok: boolean; error?: string }> {
+    if (!this.hooks.publishCloudSnapshot) {
+      return { ok: false, error: "publishCloudSnapshot_not_configured" };
+    }
+    try {
+      const payload = await this.buildCloudSnapshotPayload(nowMs);
+      const res = await this.hooks.publishCloudSnapshot(payload);
+      if (res.ok) {
+        this.lastCloudSnapshotAtMs = nowMs;
+      }
+      return res;
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+
+  public async runSchedulerTick(
+    nowMs = Date.now()
+  ): Promise<{ hfRefreshed: boolean; cloudSnapshotPublished?: boolean }> {
+    const cfg = this.hfRadar.getConfig();
+    let hfRefreshed = false;
+    if (cfg.enabled) {
+      const d = new Date(nowMs);
+      const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      if (hhmm === cfg.scheduleTime && !this.hfRadar.hasTodaySnapshot(nowMs)) {
+        try {
+          await this.hfRadar.fetchAndCurate({ forceRefresh: true, nowMs });
+          this.hooks.onLog?.(`[chief] daily HuggingFace radar updated at ${hhmm}`);
+          hfRefreshed = true;
+        } catch (err: any) {
+          this.hooks.onLog?.(`[chief] daily HuggingFace radar failed: ${err?.message || err}`);
+        }
       }
     }
-    return { hfRefreshed: false };
+
+    let cloudSnapshotPublished = false;
+    if (
+      this.hooks.publishCloudSnapshot &&
+      (hfRefreshed || nowMs - this.lastCloudSnapshotAtMs >= 10 * 60_000)
+    ) {
+      const res = await this.publishCloudSnapshotNow(nowMs);
+      cloudSnapshotPublished = res.ok;
+    }
+    return { hfRefreshed, cloudSnapshotPublished };
   }
 
   public async executeTool(

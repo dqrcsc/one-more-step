@@ -7,7 +7,8 @@ export type MailboxCategory =
   | "agent_cmd"
   | "approval_req"
   | "approval_resp"
-  | "creative_job";
+  | "creative_job"
+  | "chief_snapshot";
 export type MailboxPriority = "normal" | "urgent";
 
 export interface MailboxEnvelopeV2 {
@@ -30,6 +31,7 @@ const VALID_CATEGORIES = new Set<MailboxCategory>([
   "approval_req",
   "approval_resp",
   "creative_job",
+  "chief_snapshot",
 ]);
 const VALID_PRIORITIES = new Set<MailboxPriority>(["normal", "urgent"]);
 

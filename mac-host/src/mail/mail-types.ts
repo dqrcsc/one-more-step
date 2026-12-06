@@ -237,7 +237,7 @@ export const DEFAULT_MAIL_SECRETARY_CONFIG: MailSecretaryConfig = {
   initialLookbackHours: 48,
   initialMaxMessages: 50,
   briefSchedule: ["08:30", "18:30"],
-  briefTtsEnabled: true,
+  briefTtsEnabled: false,
   urgentPushEnabled: true,
   vipSenders: [],
   mutedDomains: [],

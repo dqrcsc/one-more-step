@@ -19,7 +19,8 @@ object MailboxEnvelopeCrypto {
         "agent_cmd",
         "approval_req",
         "approval_resp",
-        "creative_job"
+        "creative_job",
+        "chief_snapshot"
     )
     private val VALID_PRIORITIES = setOf("normal", "urgent")
     private val HEX_64_REGEX = Regex("^[0-9a-fA-F]{64}$")

@@ -204,7 +204,7 @@ object AssistantToolCatalog {
                     "backend" to stringProp("codex | agy | workbuddy | opencode"),
                     "sessionId" to stringProp("要盯办的会话 ID"),
                     "taskTitle" to stringProp("任务简述"),
-                    "speakOnHeadset" to boolProp("佩戴耳机时是否语音轻声汇报，默认 true")
+                    "speakOnHeadset" to boolProp("仅当用户明确要求完工语音播报时传 true，默认 false 静默不打扰")
                 ),
                 required = listOf("sessionId")
             )

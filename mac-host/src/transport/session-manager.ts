@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import http from "node:http";
+import https from "node:https";
 import dgram from "node:dgram";
 import { spawn, spawnSync, ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -1063,6 +1065,81 @@ export class PhoneSessionManager extends EventEmitter {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  public async publishChiefSnapshotToWan(
+    payload: Record<string, unknown>,
+  ): Promise<{ ok: boolean; updatedAtMs?: number; error?: string }> {
+    const cfg = this.wanRelayConfig;
+    if (!cfg || !cfg.enabled || !cfg.wssUrl || !cfg.authToken) {
+      return { ok: false, error: "wan_relay_not_configured" };
+    }
+    const creds = this.resolvePrimaryWanCredentials();
+    if (!creds) {
+      return { ok: false, error: "no_v2_paired_phone" };
+    }
+    try {
+      const envelope = sealMailboxEnvelope({
+        pairSecretHex: creds.pairSecretHex,
+        wanRoomId: creds.roomId,
+        senderRole: "host",
+        clientMsgId: `chief_snap_${Date.now()}`,
+        category: "chief_snapshot",
+        priority: "normal",
+        payload,
+      });
+      const httpBase = cfg.wssUrl
+        .replace(/^wss:\/\//i, "https://")
+        .replace(/^ws:\/\//i, "http://")
+        .replace(/\/+$/, "");
+      const targetUrl = new URL(`${httpBase}/snapshot`);
+      targetUrl.searchParams.set("room", creds.roomId);
+      const bodyBuf = Buffer.from(JSON.stringify({ envelope }), "utf8");
+      const mod = targetUrl.protocol === "https:" ? https : http;
+
+      return await new Promise((resolve) => {
+        const req = mod.request(
+          targetUrl,
+          {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${cfg.authToken}`,
+              "Content-Type": "application/json; charset=utf-8",
+              "Content-Length": String(bodyBuf.length),
+            },
+            timeout: 10_000,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            res.on("end", () => {
+              const status = res.statusCode || 0;
+              const raw = Buffer.concat(chunks).toString("utf8");
+              if (status >= 200 && status < 300) {
+                try {
+                  const parsed = JSON.parse(raw);
+                  resolve({ ok: true, updatedAtMs: Number(parsed.updatedAtMs) || Date.now() });
+                } catch {
+                  resolve({ ok: true, updatedAtMs: Date.now() });
+                }
+              } else {
+                resolve({ ok: false, error: `HTTP ${status}: ${raw.slice(0, 120)}` });
+              }
+            });
+          },
+        );
+        req.on("timeout", () => {
+          req.destroy(new Error("timeout"));
+        });
+        req.on("error", (err: any) => {
+          resolve({ ok: false, error: err?.message || String(err) });
+        });
+        req.write(bodyBuf);
+        req.end();
+      });
+    } catch (err: any) {
+      return { ok: false, error: err?.message || String(err) };
     }
   }
 

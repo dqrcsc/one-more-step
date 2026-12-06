@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { openMailboxEnvelope, sealMailboxEnvelope } from "@oms/shared-protocol";
+import { startBunWanRelayServer } from "../../wan-relay/server.mjs";
 import {
   ChiefAgentHub,
   DingTalkWorkspaceBridge,
@@ -286,6 +289,69 @@ describe("OMS Chief-of-Staff Hub (DingTalk + Mail + HF Radar + Meeting Prep)", (
       const morning0815 = new Date(2026, 11, 6, 8, 15, 0).getTime();
       expect((await hub2.runSchedulerTick(morning0815)).hfRefreshed).toBe(true);
       expect((await hub2.runSchedulerTick(morning0815 + 10_000)).hfRefreshed).toBe(false);
+
+      // 5. E2E Encrypted Chief Snapshot round-trip through wan-relay (/oms-wan/v2/snapshot)
+      const relayDir = makeTempHome();
+      const authToken = "tok_chief_snap_test_secret";
+      const roomId = "room_chief_snap_1234567890abcdef";
+      const pairSecretHex = crypto.randomBytes(32).toString("hex");
+      const relay = startBunWanRelayServer({
+        host: "127.0.0.1",
+        port: 0,
+        authToken,
+        storageDir: path.join(relayDir, "mailbox"),
+      });
+      try {
+        const snapshotPayload = await hub.buildCloudSnapshotPayload();
+        expect(snapshotPayload.v).toBe(1);
+        const envelope = sealMailboxEnvelope({
+          pairSecretHex,
+          wanRoomId: roomId,
+          senderRole: "host",
+          clientMsgId: "chief_snap_test_1",
+          category: "chief_snapshot",
+          priority: "normal",
+          payload: snapshotPayload,
+        });
+
+        const unauth = await fetch(`http://127.0.0.1:${relay.port}/oms-wan/v2/snapshot?room=${roomId}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ envelope }),
+        });
+        expect(unauth.status).toBe(401);
+
+        const putRes = await fetch(`http://127.0.0.1:${relay.port}/oms-wan/v2/snapshot?room=${roomId}`, {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ envelope }),
+        });
+        expect(putRes.status).toBe(200);
+        const putJson = (await putRes.json()) as any;
+        expect(putJson.ok).toBe(true);
+        expect(putJson.updatedAtMs).toBeGreaterThan(0);
+
+        const getRes = await fetch(`http://127.0.0.1:${relay.port}/oms-wan/v2/snapshot?room=${roomId}`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        expect(getRes.status).toBe(200);
+        const getJson = (await getRes.json()) as any;
+        expect(getJson.ok).toBe(true);
+        expect(getJson.envelope.category).toBe("chief_snapshot");
+        const opened = openMailboxEnvelope({
+          pairSecretHex,
+          wanRoomId: roomId,
+          expectedSenderRole: "host",
+          envelope: getJson.envelope,
+        });
+        expect((opened.schedule as any).today[0].title).toBe("架构评审会");
+        expect((opened.radar as any).items[0].id).toBe("Qwen/Qwen4-35B-A3B");
+      } finally {
+        relay.stop(true);
+      }
     } finally {
       hub.dispose();
       mail.dispose();

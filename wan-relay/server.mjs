@@ -32,6 +32,7 @@ const VALID_MAILBOX_CATEGORIES = new Set([
   "approval_req",
   "approval_resp",
   "creative_job",
+  "chief_snapshot",
 ]);
 const VALID_MAILBOX_PRIORITIES = new Set(["normal", "urgent"]);
 
@@ -137,6 +138,21 @@ export class RoomMailboxStore {
               )
               .slice(-MAX_ACKED_MSG_ID_HISTORY)
           : [];
+        let chiefSnapshot = null;
+        if (
+          raw.chiefSnapshot &&
+          typeof raw.chiefSnapshot.storedAtMs === "number" &&
+          Number.isFinite(raw.chiefSnapshot.storedAtMs) &&
+          raw.chiefSnapshot.envelope &&
+          raw.chiefSnapshot.envelope.senderRole === "host" &&
+          raw.chiefSnapshot.envelope.category === "chief_snapshot" &&
+          this.validateEnvelope(raw.chiefSnapshot.envelope, "host")
+        ) {
+          chiefSnapshot = {
+            storedAtMs: raw.chiefSnapshot.storedAtMs,
+            envelope: this.sanitizeEnvelope(raw.chiefSnapshot.envelope),
+          };
+        }
         this.stateByRoom.set(roomId, {
           nextSeq: Math.max(1, Math.floor(raw.nextSeq)),
           hostLastSeenAtMs: Number(raw.hostLastSeenAtMs) || 0,
@@ -145,6 +161,7 @@ export class RoomMailboxStore {
           ackedByPhoneSeq: Math.max(0, Math.floor(Number(raw.ackedByPhoneSeq) || 0)),
           items: sanitizedItems,
           ackedClientMsgs,
+          chiefSnapshot,
         });
       } catch {
         // Ignore corrupted room snapshot file
@@ -202,6 +219,7 @@ export class RoomMailboxStore {
         ackedByPhoneSeq: 0,
         items: [],
         ackedClientMsgs: [],
+        chiefSnapshot: null,
       };
       this.stateByRoom.set(roomId, st);
     }
@@ -319,6 +337,42 @@ export class RoomMailboxStore {
     this.pruneExpired(st, nowMs);
     this.persistRoom(roomId);
     return item;
+  }
+
+  putChiefSnapshot(roomId, envelope, nowMs = Date.now()) {
+    assertValidRoomId(roomId);
+    if (!this.validateEnvelope(envelope, "host") || envelope.category !== "chief_snapshot") {
+      throw new Error("Invalid chief_snapshot MailboxEnvelopeV2");
+    }
+    const cleanEnvelope = this.sanitizeEnvelope(envelope);
+    const st = this.ensureRoomState(roomId);
+    st.hostLastSeenAtMs = Math.max(st.hostLastSeenAtMs || 0, nowMs);
+    st.chiefSnapshot = {
+      storedAtMs: nowMs,
+      envelope: cleanEnvelope,
+    };
+    this.persistRoom(roomId);
+    return st.chiefSnapshot;
+  }
+
+  getChiefSnapshot(roomId, nowMs = Date.now()) {
+    assertValidRoomId(roomId);
+    const st = this.ensureRoomState(roomId);
+    const snap = st.chiefSnapshot;
+    if (snap && nowMs - snap.storedAtMs > this.ttlMs) {
+      st.chiefSnapshot = null;
+      this.persistRoom(roomId);
+      return {
+        updatedAtMs: 0,
+        hostLastSeenAtMs: st.hostLastSeenAtMs,
+        envelope: null,
+      };
+    }
+    return {
+      updatedAtMs: snap ? snap.storedAtMs : 0,
+      hostLastSeenAtMs: st.hostLastSeenAtMs,
+      envelope: snap ? snap.envelope : null,
+    };
   }
 
   queryForRecipient(roomId, recipientRole, afterSeq = 0, nowMs = Date.now()) {
@@ -723,7 +777,7 @@ export class OmsWanRelayCore {
     return {
       ok: true,
       service: "oms-wan-relay",
-      version: "2.1.0",
+      version: "2.2.0",
       protocolVersions: [1, 2],
       activeRooms: this.rooms.size,
       pairedRooms,
@@ -820,6 +874,54 @@ export class OmsWanRelayCore {
         pendingCount: res.items.length,
         urgentCount,
         items: res.items,
+      },
+    };
+  }
+
+  handleSnapshotPutHttp(url, authHeader, bodyObj) {
+    if (!verifyBearerToken(authHeader, this.authToken)) {
+      return { status: 401, body: { ok: false, error: "Unauthorized" } };
+    }
+    const roomId = (url.searchParams.get("room") || "").trim();
+    if (!ROOM_ID_RE.test(roomId)) {
+      return { status: 400, body: { ok: false, error: "Invalid roomId" } };
+    }
+    const env = bodyObj && typeof bodyObj === "object" ? bodyObj.envelope : null;
+    try {
+      const saved = this.mailbox.putChiefSnapshot(roomId, env, Date.now());
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          roomId,
+          updatedAtMs: saved.storedAtMs,
+        },
+      };
+    } catch (err) {
+      return { status: 400, body: { ok: false, error: err?.message || "Invalid snapshot envelope" } };
+    }
+  }
+
+  handleSnapshotGetHttp(url, authHeader) {
+    if (!verifyBearerToken(authHeader, this.authToken)) {
+      return { status: 401, body: { ok: false, error: "Unauthorized" } };
+    }
+    const roomId = (url.searchParams.get("room") || "").trim();
+    if (!ROOM_ID_RE.test(roomId)) {
+      return { status: 400, body: { ok: false, error: "Invalid roomId" } };
+    }
+    const liveRoom = this.rooms.get(roomId);
+    const hostOnline = Boolean(liveRoom?.host && !liveRoom.host.isClosed());
+    const snap = this.mailbox.getChiefSnapshot(roomId, Date.now());
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        roomId,
+        hostOnline,
+        updatedAtMs: snap.updatedAtMs,
+        hostLastSeenAtMs: snap.hostLastSeenAtMs,
+        envelope: snap.envelope,
       },
     };
   }
@@ -1269,6 +1371,39 @@ export function startBunWanRelayServer(options) {
       }
       if (
         req.method === "GET" &&
+        (url.pathname === "/oms-wan/v2/snapshot" || url.pathname === "/v2/snapshot")
+      ) {
+        const snap = core.handleSnapshotGetHttp(url, req.headers.get("authorization"));
+        return new Response(JSON.stringify(snap.body), {
+          status: snap.status,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      if (
+        req.method === "PUT" &&
+        (url.pathname === "/oms-wan/v2/snapshot" || url.pathname === "/v2/snapshot")
+      ) {
+        let parsedBody = null;
+        try {
+          const text = await req.text();
+          if (text.length <= MAX_ENVELOPE_CIPHERTEXT_B64 + 8192) {
+            parsedBody = JSON.parse(text);
+          }
+        } catch {}
+        const snap = core.handleSnapshotPutHttp(url, req.headers.get("authorization"), parsedBody);
+        return new Response(JSON.stringify(snap.body), {
+          status: snap.status,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+      if (
+        req.method === "GET" &&
         (url.pathname === "/oms-wan/ota/latest.json" || url.pathname === "/ota/latest.json")
       ) {
         const latest = core.handleOtaLatestHttp(req.headers.get("authorization"));
@@ -1563,6 +1698,54 @@ export function createOmsWanRelayServer(options) {
         "Cache-Control": "no-store",
       });
       res.end(JSON.stringify(poll.body));
+      return;
+    }
+
+    if (
+      req.method === "GET" &&
+      (url.pathname === "/oms-wan/v2/snapshot" || url.pathname === "/v2/snapshot")
+    ) {
+      const snap = core.handleSnapshotGetHttp(url, req.headers["authorization"]);
+      res.writeHead(snap.status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify(snap.body));
+      return;
+    }
+
+    if (
+      req.method === "PUT" &&
+      (url.pathname === "/oms-wan/v2/snapshot" || url.pathname === "/v2/snapshot")
+    ) {
+      const chunks = [];
+      let total = 0;
+      const limit = MAX_ENVELOPE_CIPHERTEXT_B64 + 8192;
+      let aborted = false;
+      req.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > limit) {
+          aborted = true;
+          res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: "Snapshot payload too large" }));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        if (aborted) return;
+        let parsedBody = null;
+        try {
+          parsedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch {}
+        const snap = core.handleSnapshotPutHttp(url, req.headers["authorization"], parsedBody);
+        res.writeHead(snap.status, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        res.end(JSON.stringify(snap.body));
+      });
       return;
     }
 

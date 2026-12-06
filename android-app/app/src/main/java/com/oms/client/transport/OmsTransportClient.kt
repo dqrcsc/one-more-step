@@ -1572,6 +1572,61 @@ class OmsTransportClient(
         }.getOrDefault(false)
     }
 
+    /**
+     * Fetches and decrypts the latest Mac-published Chief-of-Staff snapshot from Tencent Cloud WAN Relay
+     * (`/oms-wan/v2/snapshot?room=<roomId>`) using end-to-end AEAD (`MailboxEnvelopeCrypto.open`).
+     * Works even while the home Mac is asleep or offline.
+     */
+    fun fetchEncryptedChiefSnapshotFromCloud(): JSONObject? {
+        val relayCfg = com.oms.client.OmsApplication.instance?.edgeStore?.loadWanRelayConfig()
+            ?.takeIf { it.enabled && it.wssUrl.isNotBlank() && it.authToken.isNotBlank() }
+            ?: return null
+        val paired = repo.getPairedMac() ?: return null
+        if (!isV2Pairing(paired)) return null
+        val roomId = paired.wanRoomId.ifBlank {
+            if (paired.macPubKeyBase64Url.isNotBlank()) {
+                OmsFrameProtocol.deriveWanRoomId(paired.macPubKeyBase64Url, repo.getOrCreatePhoneId())
+            } else ""
+        }
+        if (roomId.isBlank()) return null
+
+        val httpBase = relayCfg.wssUrl.trim()
+            .replace(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+            .replace(Regex("^ws://", RegexOption.IGNORE_CASE), "http://")
+            .trimEnd('/')
+        val url = "$httpBase/snapshot?room=${java.net.URLEncoder.encode(roomId, "UTF-8")}"
+
+        return runCatching {
+            val client = baseHttpClient.newBuilder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${relayCfg.authToken}")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val raw = resp.body?.string().orEmpty()
+                if (raw.isBlank()) return null
+                val obj = JSONObject(raw)
+                if (!obj.optBoolean("ok", false)) return null
+                val envelope = obj.optJSONObject("envelope") ?: return null
+                val payload = MailboxEnvelopeCrypto.open(
+                    pairSecretHex = paired.pairSecretHex,
+                    wanRoomId = roomId,
+                    expectedSenderRole = "host",
+                    envelope = envelope
+                )
+                payload.put("_cloudUpdatedAtMs", obj.optLong("updatedAtMs", 0L))
+                payload.put("_cloudHostLastSeenAtMs", obj.optLong("hostLastSeenAtMs", 0L))
+                payload.put("_cloudHostOnline", obj.optBoolean("hostOnline", false))
+                payload
+            }
+        }.getOrNull()
+    }
+
     fun connectWanRelay(wssUrl: String) {
         if (wanWebSocket != null && isSourceAuthenticated("WAN_WEBRTC", wanWebSocket)) return
         if (hasPendingSecureHandshake(captureSource("WAN_WEBRTC", wanWebSocket))) return

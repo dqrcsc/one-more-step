@@ -461,6 +461,7 @@ export class OmsDaemon {
           }
           return { pushed, ttsPlayed };
         },
+        publishCloudSnapshot: (snapshot) => this.session.publishChiefSnapshotToWan(snapshot),
         onLog: (msg) => console.log(msg),
       },
     });

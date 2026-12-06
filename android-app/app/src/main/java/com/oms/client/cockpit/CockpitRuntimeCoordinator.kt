@@ -440,6 +440,7 @@ class CockpitRuntimeCoordinator(
 
     val studioPlanner = CreativeStudioPlanner(llmEngine)
     val studioRunner = CreativeStudioRunner(appContext, scope, chatRepo, creativeEngine, transportClient)
+    private val chiefOfflineEngine = ChiefOfflineFallbackEngine(appContext.filesDir)
 
     private var activeTurnJob: Job? = null
     private val completedTurnsSinceDistill = AtomicInteger(0)
@@ -1450,7 +1451,7 @@ class CockpitRuntimeCoordinator(
                             sessionId = liveCreated.sessionId,
                             taskTitle = liveCreated.title,
                             workspacePath = liveCreated.workspacePath,
-                            speakOnHeadset = true
+                            speakOnHeadset = false
                         )
                     }
                     val sub = buildString {
@@ -1684,7 +1685,7 @@ class CockpitRuntimeCoordinator(
                 val backend = str("backend", "codex")
                 val sid = str("sessionId")
                 val title = str("taskTitle", "远程任务")
-                val speak = boolVal("speakOnHeadset", true)
+                val speak = boolVal("speakOnHeadset", false)
                 if (sid.isNotBlank()) {
                     val entry = assistantWatchdog.registerAgentWatch(
                         threadId = threadId,
@@ -2035,27 +2036,59 @@ class CockpitRuntimeCoordinator(
         toolName: String,
         argsMap: Map<String, Any?>
     ): JSONObject = withContext(Dispatchers.IO) {
-        val req = JSONObject()
-            .put("tool", toolName)
-            .put("args", mapToJsonObject(argsMap))
-        val timeoutMs = when (toolName) {
-            "chief_prepare_meeting", "chief_hf_radar", "chief_daily_brief" -> 50_000L
-            else -> 35_000L
+        val macConnected = transportClient.activeTierFlow.value != "DISCONNECTED"
+        if (macConnected) {
+            val req = JSONObject()
+                .put("tool", toolName)
+                .put("args", mapToJsonObject(argsMap))
+            val timeoutMs = when (toolName) {
+                "chief_prepare_meeting", "chief_hf_radar", "chief_daily_brief" -> 50_000L
+                else -> 35_000L
+            }
+            val resp = runCatching {
+                transportClient.callHostRpc("chief.tool.execute", req, timeoutMs)
+            }.getOrNull()
+            if (resp != null) {
+                chiefOfflineEngine.mergeLiveMacResult(toolName, resp)
+                return@withContext resp
+            }
         }
-        val resp = runCatching {
-            transportClient.callHostRpc("chief.tool.execute", req, timeoutMs)
-        }.getOrNull()
-        if (resp != null) {
-            return@withContext resp
-        }
-        JSONObject()
-            .put("ok", false)
-            .put("tool", toolName)
-            .put(
-                "spokenSummary",
-                "当前手机与家里 Mac 的加密通道未连接，暂时无法读取 Mac 端的邮箱、钉钉日程或 HuggingFace 雷达，请稍等网络恢复后再试。"
-            )
-            .put("error", "mac_offline_or_timeout")
+
+        // L1 + L2 Resilient Offline Fallback when Mac is asleep or unreachable:
+        // 1) Try fetching latest E2E-encrypted Chief snapshot from Tencent Cloud WAN Relay
+        runCatching { transportClient.fetchEncryptedChiefSnapshotFromCloud() }
+            .getOrNull()
+            ?.let { cloudSnap -> chiefOfflineEngine.saveCloudSnapshot(cloudSnap) }
+
+        val cachedSnapshot = chiefOfflineEngine.loadSnapshot()
+
+        // 2) Phone-direct HuggingFace trending radar (zero Mac dependency!)
+        val directRadar = if (toolName == "chief_hf_radar" || toolName == "chief_daily_brief") {
+            val track = argsMap["track"]?.toString()?.trim().orEmpty().ifBlank { "all" }
+            val limit = (argsMap["limit"] as? Number)?.toInt()
+                ?: argsMap["limit"]?.toString()?.toIntOrNull()
+                ?: 6
+            val httpClient = proxyManager.getOrCreateOkHttpClient(connectTimeoutSec = 10, readTimeoutSec = 15)
+            chiefOfflineEngine.fetchDirectHfRadar(httpClient, track = track, limit = limit)
+        } else null
+
+        // 3) Live on-device calendar & Vault/Chisu recall for schedule/meeting prep
+        val phoneCalendar = if (toolName == "chief_check_schedule" || toolName == "chief_daily_brief" || toolName == "chief_prepare_meeting") {
+            runCatching { com.oms.client.capability.PhoneToolExecutor.readUpcomingCalendarSummary(appContext) }.getOrDefault("")
+        } else ""
+        val localVault = if (toolName == "chief_prepare_meeting") {
+            val q = argsMap["meetingQuery"]?.toString()?.trim().orEmpty()
+            if (q.isNotBlank()) runCatching { recallPersonalContext(q) }.getOrDefault("") else ""
+        } else ""
+
+        chiefOfflineEngine.buildOfflineResponse(
+            toolName = toolName,
+            argsMap = argsMap,
+            snapshot = cachedSnapshot,
+            phoneCalendarSummary = phoneCalendar,
+            localVaultContext = localVault,
+            directRadar = directRadar
+        )
     }
 
     private suspend fun executeLiveVoiceChiefTool(
@@ -4702,7 +4735,7 @@ class CockpitRuntimeCoordinator(
                     sessionId = liveCreated.sessionId,
                     taskTitle = liveCreated.title,
                     workspacePath = liveCreated.workspacePath,
-                    speakOnHeadset = true
+                    speakOnHeadset = false
                 )
                 chatRepo.upsertMessage(
                     ChatMessageModel(
@@ -4825,7 +4858,7 @@ class CockpitRuntimeCoordinator(
                     sessionId = liveCreated.sessionId,
                     taskTitle = liveCreated.title,
                     workspacePath = liveCreated.workspacePath,
-                    speakOnHeadset = true
+                    speakOnHeadset = false
                 )
                 chatRepo.upsertMessage(
                     ChatMessageModel(

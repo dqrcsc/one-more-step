@@ -11,7 +11,7 @@ data class AssistantWatchEntry(
     val sessionId: String,
     val taskTitle: String,
     val workspacePath: String = "",
-    val speakOnHeadset: Boolean = true,
+    val speakOnHeadset: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
@@ -77,7 +77,7 @@ class AssistantWatchdogEngine(
                 sessionId = sid,
                 taskTitle = m["taskTitle"]?.toString().orEmpty().ifBlank { "远程研发任务" },
                 workspacePath = m["workspacePath"]?.toString().orEmpty(),
-                speakOnHeadset = m["speakOnHeadset"] != false,
+                speakOnHeadset = m["speakOnHeadset"] == true,
                 createdAtMs = createdAt
             )
         }
@@ -105,7 +105,7 @@ class AssistantWatchdogEngine(
         sessionId: String,
         taskTitle: String,
         workspacePath: String = "",
-        speakOnHeadset: Boolean = true,
+        speakOnHeadset: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): AssistantWatchEntry = synchronized(lock) {
         val cleanBackend = backend.trim().lowercase().ifBlank { "codex" }

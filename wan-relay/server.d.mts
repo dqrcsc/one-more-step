@@ -4,7 +4,7 @@ export interface WanRelayMailboxEnvelope {
   v: 2;
   clientMsgId: string;
   senderRole: "host" | "phone";
-  category: "agent_event" | "agent_cmd" | "approval_req" | "approval_resp" | "creative_job";
+  category: "agent_event" | "agent_cmd" | "approval_req" | "approval_resp" | "creative_job" | "chief_snapshot";
   priority: "normal" | "urgent";
   createdAtMs: number;
   nonceHex: string;
@@ -58,6 +58,19 @@ export declare class RoomMailboxStore {
     items: Array<{ seq: number; envelope: WanRelayMailboxEnvelope }>;
   };
   ackConsume(roomId: string, recipientRole: "host" | "phone", upToSeq: number): void;
+  putChiefSnapshot(
+    roomId: string,
+    envelope: WanRelayMailboxEnvelope,
+    nowMs?: number,
+  ): { storedAtMs: number; envelope: WanRelayMailboxEnvelope };
+  getChiefSnapshot(
+    roomId: string,
+    nowMs?: number,
+  ): {
+    updatedAtMs: number;
+    hostLastSeenAtMs: number;
+    envelope: WanRelayMailboxEnvelope | null;
+  };
 }
 
 export interface WanRelayCoreOptions {
@@ -124,6 +137,21 @@ export declare class OmsWanRelayCore {
     | { ok: true; protocolVersion: 1 | 2; afterSeq: number }
     | { ok: false; status: number; message: string };
   handlePollHttp(
+    url: URL,
+    authHeader: string | null | undefined,
+  ): {
+    status: number;
+    body: Record<string, unknown>;
+  };
+  handleSnapshotPutHttp(
+    url: URL,
+    authHeader: string | null | undefined,
+    bodyObj: unknown,
+  ): {
+    status: number;
+    body: Record<string, unknown>;
+  };
+  handleSnapshotGetHttp(
     url: URL,
     authHeader: string | null | undefined,
   ): {

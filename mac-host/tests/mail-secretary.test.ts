@@ -355,7 +355,7 @@ describe("OMS Mail Secretary (163/126/QQ IMAP+SMTP)", () => {
       expect(sync2.results[0].inserted).toBe(0);
       expect(urgentPushes.length).toBe(1);
 
-      // 3. Scheduler triggers 08:30 briefing exactly once with TTS enabled
+      // 3. Scheduler triggers 08:30 briefing exactly once silently by default (no proactive TTS)
       const morning = new Date(2026, 11, 6, 8, 30, 0).getTime();
       const tick1 = await svc.runSchedulerTick(morning);
       expect(tick1.briefedSlot).toBe("2026-12-06 08:30");
@@ -363,7 +363,7 @@ describe("OMS Mail Secretary (163/126/QQ IMAP+SMTP)", () => {
       expect(briefDeliveries[0]).toEqual({
         slotKey: "2026-12-06 08:30",
         pushToPhone: true,
-        speakTts: true,
+        speakTts: false,
       });
       const tick2 = await svc.runSchedulerTick(morning + 15_000);
       expect(tick2.briefedSlot).toBeUndefined();
