@@ -14,6 +14,13 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@oms/shared-protocol": "workspace:*"
+    "@oms/shared-protocol": "workspace:*",
+    "imapflow": "^2.12.2",
+    "mailparser": "^3.15.2",
+    "nodemailer": "^10.6.3"
+  },
+  "devDependencies": {
+    "@types/mailparser": "^3.9.0",
+    "@types/nodemailer": "^8.0.2"
   }
 }

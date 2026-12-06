@@ -259,7 +259,30 @@ const HELP_SECTIONS: Record<string, string> = {
                                                 按原 session_id / conversation_id 跨端多轮接续追问已有会话
   oms agents sync                               修复并同步移动端历史会话至 Codex / Antigravity 桌面端可见状态
   oms agents cancel <codex|agy> <sessionId>     中止正在运行的受管 Agent 会话
-  oms mcp                                       以标准 stdio 模式启动 MCP Server（暴露 13 个 Tools 与 3 个 Resources）`,
+  oms mcp                                       以标准 stdio 模式启动 MCP Server（暴露全套手机协同与邮箱秘书 Tools）`,
+
+  mail: `【八、邮箱智能秘书：163/126/QQ 接管、降噪简报、语音播报与审批发信 (mail)】
+  oms mail status                               查看已接入邮箱、分类计数、最近简报与待审批草稿总览
+  oms mail add --email <addr> [--code <auth> | --stdin] [--provider 163|126|qq|custom] [--label <name>]
+                                                加密接入邮箱授权码并自动校验 IMAP/SMTP 连通性（支持网易 163/126 ID 握手）
+  oms mail accounts | test <email> | remove <email>
+                                                列出账号 / 测试连通性 / 移除邮箱账号
+  oms mail sync [--account <id>]                立即增量同步新邮件、执行规则+AI分诊并同步待办到秘书记忆
+  oms mail list [--category urgent|action|digest|noise|all] [--unread] [--q <kw>] [--hours N] [--limit N]
+                                                查看已分诊的邮件摘要列表
+  oms mail show <mailId>                        查看单封邮件正文、附件元数据、AI摘要与提取的待办
+  oms mail brief [--sync] [--push] [--tts] [--hours N]
+                                                生成极简邮件简报（可选 --push 推手机、--tts 开启通勤语音播报）
+  oms mail archive-noise [--dry-run] [--account <id>]
+                                                一键将低优广告/噪音标为已读并移入 OMS-Archive（零物理删除）
+  oms mail mark-read <mailId...>                将指定邮件标为已读
+  oms mail draft <mailId> [--instruction "..."] [--body "..."]
+                                                为指定邮件生成回复草稿（仅保存草稿，绝不自动外发）
+  oms mail drafts [--status draft|sent|discarded]
+                                                列出已保存的回复草稿
+  oms mail send <draftId> --confirm             显式确认后通过 SMTP 发送指定草稿
+  oms mail config [--schedule 08:30,18:30] [--tts on|off] [--poll-min 10] [--vip a@b.com] [--mute promo.com]
+                                                查看或修改早晚简报时间、语音播报、轮询间隔、VIP 与静音域名`,
 };
 
 const CMD_TO_HELP_SECTION: Record<string, string> = {
@@ -303,6 +326,8 @@ const CMD_TO_HELP_SECTION: Record<string, string> = {
   web: "gui",
   wx: "wx",
   wechat: "wx",
+  mail: "mail",
+  email: "mail",
   agents: "agents",
   agent: "agents",
   mcp: "agents",
@@ -1514,6 +1539,204 @@ async function main() {
         }
       );
       process.exit(child.status ?? 0);
+    }
+
+    case "mail":
+    case "email": {
+      const mailSub = (sub || "status").toLowerCase();
+      if (mailSub === "status") {
+        const res = await ipc.call("mail.status", {});
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "accounts" || mailSub === "account") {
+        const res = await ipc.call("mail.accounts", {});
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "add") {
+        const email = String(flags.email || positional[1] || "").trim();
+        let authCode = String(
+          flags.code || flags["auth-code"] || flags.password || process.env.OMS_MAIL_AUTH_CODE || ""
+        ).trim();
+        if (!authCode && flags.stdin) {
+          authCode = (await readStdinText()).trim();
+        }
+        if (!email || !authCode) {
+          throw new Error(
+            "Usage: oms mail add --email <addr> (--code <authCode> | --stdin | env OMS_MAIL_AUTH_CODE) [--provider 163|126|qq|custom] [--label <name>] [--skip-test]"
+          );
+        }
+        const res = await ipc.call(
+          "mail.add_account",
+          {
+            email,
+            authCode,
+            provider: typeof flags.provider === "string" ? flags.provider : undefined,
+            label: typeof flags.label === "string" ? flags.label : undefined,
+            imapHost: typeof flags["imap-host"] === "string" ? flags["imap-host"] : undefined,
+            imapPort: flags["imap-port"] !== undefined ? Number(flags["imap-port"]) : undefined,
+            smtpHost: typeof flags["smtp-host"] === "string" ? flags["smtp-host"] : undefined,
+            smtpPort: flags["smtp-port"] !== undefined ? Number(flags["smtp-port"]) : undefined,
+            archiveFolder: typeof flags["archive-folder"] === "string" ? flags["archive-folder"] : undefined,
+            skipTest: Boolean(flags["skip-test"]),
+          },
+          45000
+        );
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "test") {
+        const target = String(positional[1] || flags.email || flags.account || "").trim();
+        if (!target) throw new Error("Usage: oms mail test <email-or-accountId>");
+        const res = await ipc.call("mail.test_account", { account: target }, 45000);
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "remove" || mailSub === "rm") {
+        const target = String(positional[1] || flags.email || flags.account || "").trim();
+        if (!target) throw new Error("Usage: oms mail remove <email-or-accountId>");
+        const res = await ipc.call("mail.remove_account", { account: target });
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "sync") {
+        const res = await ipc.call(
+          "mail.sync",
+          { accountId: typeof flags.account === "string" ? flags.account : undefined },
+          120000
+        );
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "list" || mailSub === "inbox") {
+        const res = await ipc.call("mail.list", {
+          accountId: typeof flags.account === "string" ? flags.account : undefined,
+          category: typeof flags.category === "string" ? flags.category : "all",
+          includeArchived: Boolean(flags["include-archived"] || flags.all),
+          onlyUnread: Boolean(flags.unread),
+          hours: flags.hours !== undefined ? Number(flags.hours) : undefined,
+          query: typeof flags.q === "string" ? flags.q : typeof flags.query === "string" ? flags.query : undefined,
+          limit: flags.limit !== undefined ? Number(flags.limit) : 30,
+        });
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "show" || mailSub === "read") {
+        const mailId = String(positional[1] || flags.id || "").trim();
+        if (!mailId) throw new Error("Usage: oms mail show <mailId>");
+        const res = await ipc.call("mail.show", { mailId });
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "brief" || mailSub === "digest") {
+        const res = await ipc.call(
+          "mail.brief",
+          {
+            hours: flags.hours !== undefined ? Number(flags.hours) : 24,
+            syncFirst: Boolean(flags.sync),
+            pushToPhone: Boolean(flags.push),
+            speakTts: Boolean(flags.tts),
+            slotLabel: typeof flags.label === "string" ? flags.label : undefined,
+          },
+          120000
+        );
+        if (flags.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(res.markdown || JSON.stringify(res, null, 2));
+        }
+        break;
+      }
+      if (mailSub === "archive-noise" || mailSub === "clean") {
+        const mailIds = positional.slice(1).filter(Boolean);
+        const res = await ipc.call(
+          "mail.archive_noise",
+          {
+            accountId: typeof flags.account === "string" ? flags.account : undefined,
+            ...(mailIds.length > 0 ? { mailIds } : {}),
+            dryRun: Boolean(flags["dry-run"]),
+            limit: flags.limit !== undefined ? Number(flags.limit) : 100,
+          },
+          60000
+        );
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "mark-read") {
+        const mailIds = positional.slice(1).filter(Boolean);
+        if (mailIds.length === 0) throw new Error("Usage: oms mail mark-read <mailId...>");
+        const res = await ipc.call("mail.mark_read", { mailIds }, 45000);
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "draft") {
+        const mailId = String(positional[1] || flags.id || "").trim();
+        if (!mailId) throw new Error("Usage: oms mail draft <mailId> [--instruction <text>] [--body <text>]");
+        const res = await ipc.call(
+          "mail.draft_reply",
+          {
+            mailId,
+            instruction: typeof flags.instruction === "string" ? flags.instruction : undefined,
+            customBody: typeof flags.body === "string" ? flags.body : undefined,
+          },
+          45000
+        );
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "drafts") {
+        const res = await ipc.call("mail.drafts", {
+          status: typeof flags.status === "string" ? flags.status : undefined,
+        });
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "send") {
+        const draftId = String(positional[1] || flags.draft || "").trim();
+        if (!draftId) throw new Error("Usage: oms mail send <draftId> --confirm");
+        const res = await ipc.call(
+          "mail.send_draft",
+          { draftId, confirmed: Boolean(flags.confirm) },
+          45000
+        );
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      if (mailSub === "config") {
+        const patch: Record<string, any> = {};
+        if (typeof flags.schedule === "string") {
+          patch.briefSchedule = flags.schedule
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+        if (flags.tts !== undefined) {
+          patch.briefTtsEnabled = flags.tts === true || String(flags.tts).toLowerCase() === "on" || String(flags.tts).toLowerCase() === "true";
+        }
+        if (flags["no-tts"]) patch.briefTtsEnabled = false;
+        if (flags["poll-min"] !== undefined) patch.pollIntervalMinutes = Number(flags["poll-min"]);
+        if (typeof flags.vip === "string") {
+          patch.vipSenders = flags.vip
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+        if (typeof flags.mute === "string") {
+          patch.mutedDomains = flags.mute
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+        const res = await ipc.call(
+          "mail.config",
+          Object.keys(patch).length > 0 ? { patch } : {}
+        );
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+      printStructuredHelp("mail");
+      break;
     }
 
     default:

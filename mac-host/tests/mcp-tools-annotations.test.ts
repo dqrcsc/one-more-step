@@ -39,6 +39,12 @@ const EXPECTED_TOOL_NAMES = [
   "phone_device_control",
   "phone_gui_observe",
   "phone_gui_action",
+  "mail_brief",
+  "mail_list",
+  "mail_read",
+  "mail_archive_noise",
+  "mail_draft_reply",
+  "mail_send_draft",
 ] as const;
 
 describe("MCP ToolAnnotations", () => {

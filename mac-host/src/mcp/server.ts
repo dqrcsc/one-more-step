@@ -737,6 +737,133 @@ export const OMS_MCP_TOOLS: OmsMcpToolDefinition[] = [
       openWorldHint: true,
     },
   },
+  {
+    name: "mail_brief",
+    description:
+      "生成用户接入邮箱（163/126/QQ）的智能摘要简报（按紧急/待办/资讯/噪音分级），可选先增量同步、推送到手机时间流或开启通勤语音播报。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hours: { type: "number", default: 24, description: "汇总最近 N 小时内的未归档邮件（默认 24）" },
+        syncFirst: { type: "boolean", default: false, description: "生成简报前是否先执行一次增量 IMAP 同步" },
+        pushToPhone: { type: "boolean", default: false, description: "是否将简报 Markdown 推送至手机时间流" },
+        speakTts: { type: "boolean", default: false, description: "是否在手机上以通勤语音播报简报" },
+      },
+    },
+    annotations: {
+      title: "生成并推送邮箱智能简报",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: "mail_list",
+    description:
+      "只读查询本地已同步分诊的邮件列表，支持按优先级分类（urgent/action/digest/noise）、未读状态、关键词与时间窗口过滤。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        category: {
+          type: "string",
+          enum: ["all", "urgent", "action", "digest", "noise"],
+          default: "all",
+        },
+        onlyUnread: { type: "boolean", default: false },
+        includeArchived: { type: "boolean", default: false },
+        hours: { type: "number", description: "可选：仅查看最近 N 小时的邮件" },
+        query: { type: "string", description: "可选：按主题、发件人或摘要模糊搜索" },
+        limit: { type: "number", default: 30 },
+      },
+    },
+    annotations: {
+      title: "查询邮箱分诊列表",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "mail_read",
+    description: "只读查看单封邮件的完整正文节选、附件清单、AI 一句话摘要、提取的待办及建议回复。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mailId: { type: "string", description: "mail_list 或 mail_brief 返回的邮件 ID（如 mail_xxxxxx）" },
+      },
+      required: ["mailId"],
+    },
+    annotations: {
+      title: "读取单封邮件详情",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "mail_archive_noise",
+    description:
+      "可控整理：将识别出的低优广告/营销噪音邮件（或指定 mailIds）批量标为已读并移入 OMS-Archive 归档文件夹（绝不物理删除）；支持 dryRun 预览。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mailIds: { type: "array", items: { type: "string" }, description: "可选：指定要归档的 mailId 列表；省略则处理全部未归档 noise 邮件" },
+        dryRun: { type: "boolean", default: false, description: "为 true 时仅预览将被归档的邮件列表，不改动邮箱" },
+        limit: { type: "number", default: 100 },
+      },
+    },
+    annotations: {
+      title: "一键归档低优噪音邮件",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: "mail_draft_reply",
+    description:
+      "为指定邮件生成回复草稿并保存在本地草稿箱（绝不自动发送），等待用户预览确认后再通过 mail_send_draft 外发。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mailId: { type: "string", description: "要回复的原邮件 ID" },
+        instruction: { type: "string", description: "可选：用户希望表达的核心回复意图" },
+        customBody: { type: "string", description: "可选：直接指定草稿正文" },
+      },
+      required: ["mailId"],
+    },
+    annotations: {
+      title: "起草邮件回复草稿",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "mail_send_draft",
+    description:
+      "通过 SMTP 正式外发一封已保存的邮件草稿。必须经用户明确确认并传入 confirmed=true 才会执行，防止误发。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        draftId: { type: "string", description: "mail_draft_reply 返回的草稿 ID（如 draft_xxxxxx）" },
+        confirmed: { type: "boolean", description: "必须为 true（仅在用户明确同意发送该草稿后设置）" },
+      },
+      required: ["draftId", "confirmed"],
+    },
+    annotations: {
+      title: "确认并发送邮件草稿",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  },
 ];
 
 export const OMS_MCP_RESOURCES = [

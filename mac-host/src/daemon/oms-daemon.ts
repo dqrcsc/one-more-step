@@ -62,6 +62,7 @@ import { ManagedWeChatEvent, WeChatBridgeSupervisor } from "../wechat/wechat-sup
 import { buildEdgeSyncPayloadFromHost } from "../wechat/edge-proxy-bootstrap.js";
 import { MobileMemoryMirror } from "../memory/mobile-memory-mirror.js";
 import { SecretaryCore } from "../memory/secretary-core.js";
+import { MailSecretaryService } from "../mail/mail-service.js";
 import {
   MacChromeHandoffController,
   validateHttpUrl,
@@ -167,6 +168,7 @@ export class OmsDaemon {
   public readonly wechat: WeChatBridgeSupervisor;
   public readonly memoryMirror: MobileMemoryMirror;
   public readonly secretary: SecretaryCore;
+  public readonly mail: MailSecretaryService;
   public readonly routingPolicy: AgentRoutingPolicyStore;
   public readonly agentHub: AgentSessionHub;
   public readonly macControl: MacOsController;
@@ -291,6 +293,67 @@ export class OmsDaemon {
       wechatEnvPath: path.join(this.wechat.wechatHomeDir, ".env"),
     });
     this.secretary = new SecretaryCore(this.homeDir);
+    this.mail = new MailSecretaryService({
+      homeDir: this.homeDir,
+      hooks: {
+        onAddCommitment: (item) => {
+          this.secretary.upsertCommitment(item);
+        },
+        onUrgentMail: async (mail) => {
+          const title = `🚨 紧急邮件：${mail.fromName || mail.fromEmail}`;
+          const body = `${mail.oneLineSummary}\n主题：${mail.subject}`;
+          this.showMacDesktopNotification(title, body);
+          if (this.session.getActiveTier() !== "DISCONNECTED") {
+            await this.session.callPhone("notify.send", {
+              title,
+              body,
+              level: "urgent",
+              ttsSpeak: false,
+            });
+          }
+        },
+        onDeliverBriefing: async (brief, deliverOpts) => {
+          let pushed = false;
+          let ttsPlayed = false;
+          const title = `📬 邮箱简报 (${brief.counts.urgent}急/${brief.counts.action}待办/${brief.counts.digest}讯)`;
+          this.showMacDesktopNotification(title, brief.ttsScript.slice(0, 120));
+          if (this.session.getActiveTier() === "DISCONNECTED") {
+            return { pushed, ttsPlayed };
+          }
+          if (deliverOpts.pushToPhone) {
+            try {
+              await this.session.pushStreamToPhone({
+                fileName: `mail-briefing-${brief.slotKey.replace(/[^0-9A-Za-z_-]/g, "_")}.md`,
+                mimeType: "text/markdown",
+                data: new TextEncoder().encode(brief.markdown),
+                title,
+              });
+              pushed = true;
+            } catch {}
+          }
+          if (deliverOpts.speakTts && brief.ttsScript.trim()) {
+            try {
+              const neuralTts = await this.synthesizeNeuralTts(brief.ttsScript);
+              await this.session.callPhone("notify.send", {
+                title,
+                body: brief.ttsScript,
+                level: "silent",
+                ttsSpeak: true,
+                audioPolicy: "media_commute",
+                useAlarmStream: false,
+                forceSpeakerAlarmStream: false,
+                audioBase64: neuralTts?.audioBase64,
+                voiceId: neuralTts?.voiceId,
+                repeatCount: 1,
+              });
+              ttsPlayed = true;
+            } catch {}
+          }
+          return { pushed, ttsPlayed };
+        },
+        onLog: (msg) => console.log(msg),
+      },
+    });
     this.routingPolicy = new AgentRoutingPolicyStore(this.homeDir);
     this.macControl = new MacOsController(repoRoot, this.homeDir);
     this.chromeHandoff = new MacChromeHandoffController({
@@ -3365,6 +3428,7 @@ export class OmsDaemon {
       this.applyStayAwakeState(true);
       this.ensureStayAwakePowerMonitor();
       this.syncAirpodsConfigToBridgeAndPhone();
+      this.mail.startScheduler();
 
       if (process.platform === "darwin" && process.env.OMS_DISABLE_OSASCRIPT !== "1") {
         const hudBin = path.join(macHostRoot, "bin", "oms-mac-hud");
@@ -4991,6 +5055,144 @@ export class OmsDaemon {
         }
       }
 
+      // ===== Mail Secretary IPC & MCP Actions =====
+      case "mail.status": {
+        return this.mail.getStatus();
+      }
+      case "mail.accounts": {
+        return { accounts: this.mail.listAccounts() };
+      }
+      case "mail.add_account": {
+        return await this.mail.addAccount({
+          email: String(params.email || ""),
+          authCode: String(params.authCode || ""),
+          provider: params.provider,
+          label: params.label,
+          imapHost: params.imapHost,
+          imapPort: params.imapPort !== undefined ? Number(params.imapPort) : undefined,
+          imapSecure: params.imapSecure !== undefined ? Boolean(params.imapSecure) : undefined,
+          smtpHost: params.smtpHost,
+          smtpPort: params.smtpPort !== undefined ? Number(params.smtpPort) : undefined,
+          smtpSecure: params.smtpSecure !== undefined ? Boolean(params.smtpSecure) : undefined,
+          archiveFolder: params.archiveFolder,
+          skipTest: Boolean(params.skipTest),
+        });
+      }
+      case "mail.test_account": {
+        return await this.mail.testAccount(String(params.account || params.email || params.id || ""));
+      }
+      case "mail.remove_account": {
+        return this.mail.removeAccount(String(params.account || params.email || params.id || ""));
+      }
+      case "mail.config": {
+        if (params && typeof params.patch === "object" && params.patch !== null) {
+          return { config: this.mail.updateConfig(params.patch) };
+        }
+        return { config: this.mail.getConfig() };
+      }
+      case "mail.sync": {
+        return await this.mail.syncAllAccounts({
+          accountId: params.accountId ? String(params.accountId) : undefined,
+        });
+      }
+      case "mail.list":
+      case "mail_list": {
+        const items = this.mail.listMessages({
+          accountId: params.accountId ? String(params.accountId) : undefined,
+          category: params.category || "all",
+          includeArchived: Boolean(params.includeArchived),
+          onlyUnread: Boolean(params.onlyUnread),
+          hours: params.hours !== undefined ? Number(params.hours) : undefined,
+          query: params.query ? String(params.query) : undefined,
+          limit: params.limit !== undefined ? Number(params.limit) : 30,
+        });
+        return {
+          count: items.length,
+          items: items.map((m) => ({
+            id: m.id,
+            accountEmail: m.accountEmail,
+            fromName: m.fromName,
+            fromEmail: m.fromEmail,
+            subject: m.subject,
+            dateMs: m.dateMs,
+            dateIso: new Date(m.dateMs).toISOString(),
+            category: m.category,
+            score: m.score,
+            oneLineSummary: m.oneLineSummary,
+            actionItems: m.actionItems,
+            needsReply: m.needsReply,
+            isReadRemote: m.isReadRemote,
+            archivedRemote: m.archivedRemote,
+            attachmentCount: m.attachments.length,
+          })),
+        };
+      }
+      case "mail.show":
+      case "mail_read": {
+        const id = String(params.mailId || params.id || "").trim();
+        const mail = this.mail.getMessage(id);
+        if (!mail) throw new Error(`未找到邮件：${id}`);
+        return mail;
+      }
+      case "mail.brief":
+      case "mail_brief": {
+        return await this.mail.generateBriefing({
+          hours: params.hours !== undefined ? Number(params.hours) : 24,
+          syncFirst: Boolean(params.syncFirst),
+          pushToPhone: Boolean(params.pushToPhone),
+          speakTts: Boolean(params.speakTts),
+          slotLabel: params.slotLabel ? String(params.slotLabel) : undefined,
+        });
+      }
+      case "mail.mark_read": {
+        const ids = Array.isArray(params.mailIds)
+          ? params.mailIds.map(String)
+          : params.mailId
+            ? [String(params.mailId)]
+            : [];
+        return await this.mail.markRead(ids);
+      }
+      case "mail.archive_noise":
+      case "mail_archive_noise": {
+        const mailIds = Array.isArray(params.mailIds) ? params.mailIds.map(String) : undefined;
+        return await this.mail.archiveNoise({
+          accountId: params.accountId ? String(params.accountId) : undefined,
+          mailIds,
+          dryRun: Boolean(params.dryRun),
+          limit: params.limit !== undefined ? Number(params.limit) : 100,
+        });
+      }
+      case "mail.draft_reply":
+      case "mail_draft_reply": {
+        return await this.mail.createReplyDraft({
+          mailId: String(params.mailId || ""),
+          instruction: params.instruction ? String(params.instruction) : undefined,
+          customBody: params.customBody ? String(params.customBody) : undefined,
+        });
+      }
+      case "mail.drafts": {
+        return {
+          drafts: this.mail.listDrafts(params.status ? String(params.status) as any : undefined),
+        };
+      }
+      case "mail.update_draft": {
+        return this.mail.updateDraft(
+          String(params.draftId || ""),
+          String(params.bodyText || ""),
+          params.subject ? String(params.subject) : undefined
+        );
+      }
+      case "mail.discard_draft": {
+        return this.mail.discardDraft(String(params.draftId || ""));
+      }
+      case "mail.send_draft":
+      case "mail_send_draft": {
+        return await this.mail.sendDraft({
+          draftId: String(params.draftId || ""),
+          confirmed: Boolean(params.confirmed),
+        });
+      }
+
       default:
         throw new Error(`Unknown IPC action: ${action}`);
     }
@@ -5089,6 +5291,7 @@ export class OmsDaemon {
     this.stopStayAwakeProcess();
     this.flowBridge.dispose();
     this.agentHub.stopAll();
+    this.mail.dispose();
     this.memoryMirror.close();
     this.macControl.resetHidState();
     await this.session.stop();

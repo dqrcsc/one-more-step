@@ -46,13 +46,13 @@ describe("Modules 06 & 07: OmsDaemon + Inbox + MCP Server End-to-End", () => {
 
     const mcp = new OmsMcpServer(tmpHome);
 
-    // 1. Verify MCP tools/list exposes all 17 tools
+    // 1. Verify MCP tools/list exposes all 23 tools (17 phone + 6 mail secretary)
     const listResp = await mcp.handleRpcRequest({
       jsonrpc: "2.0",
       id: 1,
       method: "tools/list",
     });
-    expect(listResp.result.tools.length).toBe(17);
+    expect(listResp.result.tools.length).toBe(23);
 
     // 2. Initiate pairing via daemon IPC and connect simulated Xiaomi phone
     const pairInfo = await daemon.handleIpcAction("daemon.pair", {});
