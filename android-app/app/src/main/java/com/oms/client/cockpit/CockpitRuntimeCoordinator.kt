@@ -362,6 +362,19 @@ class CockpitRuntimeCoordinator(
     private val _isRefreshingMemoryCenterFlow = MutableStateFlow(false)
     val isRefreshingMemoryCenterFlow: StateFlow<Boolean> = _isRefreshingMemoryCenterFlow
 
+    // Mail Secretary (163/126/QQ Smart Triage, Briefings & Drafts)
+    private val _mailOverviewFlow = MutableStateFlow(MailOverviewSnapshotUi())
+    val mailOverviewFlow: StateFlow<MailOverviewSnapshotUi> = _mailOverviewFlow
+
+    private val _selectedMailDetailFlow = MutableStateFlow<MailDetailUi?>(null)
+    val selectedMailDetailFlow: StateFlow<MailDetailUi?> = _selectedMailDetailFlow
+
+    private val _isLoadingMailFlow = MutableStateFlow(false)
+    val isLoadingMailFlow: StateFlow<Boolean> = _isLoadingMailFlow
+
+    private val _isSyncingMailFlow = MutableStateFlow(false)
+    val isSyncingMailFlow: StateFlow<Boolean> = _isSyncingMailFlow
+
     private val _macControlStatusFlow = MutableStateFlow<MacControlStatusUi?>(null)
     val macControlStatusFlow: StateFlow<MacControlStatusUi?> = _macControlStatusFlow
 
@@ -2660,6 +2673,226 @@ class CockpitRuntimeCoordinator(
     fun closeVaultDoc() {
         _activeVaultDocFlow.value = null
         _isLoadingVaultDocFlow.value = false
+    }
+
+    // =========================================================================
+    // Mail Secretary (163/126/QQ Triage, Briefings, Safe Archive & Draft Send)
+    // =========================================================================
+
+    fun refreshMailOverview(category: String = "all", query: String = "") {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch {
+            _isLoadingMailFlow.value = true
+            try {
+                val req = JSONObject()
+                    .put("category", category)
+                    .put("limit", 60)
+                if (query.isNotBlank()) req.put("query", query.trim())
+                val resp = transportClient.callHostRpc("mail.overview", req, 12_000L)
+                if (resp != null && resp.optBoolean("ok", false)) {
+                    _mailOverviewFlow.value = MailSecretaryJsonParser.parseOverview(resp)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                _isLoadingMailFlow.value = false
+            }
+        }
+    }
+
+    fun syncMailNow(onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+            onDone(false, "请先连接 Mac 宿主")
+            return
+        }
+        scope.launch {
+            _isSyncingMailFlow.value = true
+            try {
+                val resp = transportClient.callHostRpc("mail.sync", JSONObject(), 45_000L)
+                val ok = resp?.optBoolean("ok", false) == true
+                if (ok) {
+                    val results = resp?.optJSONArray("results")
+                    var inserted = 0
+                    if (results != null) {
+                        for (i in 0 until results.length()) {
+                            inserted += results.optJSONObject(i)?.optInt("inserted", 0) ?: 0
+                        }
+                    }
+                    refreshMailOverview()
+                    withContext(Dispatchers.Main) { onDone(true, "同步完成：新增 $inserted 封邮件") }
+                } else {
+                    withContext(Dispatchers.Main) { onDone(false, "同步未完成，请稍后重试") }
+                }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) { onDone(false, e.message ?: "同步失败") }
+            } finally {
+                _isSyncingMailFlow.value = false
+            }
+        }
+    }
+
+    fun openMailDetail(mailId: String) {
+        if (mailId.isBlank() || transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch {
+            _isLoadingMailFlow.value = true
+            try {
+                val resp = transportClient.callHostRpc("mail.show", JSONObject().put("mailId", mailId), 10_000L)
+                val mailObj = resp?.optJSONObject("mail")
+                if (mailObj != null) {
+                    _selectedMailDetailFlow.value = MailSecretaryJsonParser.parseDetail(mailObj)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                _isLoadingMailFlow.value = false
+            }
+        }
+    }
+
+    fun closeMailDetail() {
+        _selectedMailDetailFlow.value = null
+    }
+
+    fun generateMailBrief(speakTts: Boolean, pushToPhone: Boolean = true, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+            onDone(false, "请先连接 Mac 宿主")
+            return
+        }
+        scope.launch {
+            _isSyncingMailFlow.value = true
+            try {
+                val req = JSONObject()
+                    .put("hours", 24)
+                    .put("syncFirst", false)
+                    .put("pushToPhone", pushToPhone)
+                    .put("speakTts", speakTts)
+                val resp = transportClient.callHostRpc("mail.brief", req, 35_000L)
+                val briefObj = resp?.optJSONObject("brief")
+                if (briefObj != null) {
+                    val brief = MailSecretaryJsonParser.parseBrief(briefObj)
+                    _mailOverviewFlow.value = _mailOverviewFlow.value.copy(latestBrief = brief)
+                    withContext(Dispatchers.Main) {
+                        onDone(true, if (speakTts) "已生成简报并开启语音播报" else "已生成最新邮件简报")
+                    }
+                } else {
+                    withContext(Dispatchers.Main) { onDone(false, "未能生成简报") }
+                }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) { onDone(false, e.message ?: "生成简报失败") }
+            } finally {
+                _isSyncingMailFlow.value = false
+            }
+        }
+    }
+
+    fun archiveNoiseMails(mailIds: List<String> = emptyList(), onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+            onDone(false, "请先连接 Mac 宿主")
+            return
+        }
+        scope.launch {
+            _isSyncingMailFlow.value = true
+            try {
+                val req = JSONObject().put("dryRun", false)
+                if (mailIds.isNotEmpty()) {
+                    req.put("mailIds", JSONArray(mailIds))
+                }
+                val resp = transportClient.callHostRpc("mail.archive_noise", req, 30_000L)
+                val count = resp?.optInt("archivedCount", 0) ?: 0
+                if (mailIds.isNotEmpty() && _selectedMailDetailFlow.value?.id in mailIds) {
+                    _selectedMailDetailFlow.value = null
+                }
+                refreshMailOverview()
+                withContext(Dispatchers.Main) { onDone(true, "已将 $count 封邮件标为已读并移入 OMS-Archive") }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) { onDone(false, e.message ?: "归档失败") }
+            } finally {
+                _isSyncingMailFlow.value = false
+            }
+        }
+    }
+
+    fun markMailRead(mailId: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (mailId.isBlank() || transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch {
+            try {
+                transportClient.callHostRpc("mail.mark_read", JSONObject().put("mailId", mailId), 15_000L)
+                _selectedMailDetailFlow.value = _selectedMailDetailFlow.value?.let {
+                    if (it.id == mailId) it.copy(isReadRemote = true) else it
+                }
+                refreshMailOverview()
+                withContext(Dispatchers.Main) { onDone(true, "已同步标为已读") }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) { onDone(false, e.message ?: "标已读失败") }
+            }
+        }
+    }
+
+    fun createMailReplyDraft(
+        mailId: String,
+        instruction: String = "",
+        onDone: (MailDraftUi?, String) -> Unit
+    ) {
+        if (mailId.isBlank() || transportClient.activeTierFlow.value == "DISCONNECTED") {
+            onDone(null, "请先连接 Mac 宿主")
+            return
+        }
+        scope.launch {
+            _isSyncingMailFlow.value = true
+            try {
+                val req = JSONObject().put("mailId", mailId)
+                if (instruction.isNotBlank()) req.put("instruction", instruction.trim())
+                val resp = transportClient.callHostRpc("mail.draft_reply", req, 30_000L)
+                val draftObj = resp?.optJSONObject("draft")
+                if (draftObj != null) {
+                    val draft = MailSecretaryJsonParser.parseDraft(draftObj)
+                    refreshMailOverview()
+                    withContext(Dispatchers.Main) { onDone(draft, "已生成回复草稿，请审阅后确认发送") }
+                } else {
+                    withContext(Dispatchers.Main) { onDone(null, "起草失败") }
+                }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) { onDone(null, e.message ?: "起草失败") }
+            } finally {
+                _isSyncingMailFlow.value = false
+            }
+        }
+    }
+
+    fun sendMailDraft(draftId: String, onDone: (Boolean, String) -> Unit) {
+        if (draftId.isBlank() || transportClient.activeTierFlow.value == "DISCONNECTED") {
+            onDone(false, "请先连接 Mac 宿主")
+            return
+        }
+        scope.launch {
+            _isSyncingMailFlow.value = true
+            try {
+                val req = JSONObject()
+                    .put("draftId", draftId)
+                    .put("confirmed", true)
+                val resp = transportClient.callHostRpc("mail.send_draft", req, 30_000L)
+                val ok = resp?.optBoolean("ok", false) == true
+                refreshMailOverview()
+                withContext(Dispatchers.Main) {
+                    onDone(ok, if (ok) "邮件已正式发送" else "发送失败")
+                }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) { onDone(false, e.message ?: "发送失败") }
+            } finally {
+                _isSyncingMailFlow.value = false
+            }
+        }
+    }
+
+    fun discardMailDraft(draftId: String, onDone: (Boolean, String) -> Unit = { _, _ -> }) {
+        if (draftId.isBlank() || transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch {
+            try {
+                transportClient.callHostRpc("mail.discard_draft", JSONObject().put("draftId", draftId), 10_000L)
+                refreshMailOverview()
+                withContext(Dispatchers.Main) { onDone(true, "草稿已丢弃") }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) { onDone(false, e.message ?: "丢弃失败") }
+            }
+        }
     }
 
     fun refreshSecretaryBrief() {

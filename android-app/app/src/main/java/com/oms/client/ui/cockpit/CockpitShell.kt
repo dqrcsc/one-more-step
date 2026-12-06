@@ -201,6 +201,7 @@ fun OmsCockpitRootScreen() {
     var showQuickThemeSheet by remember { mutableStateOf(false) }
     var showSpecimenGallery by remember { mutableStateOf(false) }
     var showMemoryCenter by remember { mutableStateOf(false) }
+    var showMailSecretary by remember { mutableStateOf(false) }
     var showMacRemoteControl by remember { mutableStateOf(false) }
 
     var searchQuery by remember { mutableStateOf("") }
@@ -327,6 +328,10 @@ fun OmsCockpitRootScreen() {
                     onOpenMemoryCenter = {
                         scope.launch { drawerState.close() }
                         showMemoryCenter = true
+                    },
+                    onOpenMailSecretary = {
+                        scope.launch { drawerState.close() }
+                        showMailSecretary = true
                     },
                     onOpenDropzone = {
                         missionSubViewTarget = "DROPZONE"
@@ -729,6 +734,7 @@ fun OmsCockpitRootScreen() {
                                             currentTab = CockpitTab.MISSION_HUB
                                         },
                                         onOpenMemoryCenter = { showMemoryCenter = true },
+                                        onOpenMailSecretary = { showMailSecretary = true },
                                         onOpenMacRemoteControl = { showMacRemoteControl = true },
                                         onOpenApprovals = { currentTab = CockpitTab.MISSION_HUB },
                                         onResumeThread = { thr ->
@@ -992,6 +998,14 @@ fun OmsCockpitRootScreen() {
             macConnected = activeTier != "DISCONNECTED",
             onOpenVaultDoc = { relPath -> coordinator.openVaultDoc(relPath) },
             onDismiss = { showMemoryCenter = false }
+        )
+    }
+
+    if (showMailSecretary) {
+        MailSecretaryModal(
+            coordinator = coordinator,
+            macConnected = activeTier != "DISCONNECTED",
+            onDismiss = { showMailSecretary = false }
         )
     }
 

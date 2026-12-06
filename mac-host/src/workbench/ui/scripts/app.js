@@ -3,6 +3,7 @@ import { renderOverviewView, overviewStatus, stopInlineMirror, cancelScreenWait 
 import { renderInboxView } from "./views/inbox.js";
 import { renderAgentsView } from "./views/agents.js";
 import { renderWeChatView } from "./views/wechat.js";
+import { renderMailView } from "./views/mail.js";
 import { renderKnowledgeView } from "./views/knowledge.js";
 import { renderFlowView } from "./views/flow.js";
 import { renderSettingsView } from "./views/settings.js";
@@ -13,6 +14,7 @@ const ROUTES = {
   inbox: { title: "收件箱", subtitle: "验证码、文件投递流、语音转写与浏览器直传", render: renderInboxView },
   agents: { title: "智能体与路由", subtitle: "四端智能体会话、Git Diff 与可视化路由策略", render: renderAgentsView },
   wechat: { title: "微信尺素", subtitle: "公众号文章伴读、速记对话与定时早报", render: renderWeChatView },
+  mail: { title: "邮箱秘书", subtitle: "163/126/QQ 智能分诊、早晚简报、通勤播报与审批发信", render: renderMailView },
   knowledge: { title: "记忆与知识", subtitle: "今日简报、待办承诺、活记忆 V2、Vault 与 EPUB", render: renderKnowledgeView },
   flow: { title: "Google Flow 创作台", subtitle: "复用 Google 订阅 Flow 额度 · 独立应用窗送镜 · 成片自动回流与 FFmpeg 拼片", render: renderFlowView },
   settings: { title: "设置与诊断", subtitle: "全量系统配置与 LAN / BLE / WAN 三通道诊断", render: renderSettingsView },
@@ -23,6 +25,7 @@ const COMMANDS = [
   { label: "前往：收件箱", route: "inbox" },
   { label: "前往：智能体与路由", route: "agents" },
   { label: "前往：微信尺素", route: "wechat" },
+  { label: "前往：邮箱秘书", route: "mail" },
   { label: "前往：记忆与知识", route: "knowledge" },
   { label: "前往：Google Flow 创作台", route: "flow" },
   { label: "前往：设置与诊断", route: "settings" },

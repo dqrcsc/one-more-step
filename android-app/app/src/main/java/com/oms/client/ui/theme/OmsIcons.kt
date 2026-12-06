@@ -1006,4 +1006,24 @@ object OmsIcons {
             }
         }
     }
+
+    val Mail: ImageVector by lazy {
+        strokeIcon("Mail") {
+            linePath {
+                moveTo(4f, 5.5f)
+                horizontalLineTo(20f)
+                curveTo(21.1f, 5.5f, 22f, 6.4f, 22f, 7.5f)
+                verticalLineTo(16.5f)
+                curveTo(22f, 17.6f, 21.1f, 18.5f, 20f, 18.5f)
+                horizontalLineTo(4f)
+                curveTo(2.9f, 18.5f, 2f, 17.6f, 2f, 16.5f)
+                verticalLineTo(7.5f)
+                curveTo(2f, 6.4f, 2.9f, 5.5f, 4f, 5.5f)
+                close()
+                moveTo(21.5f, 7f)
+                lineTo(12f, 13.2f)
+                lineTo(2.5f, 7f)
+            }
+        }
+    }
 }

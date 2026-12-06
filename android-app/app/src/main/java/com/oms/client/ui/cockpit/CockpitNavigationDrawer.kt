@@ -210,6 +210,7 @@ internal fun CockpitUnifiedDrawerSheet(
     onSelectTab: (CockpitTab) -> Unit,
     onOpenSpecimenGallery: () -> Unit,
     onOpenMemoryCenter: () -> Unit = {},
+    onOpenMailSecretary: () -> Unit = {},
     onOpenDropzone: () -> Unit,
     onStartIncognitoChat: () -> Unit,
     onStartNewChat: () -> Unit,
@@ -379,6 +380,13 @@ internal fun CockpitUnifiedDrawerSheet(
                         modifier = Modifier.weight(1f)
                     )
                 }
+                DrawerQuickNavPill(
+                    icon = OmsIcons.Mail,
+                    label = "邮箱秘书",
+                    active = false,
+                    onClick = onOpenMailSecretary,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             // 3. Main Scroll Area: Search Results OR Everyday Assistant Dialogues (Top) + Collapsible Collaboration (Bottom)

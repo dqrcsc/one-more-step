@@ -2259,6 +2259,126 @@ export class OmsDaemon {
             reply({ result: opened as unknown as Record<string, unknown> });
           } else if (req.method === "flow.status") {
             reply({ result: { ok: true, flow: this.flowBridge.getStatus() } });
+          } else if (req.method === "mail.overview") {
+            const p = (req.params || {}) as Record<string, any>;
+            const status = this.mail.getStatus();
+            const messages = this.mail.listMessages({
+              category: (p.category as any) || "all",
+              includeArchived: Boolean(p.includeArchived),
+              query: typeof p.query === "string" ? p.query : undefined,
+              limit: typeof p.limit === "number" ? Math.min(100, Math.max(1, p.limit)) : 50,
+            });
+            const drafts = this.mail.listDrafts("draft");
+            const latestBrief = this.mail.store.getLatestBriefing();
+            reply({
+              result: {
+                ok: true,
+                status,
+                messages: messages.map((m) => ({
+                  id: m.id,
+                  accountEmail: m.accountEmail,
+                  fromName: m.fromName,
+                  fromEmail: m.fromEmail,
+                  subject: m.subject,
+                  dateMs: m.dateMs,
+                  category: m.category,
+                  score: m.score,
+                  oneLineSummary: m.oneLineSummary,
+                  actionItems: m.actionItems,
+                  needsReply: m.needsReply,
+                  isReadRemote: m.isReadRemote,
+                  archivedRemote: m.archivedRemote,
+                  attachmentCount: m.attachments.length,
+                })),
+                drafts,
+                latestBrief,
+              },
+            });
+          } else if (req.method === "mail.sync") {
+            const p = (req.params || {}) as Record<string, any>;
+            void this.mail
+              .syncAllAccounts({
+                accountId: typeof p.accountId === "string" ? p.accountId : undefined,
+              })
+              .then((syncRes) => reply({ result: syncRes as unknown as Record<string, unknown> }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Sync failed" } })
+              );
+          } else if (req.method === "mail.show") {
+            const p = (req.params || {}) as Record<string, any>;
+            const mailId = String(p.mailId || p.id || "").trim();
+            const mail = this.mail.getMessage(mailId);
+            if (!mail) {
+              reply({ error: { code: -32004, message: `未找到邮件：${mailId}` } });
+            } else {
+              reply({ result: { ok: true, mail } });
+            }
+          } else if (req.method === "mail.brief") {
+            const p = (req.params || {}) as Record<string, any>;
+            void this.mail
+              .generateBriefing({
+                hours: typeof p.hours === "number" ? p.hours : 24,
+                syncFirst: Boolean(p.syncFirst),
+                pushToPhone: Boolean(p.pushToPhone),
+                speakTts: Boolean(p.speakTts),
+              })
+              .then((brief) => reply({ result: { ok: true, brief } }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Brief failed" } })
+              );
+          } else if (req.method === "mail.archive_noise") {
+            const p = (req.params || {}) as Record<string, any>;
+            const mailIds = Array.isArray(p.mailIds) ? p.mailIds.map(String) : undefined;
+            void this.mail
+              .archiveNoise({
+                mailIds,
+                dryRun: Boolean(p.dryRun),
+                limit: typeof p.limit === "number" ? p.limit : 100,
+              })
+              .then((archived) => reply({ result: archived as unknown as Record<string, unknown> }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Archive failed" } })
+              );
+          } else if (req.method === "mail.mark_read") {
+            const p = (req.params || {}) as Record<string, any>;
+            const ids = Array.isArray(p.mailIds)
+              ? p.mailIds.map(String)
+              : p.mailId
+                ? [String(p.mailId)]
+                : [];
+            void this.mail
+              .markRead(ids)
+              .then((res) => reply({ result: res as unknown as Record<string, unknown> }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Mark read failed" } })
+              );
+          } else if (req.method === "mail.draft_reply") {
+            const p = (req.params || {}) as Record<string, any>;
+            void this.mail
+              .createReplyDraft({
+                mailId: String(p.mailId || ""),
+                instruction: typeof p.instruction === "string" ? p.instruction : undefined,
+                customBody: typeof p.customBody === "string" ? p.customBody : undefined,
+              })
+              .then((draft) => reply({ result: { ok: true, draft } }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Draft failed" } })
+              );
+          } else if (req.method === "mail.send_draft") {
+            const p = (req.params || {}) as Record<string, any>;
+            void this.mail
+              .sendDraft({
+                draftId: String(p.draftId || ""),
+                confirmed: Boolean(p.confirmed),
+              })
+              .then((sent) => reply({ result: sent as unknown as Record<string, unknown> }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Send failed" } })
+              );
+          } else if (req.method === "mail.discard_draft") {
+            const p = (req.params || {}) as Record<string, any>;
+            const res = this.mail.discardDraft(String(p.draftId || ""));
+            reply({ result: res as unknown as Record<string, unknown> });
           } else {
             reply({ result: { ack: true } });
           }

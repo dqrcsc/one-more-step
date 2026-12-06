@@ -5,6 +5,7 @@ import { PhoneSessionManager } from "../transport/session-manager.js";
 import { handleWorkbenchAgentsRequest } from "./api-agents.js";
 import { handleWorkbenchFlowRequest } from "./api-flow.js";
 import { handleWorkbenchKnowledgeRequest } from "./api-knowledge.js";
+import { handleWorkbenchMailRequest } from "./api-mail.js";
 import { handleWorkbenchSettingsRequest } from "./api-settings.js";
 
 const UI_ROOT = path.resolve(import.meta.dir, "ui");
@@ -125,6 +126,9 @@ export async function handleWorkbenchHttpRequest(
   }
   if (url.pathname.startsWith("/api/workbench/knowledge")) {
     return handleWorkbenchKnowledgeRequest(daemon, req, url);
+  }
+  if (url.pathname.startsWith("/api/workbench/mail")) {
+    return handleWorkbenchMailRequest(daemon, req, url);
   }
   if (url.pathname.startsWith("/api/workbench/settings") || url.pathname.startsWith("/api/workbench/diagnostics")) {
     return handleWorkbenchSettingsRequest(daemon, req, url);

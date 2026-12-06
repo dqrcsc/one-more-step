@@ -117,6 +117,7 @@ internal fun WorkbenchHomeView(
     onOpenOmniSearch: () -> Unit,
     onOpenMacDispatch: () -> Unit,
     onOpenMemoryCenter: () -> Unit = {},
+    onOpenMailSecretary: () -> Unit = {},
     onOpenMacRemoteControl: () -> Unit = {},
     onOpenApprovals: () -> Unit,
     onResumeThread: (ChatThreadModel) -> Unit,
@@ -200,6 +201,12 @@ internal fun WorkbenchHomeView(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                OmsSecondaryButton(
+                    label = "邮箱",
+                    icon = OmsIcons.Mail,
+                    height = 31.dp,
+                    onClick = onOpenMailSecretary
+                )
                 OmsSecondaryButton(
                     label = "记忆中心${if ((brief?.profileItems?.size ?: 0) > 0) " ${brief?.profileItems?.size}" else ""}",
                     icon = OmsIcons.Bookmark,
