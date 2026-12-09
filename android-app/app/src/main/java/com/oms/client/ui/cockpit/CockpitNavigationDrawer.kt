@@ -210,7 +210,7 @@ internal fun CockpitUnifiedDrawerSheet(
     onSelectTab: (CockpitTab) -> Unit,
     onOpenSpecimenGallery: () -> Unit,
     onOpenMemoryCenter: () -> Unit = {},
-    onOpenMailSecretary: () -> Unit = {},
+    onOpenProactiveSecretary: () -> Unit = {},
     onOpenDropzone: () -> Unit,
     onStartIncognitoChat: () -> Unit,
     onStartNewChat: () -> Unit,
@@ -381,10 +381,10 @@ internal fun CockpitUnifiedDrawerSheet(
                     )
                 }
                 DrawerQuickNavPill(
-                    icon = OmsIcons.Mail,
-                    label = "邮箱秘书",
-                    active = false,
-                    onClick = onOpenMailSecretary,
+                    icon = OmsIcons.Sparkles,
+                    label = "随身秘书",
+                    active = activeThreadId == com.oms.client.cockpit.ChatMemoryRepository.PROACTIVE_SECRETARY_THREAD_ID && currentTab == CockpitTab.CHAT,
+                    onClick = onOpenProactiveSecretary,
                     modifier = Modifier.fillMaxWidth()
                 )
             }

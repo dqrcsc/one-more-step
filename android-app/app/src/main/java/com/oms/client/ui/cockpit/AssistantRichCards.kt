@@ -45,6 +45,7 @@ import androidx.compose.ui.window.Dialog
 import com.oms.client.cockpit.AgentRoutingPolicy
 import com.oms.client.cockpit.AgentWorkspaceDiffUi
 import com.oms.client.cockpit.AssistantRichCardModel
+import com.oms.client.cockpit.ProactiveChiefParser
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
 import com.oms.client.cockpit.OmsDiagnosticSnapshot
 import com.oms.client.cockpit.RemoteAgentSessionUi
@@ -105,9 +106,20 @@ fun InlineAssistantRichCardView(
     messageId: String,
     card: AssistantRichCardModel,
     coordinator: CockpitRuntimeCoordinator,
-    onOpenInMissionHub: (RemoteAgentSessionUi) -> Unit
+    onOpenInMissionHub: (RemoteAgentSessionUi) -> Unit,
+    onLaunchLiveVoice: (String) -> Unit = {}
 ) {
     when (card.kind) {
+        "chief_mail_alert",
+        "chief_mail_digest",
+        "chief_meeting_prep",
+        "chief_drive_daily" -> InlineProactiveChiefCard(
+            threadId = threadId,
+            messageId = messageId,
+            card = card,
+            coordinator = coordinator,
+            onLaunchLiveVoice = onLaunchLiveVoice
+        )
         "remote_agent" -> InlineRemoteAgentLiveCard(
             card = card,
             coordinator = coordinator,
@@ -671,6 +683,153 @@ private fun InlineChatDiffModal(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun InlineProactiveChiefCard(
+    threadId: String,
+    messageId: String,
+    card: AssistantRichCardModel,
+    coordinator: CockpitRuntimeCoordinator,
+    onLaunchLiveVoice: (String) -> Unit
+) {
+    val palette = OmsTheme.colors
+    val actions = remember(card.extra) { ProactiveChiefParser.decodeActionsFromExtra(card.extra) }
+    val resolvedText = remember(card.extra, card.status) {
+        ProactiveChiefParser.decodeResolvedLabelFromExtra(card.extra).ifBlank { "已处理" }
+    }
+    val isResolved = card.status.equals("RESOLVED", ignoreCase = true)
+
+    val (badgeLabel, badgeTint) = when (card.kind) {
+        "chief_mail_alert" -> "重要邮件" to palette.warning
+        "chief_mail_digest" -> "邮箱摘要" to palette.accent
+        "chief_meeting_prep" -> "会前沟通" to Color(0xFF0EA5E9)
+        "chief_drive_daily" -> "Drive 知识雷达" to Color(0xFF10B981)
+        else -> "随身秘书" to palette.accent
+    }
+
+    OmsSurfaceCard(
+        cornerRadius = 14.dp,
+        contentPadding = PaddingValues(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = badgeLabel,
+                    color = badgeTint,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(badgeTint.copy(alpha = 0.14f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+                if (card.subtitle.isNotBlank()) {
+                    Text(
+                        text = card.subtitle,
+                        color = palette.textTertiary,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (isResolved) {
+                Text(
+                    text = "✓ $resolvedText",
+                    color = Color(0xFF10B981),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xFF10B981).copy(alpha = 0.14f))
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        if (card.title.isNotBlank()) {
+            Text(
+                text = card.title,
+                color = palette.textPrimary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (actions.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                actions.take(3).forEach { act ->
+                    val isPrimary = act.style == "primary" && !isResolved
+                    val isGhost = act.style == "ghost"
+                    val bgColor = when {
+                        isPrimary -> palette.accent
+                        isGhost -> Color.Transparent
+                        else -> palette.subtleSurface
+                    }
+                    val txtColor = when {
+                        isPrimary -> Color.White
+                        isGhost -> palette.textTertiary
+                        else -> palette.textPrimary
+                    }
+                    val borderMod = if (isPrimary || isGhost) {
+                        Modifier
+                    } else {
+                        Modifier.border(1.dp, palette.hairline, RoundedCornerShape(9.dp))
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(bgColor)
+                            .then(borderMod)
+                            .clickable {
+                                coordinator.vibrateTick()
+                                coordinator.executeProactiveCardAction(
+                                    threadId = threadId,
+                                    messageId = messageId,
+                                    card = card,
+                                    action = act,
+                                    onLaunchLiveVoice = onLaunchLiveVoice
+                                )
+                            }
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = act.label,
+                            color = txtColor,
+                            fontSize = 12.sp,
+                            fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
         }
     }
 }

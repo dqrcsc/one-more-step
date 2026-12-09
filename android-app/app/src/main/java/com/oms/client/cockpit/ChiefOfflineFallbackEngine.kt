@@ -81,6 +81,26 @@ class ChiefOfflineFallbackEngine(
                     base.put("radar", radarObj)
                 }
             }
+            "chief_drive_radar" -> {
+                val items = data.optJSONArray("items")
+                if (items != null && items.length() > 0) {
+                    val titles = JSONArray()
+                    for (i in 0 until items.length()) {
+                        val it = items.optJSONObject(i) ?: continue
+                        val t = it.optString("title", "").trim()
+                        val folder = it.optString("folder", "").trim()
+                        if (t.isNotBlank()) {
+                            titles.put(if (folder.isNotBlank()) "$folder: $t" else t)
+                        }
+                    }
+                    val driveObj = base.optJSONObject("drive") ?: JSONObject()
+                    driveObj.put("ok", true)
+                    driveObj.put("recentTitles", titles)
+                    driveObj.put("lastDailyDateKey", data.optString("dateKey", todayDateKey(now)))
+                    base.put("drive", driveObj)
+                }
+            }
+
             "chief_daily_brief" -> {
                 data.optJSONObject("mail")?.let { m ->
                     val mailObj = base.optJSONObject("mail") ?: JSONObject()
@@ -314,6 +334,39 @@ class ChiefOfflineFallbackEngine(
                             .put("localVaultContext", localVaultContext.take(1500))
                             .put("phoneLocalCalendar", phoneCalendarSummary)
                     )
+            }
+
+            "chief_drive_radar", "chief_drive_search" -> {
+                val driveObj = snapshot?.optJSONObject("drive")
+                val titles = driveObj?.optJSONArray("recentTitles")
+                val query = argsMap["query"]?.toString()?.trim()?.lowercase().orEmpty()
+                if (driveObj == null || titles == null || titles.length() == 0) {
+                    JSONObject()
+                        .put("ok", false)
+                        .put("tool", toolName)
+                        .put("offlineFallback", true)
+                        .put("spokenSummary", "$snapSourceNote 离线快照里暂时还没有 Google Drive 调研缓存，等 Mac 唤醒后就能实时检索。")
+                } else {
+                    val matched = ArrayList<String>()
+                    for (i in 0 until titles.length()) {
+                        val t = titles.optString(i, "").trim()
+                        if (t.isBlank()) continue
+                        if (query.isBlank() || t.lowercase().contains(query)) {
+                            matched.add(t)
+                        }
+                    }
+                    val spoken = if (matched.isEmpty()) {
+                        "$snapSourceNote 离线快照的 Google Drive 近期目录里暂未找到与「$query」匹配的条目，共缓存了 ${driveObj.optInt("totalDocs", 0)} 份文档与 ${driveObj.optInt("totalIndexPapers", 0)} 篇索引论文。"
+                    } else {
+                        "$snapSourceNote 你的 Google Drive 快照里共有 ${driveObj.optInt("totalDocs", 0)} 份文档和 ${driveObj.optInt("totalIndexPapers", 0)} 篇索引论文，近期条目包括：${matched.take(4).joinToString("；")}。"
+                    }
+                    JSONObject()
+                        .put("ok", true)
+                        .put("tool", toolName)
+                        .put("offlineFallback", true)
+                        .put("spokenSummary", spoken)
+                        .put("data", driveObj)
+                }
             }
 
             "chief_daily_brief" -> {

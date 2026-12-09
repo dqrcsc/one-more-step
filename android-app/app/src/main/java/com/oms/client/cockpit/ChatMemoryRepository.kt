@@ -232,6 +232,55 @@ class ChatMemoryRepository(context: Context) :
     }
 
     @Synchronized
+    fun ensureProactiveSecretaryThread(): ChatThreadModel {
+        val existing = getThreadById(PROACTIVE_SECRETARY_THREAD_ID)
+        if (existing != null) return existing
+        val now = System.currentTimeMillis()
+        val model = ChatThreadModel(
+            threadId = PROACTIVE_SECRETARY_THREAD_ID,
+            title = "随身秘书",
+            pinned = true,
+            incognito = false,
+            syncedToMac = false,
+            createdAtMs = now,
+            updatedAtMs = now
+        )
+        val cv = ContentValues().apply {
+            put("thread_id", model.threadId)
+            put("title", model.title)
+            put("pinned", 1)
+            put("incognito", 0)
+            put("revision", UUID.randomUUID().toString())
+            put("synced_to_mac", 0)
+            put("created_at_ms", now)
+            put("updated_at_ms", now)
+        }
+        writableDatabase.insertWithOnConflict("chat_threads", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+        refreshThreads()
+        return getThreadById(PROACTIVE_SECRETARY_THREAD_ID) ?: model
+    }
+
+    @Synchronized
+    fun updateRichCardInMessage(
+        threadId: String,
+        messageId: String,
+        cardId: String,
+        newStatus: String,
+        newExtra: String? = null
+    ) {
+        val msgs = loadMessagesForThread(threadId)
+        val target = msgs.firstOrNull { it.messageId == messageId } ?: return
+        val updatedCards = target.richCards.map { rc ->
+            if (rc.cardId == cardId) {
+                rc.copy(status = newStatus, extra = newExtra ?: rc.extra)
+            } else {
+                rc
+            }
+        }
+        upsertMessage(target.copy(richCards = updatedCards), autoTitleFromFirstUserTurn = false)
+    }
+
+    @Synchronized
     fun createNewThread(incognito: Boolean = false, initialTitle: String = "新对话"): ChatThreadModel {
         val now = System.currentTimeMillis()
         val id = "thr_${OmsFrameProtocol.generateUuidV7().takeLast(12)}"
@@ -929,7 +978,8 @@ class ChatMemoryRepository(context: Context) :
         )
     }.getOrNull()
 
-    private companion object {
+    companion object {
         private const val DB_VERSION = 3
+        const val PROACTIVE_SECRETARY_THREAD_ID = "chief_proactive_desk"
     }
 }

@@ -1527,7 +1527,11 @@ class OmsTransportClient(
                 )
                 when (envelope.optString("category")) {
                     "agent_event" -> {
-                        com.oms.client.OmsApplication.instance?.cockpitCoordinator?.onRemoteAgentSessionEvent(payload)
+                        if (payload.optString("eventType") == "chief.proactive_card") {
+                            com.oms.client.OmsApplication.instance?.cockpitCoordinator?.onIncomingProactiveCard(payload)
+                        } else {
+                            com.oms.client.OmsApplication.instance?.cockpitCoordinator?.onRemoteAgentSessionEvent(payload)
+                        }
                     }
                 }
             }
@@ -3844,6 +3848,11 @@ class OmsTransportClient(
                     "calendar.list" -> CalendarExecutor.listEvents(context, params)
                     "calendar.insert" -> CalendarExecutor.insertEvent(context, params)
                     "calendar.delete" -> CalendarExecutor.deleteEvent(context, params)
+                    "chief.proactive_push" -> {
+                        val accepted = com.oms.client.OmsApplication.instance?.cockpitCoordinator
+                            ?.onIncomingProactiveCard(params) ?: false
+                        JSONObject().put("ok", true).put("accepted", accepted)
+                    }
                     "notify.send" -> {
                         val res = NotificationExecutor.sendNotification(context, params)
                         val notifyTag = params.optString("intentTag", "default_inbox").ifBlank { "default_inbox" }

@@ -843,12 +843,17 @@ fun LiveVoiceAndGlassModal(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (micGranted) {
             val capsule = OmsApplication.instance?.edgeStore?.loadContextCapsule()
+            val proactiveCtx = coordinator.consumeLiveVoiceInitialContext()
+            val mergedCtx = listOfNotNull(
+                proactiveCtx?.let { "【用户刚从随身秘书卡片切入语音，优先围绕此话题展开】\n$it" },
+                capsule?.nowSummary?.takeIf { it.isNotBlank() }
+            ).joinToString("\n\n")
             coordinator.liveVoiceController.start(
                 RealtimeSessionOptions(
                     mode = currentSelectedMode,
                     englishOnlyFluencyMode = currentEnglishOnly,
                     voiceName = currentActiveVoiceId,
-                    extraContextSummary = capsule?.nowSummary.orEmpty()
+                    extraContextSummary = mergedCtx
                 )
             )
         }
@@ -865,12 +870,17 @@ fun LiveVoiceAndGlassModal(
         }
         if (allGranted) {
             val capsule = OmsApplication.instance?.edgeStore?.loadContextCapsule()
+            val proactiveCtx = coordinator.consumeLiveVoiceInitialContext()
+            val mergedCtx = listOfNotNull(
+                proactiveCtx?.let { "【用户刚从随身秘书卡片切入语音，优先围绕此话题展开】\n$it" },
+                capsule?.nowSummary?.takeIf { it.isNotBlank() }
+            ).joinToString("\n\n")
             coordinator.liveVoiceController.start(
                 RealtimeSessionOptions(
                     mode = selectedMode,
                     englishOnlyFluencyMode = englishOnly,
                     voiceName = activeVoicePreset.id,
-                    extraContextSummary = capsule?.nowSummary.orEmpty()
+                    extraContextSummary = mergedCtx
                 )
             )
         } else {

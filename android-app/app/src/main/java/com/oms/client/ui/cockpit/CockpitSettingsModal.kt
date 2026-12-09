@@ -1,5 +1,6 @@
 package com.oms.client.ui.cockpit
 
+import android.app.TimePickerDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -68,6 +69,7 @@ import com.oms.client.cockpit.AgentProjectBinding
 import com.oms.client.cockpit.AgentRoutingPolicy
 import com.oms.client.cockpit.AgentTaskCategory
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
+import com.oms.client.cockpit.ProactiveQuietHours
 import com.oms.client.cockpit.QuotaFallbackMode
 import com.oms.client.otp.OtpMatch
 import com.oms.client.transport.OtaUiState
@@ -101,6 +103,7 @@ enum class SettingsStudioTab {
     APPEARANCE,
     PROXY_TUNNEL,
     AI_MODELS,
+    PROACTIVE_CHIEF,
     SYSTEM_PAIRING
 }
 
@@ -152,13 +155,14 @@ fun CockpitSettingsModal(
             }
         }
 
-        // Smooth 4-Tab Sliding Segmented Bar
+        // Smooth 5-Tab Sliding Segmented Bar
         OmsSlidingSegmentedBar(
             items = listOf(
-                OmsSegmentItem(SettingsStudioTab.APPEARANCE, "外观主题"),
-                OmsSegmentItem(SettingsStudioTab.PROXY_TUNNEL, "智能隧道"),
-                OmsSegmentItem(SettingsStudioTab.AI_MODELS, "模型矩阵"),
-                OmsSegmentItem(SettingsStudioTab.SYSTEM_PAIRING, "设备权限")
+                OmsSegmentItem(SettingsStudioTab.APPEARANCE, "外观"),
+                OmsSegmentItem(SettingsStudioTab.PROXY_TUNNEL, "隧道"),
+                OmsSegmentItem(SettingsStudioTab.AI_MODELS, "模型"),
+                OmsSegmentItem(SettingsStudioTab.PROACTIVE_CHIEF, "参谋"),
+                OmsSegmentItem(SettingsStudioTab.SYSTEM_PAIRING, "设备")
             ),
             selected = activeTab,
             onSelect = { activeTab = it },
@@ -173,6 +177,7 @@ fun CockpitSettingsModal(
                 SettingsStudioTab.APPEARANCE -> AppearanceThemeStudioPane(coordinator)
                 SettingsStudioTab.PROXY_TUNNEL -> ProxyTunnelSettingsPane(coordinator)
                 SettingsStudioTab.AI_MODELS -> AiModelMatrixSettingsPane(coordinator)
+                SettingsStudioTab.PROACTIVE_CHIEF -> ProactiveChiefSettingsPane(coordinator)
                 SettingsStudioTab.SYSTEM_PAIRING -> DeviceAndPermissionsPane(coordinator)
             }
         }
@@ -1718,5 +1723,393 @@ private fun SettingSwitchRow(
             Text(subtitle, color = palette.textTertiary, fontSize = 11.5.sp, lineHeight = 16.5.sp)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+// =============================================================================
+// Pane: Proactive Chief-of-Staff Reminder & Quiet-Hours Studio
+// =============================================================================
+@Composable
+private fun ProactiveChiefSettingsPane(coordinator: CockpitRuntimeCoordinator) {
+    val context = LocalContext.current
+    val palette = OmsTheme.colors
+    val config by coordinator.proactiveConfigFlow.collectAsState()
+    val driveInfo by coordinator.proactiveDriveInfoFlow.collectAsState()
+    val isSyncing by coordinator.isSyncingProactiveConfigFlow.collectAsState()
+    val activeTier by (OmsApplication.instance?.transportClient?.activeTierFlow?.collectAsState()
+        ?: remember { mutableStateOf("DISCONNECTED") })
+    val macConnected = activeTier != "DISCONNECTED"
+
+    LaunchedEffect(macConnected) {
+        if (macConnected) {
+            coordinator.refreshProactiveConfig()
+        }
+    }
+
+    fun pickTime(currentHhMm: String, fallbackH: Int, fallbackM: Int, onPicked: (String) -> Unit) {
+        val (h, m) = ProactiveQuietHours.parseHhMm(currentHhMm, fallbackH, fallbackM)
+        TimePickerDialog(
+            context,
+            { _, chosenH, chosenM ->
+                onPicked(ProactiveQuietHours.formatHhMm(chosenH, chosenM))
+            },
+            h,
+            m,
+            true
+        ).show()
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // 1. Master Switch & Sync Status
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(
+                            imageVector = OmsIcons.Sparkles,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text("主动参谋总控", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (isSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.8.dp,
+                                color = palette.accent
+                            )
+                        }
+                        Text(
+                            text = if (macConnected) "已同步 Mac" else "离线暂存",
+                            color = if (macConnected) Color(0xFF10B981) else palette.warning,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                SettingSwitchRow(
+                    title = "开启主动参谋提醒",
+                    subtitle = "所有主动提醒统一送入置顶「随身秘书」对话流，可随时按项微调或暂停",
+                    checked = config.enabled,
+                    onCheckedChange = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(enabled = on))
+                    }
+                )
+            }
+        }
+
+        // 2. Mail Proactive Alerts & Morning/Evening Digests
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Text("邮件主动摘要", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingSwitchRow(
+                    title = "紧急/需回复邮件实时提醒",
+                    subtitle = "同步到重要或需回复的新邮件时立即推送摘要与一键起草回复",
+                    checked = config.mailRealtimeEnabled,
+                    onCheckedChange = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(mailRealtimeEnabled = on))
+                    }
+                )
+                ProactiveTimeToggleRow(
+                    title = "早间邮箱摘要",
+                    subtitle = "汇总未单独打扰的待办与高价值资讯邮件",
+                    enabled = config.mailMorningEnabled,
+                    timeText = config.mailMorningTime,
+                    onToggle = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(mailMorningEnabled = on))
+                    },
+                    onPickTime = {
+                        pickTime(config.mailMorningTime, 8, 30) { t ->
+                            coordinator.updateProactiveConfig(config.copy(mailMorningTime = t))
+                        }
+                    }
+                )
+                ProactiveTimeToggleRow(
+                    title = "晚间邮箱盘点",
+                    subtitle = "不想晚上被打扰时可直接关闭此项或改早时间",
+                    enabled = config.mailEveningEnabled,
+                    timeText = config.mailEveningTime,
+                    onToggle = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(mailEveningEnabled = on))
+                    },
+                    onPickTime = {
+                        pickTime(config.mailEveningTime, 20, 0) { t ->
+                            coordinator.updateProactiveConfig(config.copy(mailEveningTime = t))
+                        }
+                    }
+                )
+            }
+        }
+
+        // 3. Schedule Pre-Meeting Preparation Prompts
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Text("日程会前沟通", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingSwitchRow(
+                    title = "会前主动询问准备材料",
+                    subtitle = "结合钉钉日程、关联邮件和知识库提前问你是否需要准备提纲或深研材料",
+                    checked = config.meetingPrepEnabled,
+                    onCheckedChange = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(meetingPrepEnabled = on))
+                    }
+                )
+                if (config.meetingPrepEnabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("会前提醒提前量", color = palette.textSecondary, fontSize = 13.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(30, 60, 90, 120).forEach { mins ->
+                                val selected = config.meetingLeadMinutes == mins
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) palette.accent else palette.subtleSurface)
+                                        .border(
+                                            1.dp,
+                                            if (selected) palette.accent else palette.hairline,
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .omsBounceClick {
+                                            coordinator.vibrateTick()
+                                            coordinator.updateProactiveConfig(config.copy(meetingLeadMinutes = mins))
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "${mins}分",
+                                        color = if (selected) Color.White else palette.textSecondary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    ProactiveTimeToggleRow(
+                        title = "次日早会前一晚提醒",
+                        subtitle = "次日 ${config.earlyMeetingHourThreshold}:00 前的会议提前一晚确认是否备会",
+                        enabled = config.eveMeetingEnabled,
+                        timeText = config.eveMeetingTime,
+                        onToggle = { on ->
+                            coordinator.vibrateTick()
+                            coordinator.updateProactiveConfig(config.copy(eveMeetingEnabled = on))
+                        },
+                        onPickTime = {
+                            pickTime(config.eveMeetingTime, 20, 30) { t ->
+                                coordinator.updateProactiveConfig(config.copy(eveMeetingTime = t))
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // 4. Google Drive Daily Knowledge Radar
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Text("Google Drive 每日知识推送", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                ProactiveTimeToggleRow(
+                    title = "每日主动推送论文与调研",
+                    subtitle = "优先汇总 24h 新增内容，无新增则从存量专题去重挑 1 篇精读",
+                    enabled = config.driveDailyEnabled,
+                    timeText = config.driveDailyTime,
+                    onToggle = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(driveDailyEnabled = on))
+                    },
+                    onPickTime = {
+                        pickTime(config.driveDailyTime, 9, 0) { t ->
+                            coordinator.updateProactiveConfig(config.copy(driveDailyTime = t))
+                        }
+                    }
+                )
+                if (driveInfo.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = driveInfo,
+                        color = palette.textTertiary,
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+        }
+
+        // 5. Quiet Hours
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Text("夜间免打扰静默时段", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "静默时段内的主动消息仍会安静写入「随身秘书」对话流，但通知无声不震动",
+                    color = palette.textTertiary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ProactiveTimeChip(
+                        label = "开始 ${config.quietStart}",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            pickTime(config.quietStart, 22, 30) { t ->
+                                coordinator.updateProactiveConfig(config.copy(quietStart = t))
+                            }
+                        }
+                    )
+                    Text("至", color = palette.textTertiary, fontSize = 12.5.sp)
+                    ProactiveTimeChip(
+                        label = "结束 ${config.quietEnd}",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            pickTime(config.quietEnd, 7, 30) { t ->
+                                coordinator.updateProactiveConfig(config.copy(quietEnd = t))
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // 6. One-Tap Live Test Push
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Text("即时体验与测试", color = palette.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "立即让 Mac 向「随身秘书」推送一条测试卡片，验证通知与交互按钮",
+                    color = palette.textTertiary,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OmsSecondaryButton(
+                        label = "测 Drive",
+                        height = 34.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            coordinator.vibrateTick()
+                            coordinator.triggerProactiveTestCard("drive")
+                        }
+                    )
+                    OmsSecondaryButton(
+                        label = "测日程",
+                        height = 34.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            coordinator.vibrateTick()
+                            coordinator.triggerProactiveTestCard("meeting")
+                        }
+                    )
+                    OmsSecondaryButton(
+                        label = "测邮件",
+                        height = 34.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            coordinator.vibrateTick()
+                            coordinator.triggerProactiveTestCard("mail")
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProactiveTimeToggleRow(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    timeText: String,
+    onToggle: (Boolean) -> Unit,
+    onPickTime: () -> Unit
+) {
+    val palette = OmsTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, color = palette.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = palette.textTertiary, fontSize = 11.5.sp, lineHeight = 16.sp)
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (enabled) palette.subtleSurface else palette.canvas)
+                    .border(1.dp, palette.hairline, RoundedCornerShape(8.dp))
+                    .omsBounceClick(onClick = onPickTime)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = timeText,
+                    color = if (enabled) palette.accent else palette.textTertiary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Switch(checked = enabled, onCheckedChange = onToggle)
+        }
+    }
+}
+
+@Composable
+private fun ProactiveTimeChip(
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = OmsTheme.colors
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.subtleSurface)
+            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+            .omsBounceClick(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = palette.accent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold
+        )
     }
 }

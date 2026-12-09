@@ -165,6 +165,7 @@ object NotificationExecutor {
     const val CHANNEL_URGENT = "oms_urgent_alert"
     const val ACTION_STOP_TTS = "com.oms.client.ACTION_STOP_TTS"
     const val EXTRA_STOP_TTS = "stop_tts_on_open"
+    const val EXTRA_OPEN_THREAD_ID = "open_thread_id"
 
     private data class PendingSpeech(
         val gen: Int,
@@ -564,6 +565,38 @@ object NotificationExecutor {
         }
     }
 
+    fun showProactiveSecretaryNotification(
+        context: Context,
+        title: String,
+        body: String,
+        threadId: String,
+        silent: Boolean = false
+    ) {
+        ensureChannelsAndTts(context)
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notificationId = ((title.hashCode() * 31 + body.hashCode()) and 0x0FFFFFFF)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(EXTRA_OPEN_THREAD_ID, threadId)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            notificationId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = NotificationCompat.Builder(context, CHANNEL_STANDARD)
+            .setSmallIcon(R.drawable.ic_stat_oms)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setSilent(silent)
+            .setPriority(if (silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
+        runCatching { nm.notify(notificationId, builder.build()) }
+    }
+
     fun sendNotification(context: Context, params: JSONObject): JSONObject {
         ensureChannelsAndTts(context)
         val title = params.optString("title", "Mac AI 提醒")
@@ -582,6 +615,10 @@ object NotificationExecutor {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 if (ttsSpeak) {
                     putExtra(EXTRA_STOP_TTS, true)
+                }
+                val targetThreadId = params.optString("openThreadId", "").trim()
+                if (targetThreadId.isNotBlank()) {
+                    putExtra(EXTRA_OPEN_THREAD_ID, targetThreadId)
                 }
             }
             val pi = PendingIntent.getActivity(

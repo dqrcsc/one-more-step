@@ -295,6 +295,26 @@ object AssistantToolCatalog {
             )
         ),
         AssistantToolSpec(
+            name = "chief_drive_radar",
+            description = "读取用户 Google Drive 调研目录（如小君协作/论文雷达/专题论文索引）生成今日新增速览或下一篇未读存量精读推荐。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "next" to boolProp("当用户说“换一篇/下一篇”时传 true，跳过 24h 新增直接挑选下一篇未推送的存量专题"),
+                    "dryRun" to boolProp("仅预览不写入已推送记录，默认 false")
+                )
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_drive_search",
+            description = "按关键词检索用户 Google Drive 调研目录中的论文索引、每日简报和研究笔记。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "query" to stringProp("主题、论文名或关键词（留空则返回目录概览）"),
+                    "limit" to intProp("返回条数上限，默认 6")
+                )
+            )
+        ),
+        AssistantToolSpec(
             name = "chief_daily_brief",
             description = "一键生成随身总管综合简报：合并今日钉钉会议、重点邮件、待办与今日 HuggingFace 热门新模型。",
             parametersSchema = objSchema(

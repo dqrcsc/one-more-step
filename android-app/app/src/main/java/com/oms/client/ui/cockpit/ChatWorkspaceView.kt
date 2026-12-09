@@ -683,7 +683,8 @@ fun ChatWorkspaceView(
                                 onOpenAgentSessionInHub = { sess ->
                                     coordinator.selectAndLoadAgentSession(sess)
                                     onSwitchTab(CockpitTab.MISSION_HUB)
-                                }
+                                },
+                                onOpenLiveVoice = onOpenLiveVoice
                             )
                         }
 
@@ -1720,7 +1721,8 @@ private fun ChatMessageTurn(
     onRegenerate: () -> Unit,
     onEscalateToMacAgent: () -> Unit,
     onOpenWebAppHub: (url: String?, title: String?) -> Unit = { _, _ -> },
-    onOpenAgentSessionInHub: (com.oms.client.cockpit.RemoteAgentSessionUi) -> Unit = {}
+    onOpenAgentSessionInHub: (com.oms.client.cockpit.RemoteAgentSessionUi) -> Unit = {},
+    onOpenLiveVoice: (glassCameraMode: Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = OmsTheme.colors
@@ -1922,14 +1924,15 @@ private fun ChatMessageTurn(
                     }
                 }
 
-                // Inline Chief-of-Staff Rich Cards (Remote Mac Codex/Antigravity Live Card, Checkable Todo, Watchdog, Video/Song Studio)
+                // Inline Chief-of-Staff Rich Cards (Proactive Secretary Cards, Remote Mac Codex/Antigravity Live Card, Checkable Todo, Watchdog, Video/Song Studio)
                 msg.richCards.forEach { rc ->
                     InlineAssistantRichCardView(
                         threadId = msg.threadId,
                         messageId = msg.messageId,
                         card = rc,
                         coordinator = coordinator,
-                        onOpenInMissionHub = onOpenAgentSessionInHub
+                        onOpenInMissionHub = onOpenAgentSessionInHub,
+                        onLaunchLiveVoice = { onOpenLiveVoice(false) }
                     )
                 }
 

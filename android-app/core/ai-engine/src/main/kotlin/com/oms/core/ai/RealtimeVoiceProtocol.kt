@@ -627,6 +627,22 @@ class RealtimeVoiceSessionEngine(
                 )
             ),
             VoiceToolSpec(
+                name = "chief_drive_radar",
+                description = "Get today's Google Drive research radar push (new papers, news, open-source investigations in the last 24h, or pick the next unseen evergreen topic).",
+                properties = mapOf(
+                    "next" to ("boolean" to "Set true when the user asks to pick another/next unseen item from Google Drive"),
+                    "dryRun" to ("boolean" to "Preview without mutating pushed history")
+                )
+            ),
+            VoiceToolSpec(
+                name = "chief_drive_search",
+                description = "Search papers, daily radar digests, and research notes stored in the user's Google Drive collaboration folders.",
+                properties = mapOf(
+                    "query" to ("string" to "Topic, paper title, or keyword to search in Google Drive"),
+                    "limit" to ("integer" to "Max results to return, default 6")
+                )
+            ),
+            VoiceToolSpec(
                 name = "chief_daily_brief",
                 description = "Generate a concise one-shot executive briefing combining today's DingTalk schedule, urgent emails, pending todos, and top HuggingFace trending models.",
                 properties = mapOf(
@@ -686,6 +702,8 @@ class RealtimeVoiceSessionEngine(
             "chief_check_schedule" -> "正在查询钉钉日程与待办…"
             "chief_prepare_meeting" -> "正在联动钉钉、邮箱与知识库备会…"
             "chief_hf_radar" -> "正在获取 HuggingFace 热门新模型…"
+            "chief_drive_radar" -> "正在翻阅 Google Drive 调研与论文雷达…"
+            "chief_drive_search" -> "正在检索 Google Drive 里的论文与笔记…"
             "chief_daily_brief" -> "正在汇总今日日程、邮件与模型雷达…"
             "chief_dispatch_task" -> "正在派单给 Mac 后台智能体…"
             else -> "正在联动随身秘书工具…"
@@ -716,13 +734,15 @@ class RealtimeVoiceSessionEngine(
                 }
                 if (options.enableChiefTools) {
                     if (options.englishOnlyFluencyMode) {
-                        appendLine("You are also connected to the user's Mac Chief-of-Staff hub with live tools: `chief_check_mail` (email inbox), `chief_mail_action` (draft/archive/send mail — NEVER pass confirmed=true on send_draft without explicit verbal confirmation), `chief_check_schedule` (DingTalk meetings & todos), `chief_prepare_meeting` (meeting prep brief & deepPrep dispatch), `chief_hf_radar` (daily trending HuggingFace AI models), `chief_daily_brief` (combined executive brief), and `chief_dispatch_task` (delegate heavy work to Mac Agent). Invoke these immediately when relevant and summarize results naturally like a phone call.")
+                        appendLine("You are also connected to the user's Mac Chief-of-Staff hub with live tools: `chief_check_mail` (email inbox), `chief_mail_action` (draft/archive/send mail — NEVER pass confirmed=true on send_draft without explicit verbal confirmation), `chief_check_schedule` (DingTalk meetings & todos), `chief_prepare_meeting` (meeting prep brief & deepPrep dispatch), `chief_hf_radar` (daily trending HuggingFace AI models), `chief_drive_radar` (daily Google Drive research/paper digest), `chief_drive_search` (search papers & research notes in Google Drive), `chief_daily_brief` (combined executive brief), and `chief_dispatch_task` (delegate heavy work to Mac Agent). Invoke these immediately when relevant and summarize results naturally like a phone call.")
                     } else {
                         appendLine("\n【随身首席秘书实时工具（已直连家里 Mac，随时可调）】：")
                         appendLine("- 问邮箱有没有要关注的/重要邮件/待发草稿 → 立即调用 `chief_check_mail`。")
                         appendLine("- 问钉钉今天/明天/本周日程、下场会议或待办 → 立即调用 `chief_check_schedule`。")
                         appendLine("- 问某个会议需要提前准备什么、或让你「帮我准备好」 → 立即调用 `chief_prepare_meeting`（若需深度写文档或调研，设 `deepPrep=true`）。")
                         appendLine("- 问 HuggingFace 今天有什么热门/流行/值得关注的新模型 → 立即调用 `chief_hf_radar`。")
+                        appendLine("- 问 Google Drive 里今天有什么新论文/调研/推荐精读，或要求“换一篇” → 立即调用 `chief_drive_radar`（换一篇传 `next=true`）。")
+                        appendLine("- 问 Google Drive 里某个主题/论文/开源项目调研写了什么 → 立即调用 `chief_drive_search`。")
                         appendLine("- 问今天整体安排/来个早报或总览 → 立即调用 `chief_daily_brief`。")
                         appendLine("- 要求回复邮件 → 先调 `chief_mail_action(action=\"draft_reply\")` 起草并口头复述要点；**未经用户明确口头确认「确认发送」，严禁调用 `send_draft(confirmed=true)`**！")
                         appendLine("- 涉及写代码、写长文、深度调研等重活 → 立即调用 `chief_dispatch_task` 派给家里 Mac 后台执行，并简洁告知已开始。")

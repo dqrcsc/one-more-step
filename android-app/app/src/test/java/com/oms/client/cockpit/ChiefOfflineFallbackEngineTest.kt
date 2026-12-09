@@ -90,6 +90,19 @@ class ChiefOfflineFallbackEngineTest {
                         )
                         .put("dueTodayTodos", JSONArray().put(JSONObject().put("title", "准备 PPT")))
                 )
+                .put(
+                    "drive",
+                    JSONObject()
+                        .put("ok", true)
+                        .put("totalDocs", 5)
+                        .put("totalIndexPapers", 23)
+                        .put(
+                            "recentTitles",
+                            JSONArray()
+                                .put("论文雷达: arXiv 每日论文雷达 2026-12-08")
+                                .put("RSI 文献索引: 达尔文哥德尔机")
+                        )
+                )
             engine.saveCloudSnapshot(cloudSnap)
             val loaded = engine.loadSnapshot()
             assertNotNull(loaded)
@@ -123,6 +136,10 @@ class ChiefOfflineFallbackEngineTest {
             val writeRes = engine.buildOfflineResponse("chief_mail_action", mapOf("action" to "send_draft"), loaded)
             assertFalse(writeRes.optBoolean("ok"))
             assertTrue(writeRes.optString("spokenSummary").contains("休眠"))
+
+            val driveRes = engine.buildOfflineResponse("chief_drive_search", mapOf("query" to "达尔文"), loaded)
+            assertTrue(driveRes.optBoolean("ok"))
+            assertTrue(driveRes.optString("spokenSummary").contains("达尔文哥德尔机"))
         } finally {
             tmpDir.deleteRecursively()
         }

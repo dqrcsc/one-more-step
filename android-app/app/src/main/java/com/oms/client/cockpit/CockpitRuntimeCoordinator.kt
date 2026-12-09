@@ -295,7 +295,24 @@ class CockpitRuntimeCoordinator(
     val aiServices = CockpitAiServices({ proxyManager.getOrCreateOkHttpClient() }, llmEngine)
     val assistantAgentLoop = AssistantAgentLoop({ proxyManager.getOrCreateOkHttpClient() }, llmEngine, maxSteps = 6)
     val assistantWatchdog = AssistantWatchdogEngine(SharedPreferencesWatchStore(appContext))
+    val proactiveDedupeStore = SharedPreferencesProactiveDedupeStore(appContext)
+    val proactiveConfigStore = ProactiveConfigStore(appContext)
     val botanicalAnalyzer = BotanicalGlassAnalyzer(llmEngine)
+
+    private val _pendingOpenThreadIdFlow = MutableStateFlow<String?>(null)
+    val pendingOpenThreadIdFlow: StateFlow<String?> = _pendingOpenThreadIdFlow
+
+    private val _liveVoiceInitialContextFlow = MutableStateFlow<String?>(null)
+    val liveVoiceInitialContextFlow: StateFlow<String?> = _liveVoiceInitialContextFlow
+
+    private val _proactiveConfigFlow = MutableStateFlow(proactiveConfigStore.load())
+    val proactiveConfigFlow: StateFlow<ProactiveChiefConfigUi> = _proactiveConfigFlow
+
+    private val _proactiveDriveInfoFlow = MutableStateFlow("")
+    val proactiveDriveInfoFlow: StateFlow<String> = _proactiveDriveInfoFlow
+
+    private val _isSyncingProactiveConfigFlow = MutableStateFlow(false)
+    val isSyncingProactiveConfigFlow: StateFlow<Boolean> = _isSyncingProactiveConfigFlow
 
     private val _streamingFlow = MutableStateFlow(StreamingTurnState())
     val streamingFlow: StateFlow<StreamingTurnState> = _streamingFlow
@@ -514,6 +531,7 @@ class CockpitRuntimeCoordinator(
                 refreshAgentSessions()
                 refreshChisuArticles()
                 refreshSecretaryBrief()
+                refreshProactiveConfig()
             }
         }
     }
@@ -678,12 +696,13 @@ class CockpitRuntimeCoordinator(
         val devPrompt = buildString {
             append(baseDevPrompt)
             append("\n\n【v4.5 首席随身秘书（Chief-of-Staff 主 Agent）端/Mac 分流与多步工具准则】：")
-            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖：**随身总管实况工具（邮箱 `chief_check_mail`/`chief_mail_action`、钉钉日程待办 `chief_check_schedule`、自动联动备会 `chief_prepare_meeting`、HuggingFace 每日热门模型雷达 `chief_hf_radar`、一键综合简报 `chief_daily_brief`）**、日程/待办/知识库只读检索、手机应用与导航、**可配置 Mac 多智能体调度（`mac_agent_dispatch`、`routing_policy_manage`、`mac_agent_inspect_diff`）**、以及 **AI 多镜头影视工坊与音乐制作工坊（`studio_plan_video`、`studio_plan_song`）**。")
+            append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖：**随身总管实况工具（邮箱 `chief_check_mail`/`chief_mail_action`、钉钉日程待办 `chief_check_schedule`、自动联动备会 `chief_prepare_meeting`、HuggingFace 每日热门模型雷达 `chief_hf_radar`、Google Drive 论文与调研雷达/检索 `chief_drive_radar`/`chief_drive_search`、一键综合简报 `chief_daily_brief`）**、日程/待办/知识库只读检索、手机应用与导航、**可配置 Mac 多智能体调度（`mac_agent_dispatch`、`routing_policy_manage`、`mac_agent_inspect_diff`）**、以及 **AI 多镜头影视工坊与音乐制作工坊（`studio_plan_video`、`studio_plan_song`）**。")
             append("\n- 【首席秘书优先直连工具】：")
             append("\n  · 问邮箱有没有需要关注的/重要邮件 → 立即调用 `chief_check_mail`；要求回复邮件先调用 `chief_mail_action(action=\"draft_reply\")` 给用户确认草稿，**绝不在用户明确确认前调用 `send_draft(confirmed=true)`**。")
             append("\n  · 问钉钉会议日程或钉钉待办 → 立即调用 `chief_check_schedule`。")
             append("\n  · 问会议需要提前准备什么或「帮我准备好」 → 立即调用 `chief_prepare_meeting`（如需深度调研或长文稿可置 `deepPrep=true`）。")
             append("\n  · 问 HuggingFace 今天有哪些流行/最新/值得关注的模型 → 立即调用 `chief_hf_radar`。")
+            append("\n  · 问 Google Drive 里的论文雷达/调研今日推荐、或要求「换一篇」 → 立即调用 `chief_drive_radar`（换一篇传 `next=true`）；搜索 Drive 里的论文/笔记 → 立即调用 `chief_drive_search`。")
             append("\n  · 问今天整体安排/早晚报 → 立即调用 `chief_daily_brief`。")
             append("\n- 【端侧直解 vs Mac 派单边界（支持隐式意图识别，无需用户显式说“让电脑/让 Antigravity”）】：")
             append("\n  1. 留在手机端直接完成：日常问答/深度思考/联网搜索/文案或思路草稿、手机原生操作（日历/闹钟/待办/打开App/导航/打电话）、只读检索知识库或尺素（`vault_and_chisu_search`）、轻量查看 Mac 项目/Diff 或锁屏唤醒（`mac_list_workspaces` / `mac_agent_inspect_diff` / `mac_device_control`）。")
@@ -946,6 +965,19 @@ class CockpitRuntimeCoordinator(
                             statusHint = "✓ ${evt.badge}"
                         )
                     }
+                    is AssistantLoopEvent.StreamRetryReset -> {
+                        textBuf.clear()
+                        if (evt.clearReasoning) reasonBuf.clear()
+                        firstTokenVibrated = false
+                        lastUiFlushMs = 0L
+                        _streamingFlow.value = _streamingFlow.value.copy(
+                            threadId = threadId,
+                            messageId = assistantMsgId,
+                            toolBadges = liveBadges.toList(),
+                            startedAtMs = startedMs,
+                            statusHint = evt.hint
+                        )
+                    }
                     is AssistantLoopEvent.ReasoningDelta -> {
                         reasonBuf.append(evt.text)
                         if (now - lastUiFlushMs >= 24L) {
@@ -998,8 +1030,8 @@ class CockpitRuntimeCoordinator(
         } catch (ce: CancellationException) {
             throw ce
         } catch (loopErr: Throwable) {
-            if (textBuf.isNotEmpty()) throw loopErr
-            // Fallback to single-pass streaming if custom proxy endpoint rejected native tools schema
+            if (textBuf.length >= 32) throw loopErr
+            // Fallback to single-pass streaming if custom proxy endpoint rejected native tools schema or stream failed early
             val fallback = streamSinglePassWithRetry(
                 threadId = threadId,
                 assistantMsgId = assistantMsgId,
@@ -1786,6 +1818,9 @@ class CockpitRuntimeCoordinator(
             "chief_check_schedule",
             "chief_prepare_meeting",
             "chief_hf_radar",
+            "chief_drive_radar",
+            "chief_drive_search",
+            "chief_proactive_dismiss",
             "chief_daily_brief" -> {
                 val resObj = executeChiefToolOnMac(inv.name, args)
                 val ok = resObj.optBoolean("ok", false)
@@ -1795,6 +1830,9 @@ class CockpitRuntimeCoordinator(
                     "chief_check_schedule" -> if (ok) "已查询钉钉日程与待办" else "钉钉日程暂未连通"
                     "chief_prepare_meeting" -> if (ok) "已准备会议材料清单" else "会前准备暂未完成"
                     "chief_hf_radar" -> if (ok) "已拉取 HuggingFace 热门模型" else "模型雷达暂不可用"
+                    "chief_drive_radar" -> if (ok) "已获取 Google Drive 每日调研" else "Drive 雷达暂不可用"
+                    "chief_drive_search" -> if (ok) "已检索 Google Drive 论文与笔记" else "Drive 检索暂不可用"
+                    "chief_proactive_dismiss" -> if (ok) "已标记提醒状态" else "提醒状态更新失败"
                     "chief_daily_brief" -> if (ok) "已汇总今日随身总管简报" else "综合简报暂不可用"
                     else -> inv.name
                 }
@@ -3784,6 +3822,249 @@ class CockpitRuntimeCoordinator(
                 files = files
             )
         }
+
+    fun requestOpenThread(threadId: String) {
+        val clean = threadId.trim()
+        if (clean.isEmpty()) return
+        if (clean == ChatMemoryRepository.PROACTIVE_SECRETARY_THREAD_ID) {
+            chatRepo.ensureProactiveSecretaryThread()
+        }
+        chatRepo.selectThread(clean)
+        _pendingOpenThreadIdFlow.value = clean
+    }
+
+    fun consumePendingOpenThread() {
+        _pendingOpenThreadIdFlow.value = null
+    }
+
+    fun openProactiveSecretaryDesk(): String {
+        val thr = chatRepo.ensureProactiveSecretaryThread()
+        chatRepo.selectThread(thr.threadId)
+        return thr.threadId
+    }
+
+    fun consumeLiveVoiceInitialContext(): String? {
+        val v = _liveVoiceInitialContextFlow.value
+        _liveVoiceInitialContextFlow.value = null
+        return v
+    }
+
+    fun setLiveVoiceInitialContext(contextPrompt: String) {
+        _liveVoiceInitialContextFlow.value = contextPrompt.trim().take(600).ifBlank { null }
+    }
+
+    fun refreshProactiveConfig() {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") return@launch
+            _isSyncingProactiveConfigFlow.value = true
+            try {
+                // If user edited settings while offline, push local changes to Mac first
+                if (proactiveConfigStore.isPendingSync()) {
+                    val localCfg = _proactiveConfigFlow.value
+                    val pushResp = runCatching {
+                        transportClient.callHostRpc(
+                            "chief.proactive.update_config",
+                            JSONObject().put("config", localCfg.toJson()),
+                            10_000L
+                        )
+                    }.getOrNull()
+                    if (pushResp?.optBoolean("ok", false) == true) {
+                        proactiveConfigStore.markSynced()
+                    }
+                }
+                val resp = runCatching {
+                    transportClient.callHostRpc("chief.proactive.get_config", JSONObject(), 10_000L)
+                }.getOrNull()
+                if (resp?.optBoolean("ok", false) == true) {
+                    val remoteCfg = ProactiveChiefConfigUi.fromJson(resp.optJSONObject("config"))
+                    _proactiveConfigFlow.value = remoteCfg
+                    proactiveConfigStore.save(remoteCfg, pendingSync = false)
+                    val driveSummary = resp.optJSONObject("status")?.optJSONObject("driveSummary")
+                    if (driveSummary != null) {
+                        val ok = driveSummary.optBoolean("ok", false)
+                        val docs = driveSummary.optInt("totalDocs", 0)
+                        val papers = driveSummary.optInt("totalIndexPapers", 0)
+                        val roots = driveSummary.optJSONArray("rootPaths")
+                        val rootName = roots?.optString(0, "")?.substringAfterLast('/').orEmpty()
+                        _proactiveDriveInfoFlow.value = if (ok) {
+                            "已挂载「${rootName.ifBlank { "Google Drive" }}」· $docs 份文档 / $papers 篇索引论文"
+                        } else {
+                            "未检测到 Mac 本地 Google Drive 同步目录"
+                        }
+                    }
+                }
+            } finally {
+                _isSyncingProactiveConfigFlow.value = false
+            }
+        }
+    }
+
+    fun updateProactiveConfig(updated: ProactiveChiefConfigUi) {
+        _proactiveConfigFlow.value = updated
+        val macOnline = transportClient.activeTierFlow.value != "DISCONNECTED"
+        proactiveConfigStore.save(updated, pendingSync = !macOnline)
+        if (!macOnline) {
+            com.oms.client.ui.theme.OmsFeedbackController.show(
+                "已保存本地设置，连上 Mac 后自动同步",
+                com.oms.client.ui.theme.OmsToastKind.INFO
+            )
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            _isSyncingProactiveConfigFlow.value = true
+            try {
+                val resp = runCatching {
+                    transportClient.callHostRpc(
+                        "chief.proactive.update_config",
+                        JSONObject().put("config", updated.toJson()),
+                        10_000L
+                    )
+                }.getOrNull()
+                if (resp?.optBoolean("ok", false) == true) {
+                    val confirmed = ProactiveChiefConfigUi.fromJson(resp.optJSONObject("config"))
+                    _proactiveConfigFlow.value = confirmed
+                    proactiveConfigStore.save(confirmed, pendingSync = false)
+                    withContext(Dispatchers.Main) {
+                        com.oms.client.ui.theme.OmsFeedbackController.show(
+                            "主动参谋设置已同步至 Mac",
+                            com.oms.client.ui.theme.OmsToastKind.SUCCESS
+                        )
+                    }
+                } else {
+                    proactiveConfigStore.save(updated, pendingSync = true)
+                    withContext(Dispatchers.Main) {
+                        com.oms.client.ui.theme.OmsFeedbackController.show(
+                            "Mac 暂未响应，设置将在重连后同步",
+                            com.oms.client.ui.theme.OmsToastKind.WARNING
+                        )
+                    }
+                }
+            } finally {
+                _isSyncingProactiveConfigFlow.value = false
+            }
+        }
+    }
+
+    fun triggerProactiveTestCard(kind: String) {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "Mac 当前未连接，无法触发实时测试推送",
+                        com.oms.client.ui.theme.OmsToastKind.WARNING
+                    )
+                }
+                return@launch
+            }
+            val resp = runCatching {
+                transportClient.callHostRpc(
+                    "chief.proactive.test",
+                    JSONObject().put("kind", kind),
+                    25_000L
+                )
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (resp?.optBoolean("ok", false) == true) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "已触发测试卡片，请查看「随身秘书」对话",
+                        com.oms.client.ui.theme.OmsToastKind.SUCCESS
+                    )
+                } else {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "测试推送触发失败，请确认 Mac daemon 已更新运行",
+                        com.oms.client.ui.theme.OmsToastKind.WARNING
+                    )
+                }
+            }
+        }
+    }
+
+    fun onIncomingProactiveCard(raw: JSONObject): Boolean {
+        val payload = ProactiveChiefParser.parsePayload(raw) ?: return false
+        if (!proactiveDedupeStore.markIfNew(payload.cardId)) {
+            return false
+        }
+        val thread = chatRepo.ensureProactiveSecretaryThread()
+        val richCard = payload.toRichCardModel()
+        val msg = ChatMessageModel(
+            messageId = "pro_${OmsFrameProtocol.generateUuidV7().takeLast(12)}",
+            threadId = thread.threadId,
+            role = "assistant",
+            content = payload.assistantMarkdown,
+            modelUsed = "Chief-of-Staff",
+            richCards = listOf(richCard),
+            status = "DONE",
+            syncedToMac = true,
+            createdAtMs = payload.createdAtMs
+        )
+        chatRepo.upsertMessage(msg, autoTitleFromFirstUserTurn = false)
+
+        val quietNow = payload.respectQuietHours &&
+            (payload.silentByHostQuietHours || ProactiveQuietHours.isQuietForConfig(_proactiveConfigFlow.value))
+        com.oms.client.capability.NotificationExecutor.showProactiveSecretaryNotification(
+            context = appContext,
+            title = payload.notificationTitle,
+            body = payload.notificationBody,
+            threadId = thread.threadId,
+            silent = quietNow
+        )
+        return true
+    }
+
+    fun executeProactiveCardAction(
+        threadId: String,
+        messageId: String,
+        card: AssistantRichCardModel,
+        action: ProactiveCardActionUi,
+        onLaunchLiveVoice: ((String) -> Unit)? = null
+    ) {
+        when (action.mode) {
+            "live_voice" -> {
+                val ctx = action.prompt.ifBlank { "${card.title}：${card.subtitle}" }
+                setLiveVoiceInitialContext(ctx)
+                onLaunchLiveVoice?.invoke(ctx)
+            }
+            "chief_tool" -> {
+                val updatedExtra = ProactiveChiefParser.withResolvedLabelInExtra(card.extra, action.resolvedLabel)
+                chatRepo.updateRichCardInMessage(
+                    threadId = threadId,
+                    messageId = messageId,
+                    cardId = card.cardId,
+                    newStatus = "RESOLVED",
+                    newExtra = updatedExtra
+                )
+                if (action.toolName.isNotBlank()) {
+                    scope.launch(Dispatchers.IO) {
+                        val argsMap = runCatching {
+                            val obj = JSONObject(action.toolArgsJson.ifBlank { "{}" })
+                            val out = LinkedHashMap<String, Any?>()
+                            val keys = obj.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                out[k] = obj.opt(k)
+                            }
+                            out
+                        }.getOrElse { emptyMap() }
+                        val resp = executeChiefToolOnMac(action.toolName, argsMap)
+                        val summary = resp.optString("spokenSummary", "").trim()
+                        if (summary.isNotBlank()) {
+                            withContext(Dispatchers.Main) {
+                                com.oms.client.ui.theme.OmsFeedbackController.show(
+                                    summary.take(70),
+                                    com.oms.client.ui.theme.OmsToastKind.SUCCESS
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            else -> {
+                val prompt = action.prompt.trim().ifBlank { action.label }
+                chatRepo.selectThread(threadId)
+                sendChatTurn(prompt)
+            }
+        }
+    }
 
     fun onRemoteAgentSessionEvent(params: JSONObject) {
         val backend = params.optString("backend", "codex")

@@ -69,6 +69,10 @@ class MainActivity : ComponentActivity() {
             OmsFeedbackController.show("系统闹钟需手动确认：$label", OmsToastKind.WARNING, durationMs = 3500L)
             intent?.removeExtra("alarm_label")
         }
+        intent?.getStringExtra(NotificationExecutor.EXTRA_OPEN_THREAD_ID)?.takeIf { it.isNotBlank() }?.let { tid ->
+            OmsApplication.instance?.cockpitCoordinator?.requestOpenThread(tid)
+            intent?.removeExtra(NotificationExecutor.EXTRA_OPEN_THREAD_ID)
+        }
 
         requestRuntimePermissionsIfNeeded()
         startForegroundCoreService()
@@ -104,6 +108,10 @@ class MainActivity : ComponentActivity() {
         intent.getStringExtra("alarm_label")?.takeIf { it.isNotBlank() }?.let { label ->
             OmsFeedbackController.show("系统闹钟需手动确认：$label", OmsToastKind.WARNING, durationMs = 3500L)
             intent.removeExtra("alarm_label")
+        }
+        intent.getStringExtra(NotificationExecutor.EXTRA_OPEN_THREAD_ID)?.takeIf { it.isNotBlank() }?.let { tid ->
+            OmsApplication.instance?.cockpitCoordinator?.requestOpenThread(tid)
+            intent.removeExtra(NotificationExecutor.EXTRA_OPEN_THREAD_ID)
         }
     }
 

@@ -598,7 +598,7 @@ class AiEngineUnitTest {
         assertTrue(instructions.contains("chief_hf_radar"))
         assertTrue(instructions.contains("confirmed=true"))
 
-        // 2. OpenAI Realtime mounts web_search + 7 Chief-of-Staff tools
+        // 2. OpenAI Realtime mounts web_search + 9 Chief-of-Staff tools (including Drive Radar/Search)
         val oaiPayload = RealtimeVoiceSessionEngine.buildOpenAiSessionUpdatePayload(
             instructions = instructions,
             voice = "marin",
@@ -607,7 +607,7 @@ class AiEngineUnitTest {
         )
         val oaiSess = oaiPayload["session"] as Map<*, *>
         val oaiTools = oaiSess["tools"] as List<*>
-        assertEquals(8, oaiTools.size)
+        assertEquals(10, oaiTools.size)
         val oaiNames = oaiTools.map { (it as Map<*, *>)["name"].toString() }.toSet()
         assertTrue("web_search" in oaiNames)
         assertTrue("chief_check_mail" in oaiNames)
@@ -615,10 +615,12 @@ class AiEngineUnitTest {
         assertTrue("chief_check_schedule" in oaiNames)
         assertTrue("chief_prepare_meeting" in oaiNames)
         assertTrue("chief_hf_radar" in oaiNames)
+        assertTrue("chief_drive_radar" in oaiNames)
+        assertTrue("chief_drive_search" in oaiNames)
         assertTrue("chief_daily_brief" in oaiNames)
         assertTrue("chief_dispatch_task" in oaiNames)
 
-        // 3. Gemini Live mounts googleSearch + functionDeclarations with 7 Chief-of-Staff tools & parses toolCall
+        // 3. Gemini Live mounts googleSearch + functionDeclarations with 9 Chief-of-Staff tools & parses toolCall
         val gemPayload = RealtimeVoiceSessionEngine.buildGeminiLiveSetupPayload(
             model = AiModelCatalog.GEMINI_LIVE,
             instructions = instructions,
@@ -629,7 +631,7 @@ class AiEngineUnitTest {
         val gemTools = gemSetup["tools"] as List<*>
         assertEquals(2, gemTools.size)
         val fnDeclList = (gemTools[1] as Map<*, *>)["functionDeclarations"] as List<*>
-        assertEquals(7, fnDeclList.size)
+        assertEquals(9, fnDeclList.size)
 
         val capturedGemCalls = mutableListOf<RealtimeVoiceSessionEngine.Companion.GeminiToolCallRequest>()
         RealtimeVoiceSessionEngine.parseGeminiLiveServerEvent(
