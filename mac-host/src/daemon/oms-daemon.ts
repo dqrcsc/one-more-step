@@ -2516,6 +2516,58 @@ export class OmsDaemon {
               .catch((err: any) =>
                 reply({ error: { code: -32000, message: err?.message || "Chief tool failed" } })
               );
+          } else if (req.method === "chief.proactive.get_config") {
+            reply({
+              result: {
+                ok: true,
+                config: this.chief.proactive.getConfig(),
+                status: this.chief.proactive.getStatus(),
+              } as unknown as Record<string, unknown>,
+            });
+          } else if (req.method === "chief.proactive.update_config") {
+            const p = (req.params || {}) as Record<string, any>;
+            const patch = p.config && typeof p.config === "object" ? p.config : p;
+            const updated = this.chief.proactive.updateConfig(patch as any);
+            reply({
+              result: {
+                ok: true,
+                config: updated,
+                status: this.chief.proactive.getStatus(),
+              } as unknown as Record<string, unknown>,
+            });
+          } else if (req.method === "chief.proactive.test") {
+            const p = (req.params || {}) as Record<string, any>;
+            const rawKind = String(p.kind || "drive").toLowerCase();
+            const kind: "mail" | "meeting" | "drive" =
+              rawKind === "mail" || rawKind === "meeting" ? rawKind : "drive";
+            void this.chief.proactive
+              .buildTestCard(kind, Date.now(), true)
+              .then(async (card) => {
+                let deliveredVia: "direct" | "mailbox" | "none" = "none";
+                if (this.session.getActiveTier() !== "DISCONNECTED") {
+                  try {
+                    await this.session.callPhone(
+                      "chief.proactive_push",
+                      card as unknown as Record<string, unknown>,
+                      6000
+                    );
+                    deliveredVia = "direct";
+                  } catch {}
+                }
+                if (deliveredVia === "none") {
+                  const queued = this.session.postWanMailboxEnvelope(
+                    "agent_event",
+                    card.priority,
+                    { eventType: "chief.proactive_card", card },
+                    card.cardId
+                  );
+                  if (queued) deliveredVia = "mailbox";
+                }
+                reply({ result: { ok: true, deliveredVia, card } as unknown as Record<string, unknown> });
+              })
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Proactive test failed" } })
+              );
           } else {
             reply({ result: { ack: true } });
           }

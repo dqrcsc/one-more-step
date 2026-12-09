@@ -39,10 +39,13 @@ export interface ProactiveCard {
 export interface ProactiveConfig {
   enabled: boolean;
   mailRealtimeEnabled: boolean;
+  mailMorningEnabled: boolean;
   mailMorningTime: string; // HH:MM
+  mailEveningEnabled: boolean;
   mailEveningTime: string; // HH:MM
   meetingPrepEnabled: boolean;
   meetingLeadMinutes: number; // Default 90
+  eveMeetingEnabled: boolean;
   eveMeetingTime: string; // HH:MM for tomorrow pre-10:00 meetings, default "20:30"
   earlyMeetingHourThreshold: number; // Default 10
   driveDailyEnabled: boolean;
@@ -54,10 +57,13 @@ export interface ProactiveConfig {
 export const DEFAULT_PROACTIVE_CONFIG: ProactiveConfig = {
   enabled: true,
   mailRealtimeEnabled: true,
+  mailMorningEnabled: true,
   mailMorningTime: "08:30",
+  mailEveningEnabled: true,
   mailEveningTime: "20:00",
   meetingPrepEnabled: true,
   meetingLeadMinutes: 90,
+  eveMeetingEnabled: true,
   eveMeetingTime: "20:30",
   earlyMeetingHourThreshold: 10,
   driveDailyEnabled: true,
@@ -174,11 +180,52 @@ export class ProactiveChiefEngine {
   }
 
   public updateConfig(patch: Partial<ProactiveConfig>): ProactiveConfig {
+    const cur = this.getConfig();
+    const cleanTime = (v: unknown, fallback: string): string => {
+      if (typeof v !== "string") return fallback;
+      const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim());
+      if (!m) return fallback;
+      const h = Number(m[1]);
+      const min = Number(m[2]);
+      if (h < 0 || h > 23 || min < 0 || min > 59) return fallback;
+      return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+    };
     const next: ProactiveConfig = {
-      ...this.getConfig(),
-      ...patch,
+      enabled: typeof patch.enabled === "boolean" ? patch.enabled : cur.enabled,
+      mailRealtimeEnabled:
+        typeof patch.mailRealtimeEnabled === "boolean" ? patch.mailRealtimeEnabled : cur.mailRealtimeEnabled,
+      mailMorningEnabled:
+        typeof patch.mailMorningEnabled === "boolean" ? patch.mailMorningEnabled : cur.mailMorningEnabled,
+      mailMorningTime: cleanTime(patch.mailMorningTime, cur.mailMorningTime),
+      mailEveningEnabled:
+        typeof patch.mailEveningEnabled === "boolean" ? patch.mailEveningEnabled : cur.mailEveningEnabled,
+      mailEveningTime: cleanTime(patch.mailEveningTime, cur.mailEveningTime),
+      meetingPrepEnabled:
+        typeof patch.meetingPrepEnabled === "boolean" ? patch.meetingPrepEnabled : cur.meetingPrepEnabled,
+      meetingLeadMinutes:
+        typeof patch.meetingLeadMinutes === "number" && Number.isFinite(patch.meetingLeadMinutes)
+          ? Math.max(15, Math.min(240, Math.round(patch.meetingLeadMinutes)))
+          : cur.meetingLeadMinutes,
+      eveMeetingEnabled:
+        typeof patch.eveMeetingEnabled === "boolean" ? patch.eveMeetingEnabled : cur.eveMeetingEnabled,
+      eveMeetingTime: cleanTime(patch.eveMeetingTime, cur.eveMeetingTime),
+      earlyMeetingHourThreshold:
+        typeof patch.earlyMeetingHourThreshold === "number" && Number.isFinite(patch.earlyMeetingHourThreshold)
+          ? Math.max(6, Math.min(13, Math.round(patch.earlyMeetingHourThreshold)))
+          : cur.earlyMeetingHourThreshold,
+      driveDailyEnabled:
+        typeof patch.driveDailyEnabled === "boolean" ? patch.driveDailyEnabled : cur.driveDailyEnabled,
+      driveDailyTime: cleanTime(patch.driveDailyTime, cur.driveDailyTime),
+      quietStart: cleanTime(patch.quietStart, cur.quietStart),
+      quietEnd: cleanTime(patch.quietEnd, cur.quietEnd),
     };
     fs.writeFileSync(this.configPath, JSON.stringify(next, null, 2), { mode: 0o600 });
+    try {
+      this.driveRadar.updateConfig({
+        enabled: next.driveDailyEnabled,
+        scheduleTime: next.driveDailyTime,
+      });
+    } catch {}
     return next;
   }
 
@@ -365,8 +412,8 @@ export class ProactiveChiefEngine {
     const cfg = this.getConfig();
     const hhmm = localHhMm(nowMs);
     let slotName: "morning" | "evening" | null = null;
-    if (hhmm === cfg.mailMorningTime) slotName = "morning";
-    else if (hhmm === cfg.mailEveningTime) slotName = "evening";
+    if (cfg.mailMorningEnabled && hhmm === cfg.mailMorningTime) slotName = "morning";
+    else if (cfg.mailEveningEnabled && hhmm === cfg.mailEveningTime) slotName = "evening";
     if (!slotName) return null;
 
     const dateKey = localDateKey(nowMs);
@@ -584,7 +631,7 @@ export class ProactiveChiefEngine {
     }
 
     // 2. Eve 20:30 trigger for tomorrow's early meetings (start hour < earlyMeetingHourThreshold)
-    if (localHhMm(nowMs) === cfg.eveMeetingTime) {
+    if (cfg.eveMeetingEnabled && localHhMm(nowMs) === cfg.eveMeetingTime) {
       for (const ev of tomorrow) {
         if (String(ev.status || "").toLowerCase() === "cancelled") continue;
         const startMs = Date.parse(ev.startTime);

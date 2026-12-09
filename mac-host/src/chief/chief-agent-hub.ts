@@ -357,6 +357,23 @@ export class ChiefAgentHub {
           };
         }
 
+        case "chief_proactive_config":
+        case "proactive_config": {
+          const patch = args.config && typeof args.config === "object" ? args.config : args;
+          const hasPatchKeys = Object.keys(patch).some((k) => k !== "tool" && k !== "name");
+          const cfg = hasPatchKeys
+            ? this.proactive.updateConfig(patch as any)
+            : this.proactive.getConfig();
+          return {
+            ok: true,
+            tool: "chief_proactive_config",
+            spokenSummary: hasPatchKeys
+              ? `已更新主动参谋提醒设置：静默时段 ${cfg.quietStart}-${cfg.quietEnd}，早间邮件 ${cfg.mailMorningEnabled ? cfg.mailMorningTime : "关闭"}，晚间邮件 ${cfg.mailEveningEnabled ? cfg.mailEveningTime : "关闭"}，Drive 每日 ${cfg.driveDailyEnabled ? cfg.driveDailyTime : "关闭"}。`
+              : `当前主动参谋已${cfg.enabled ? "开启" : "暂停"}，静默时段 ${cfg.quietStart}-${cfg.quietEnd}。`,
+            data: { config: cfg, status: this.proactive.getStatus() },
+          };
+        }
+
         default:
           return {
             ok: false,

@@ -226,6 +226,17 @@ describe("ProactiveChiefEngine", () => {
       expect(engine.isQuietHours(localMs(2026, 12, 9, 23, 10))).toBe(true);
       expect(engine.isQuietHours(localMs(2026, 12, 10, 6, 45))).toBe(true);
       expect(engine.isQuietHours(localMs(2026, 12, 10, 8, 0))).toBe(false);
+
+      // Disabling evening mail digest & eve meeting reminder suppresses 20:00 and 20:30 triggers
+      const updated = engine.updateConfig({
+        mailEveningEnabled: false,
+        eveMeetingEnabled: false,
+        quietStart: "21:00",
+        quietEnd: "08:00",
+      });
+      expect(updated.mailEveningEnabled).toBe(false);
+      expect(updated.eveMeetingEnabled).toBe(false);
+      expect(engine.isQuietHours(localMs(2026, 12, 9, 21, 30))).toBe(true);
     } finally {
       cleanup();
     }
