@@ -1,6 +1,8 @@
 package com.oms.core.ai
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -35,7 +37,8 @@ class DualLlmEngine(
     @Volatile var runtimeConfig: EdgeAiRuntimeConfig = EdgeAiRuntimeConfig(),
     @Volatile var roleOverrides: Map<ModelRoleCategory, String> = emptyMap(),
     @Volatile var roleRoutes: Map<ModelRoleCategory, ModelRoleRoute> = emptyMap(),
-    val quotaTracker: ProviderQuotaHealthTracker = ProviderQuotaHealthTracker()
+    val quotaTracker: ProviderQuotaHealthTracker = ProviderQuotaHealthTracker(),
+    private val streamRetryDelayMs: Long = 350L
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val searchTriggerRegex = Regex(
@@ -440,51 +443,81 @@ class DualLlmEngine(
         val textAcc = StringBuilder()
         val reasoningAcc = StringBuilder()
         val allSources = LinkedHashMap<String, GroundingSource>()
-        httpClientProvider().newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("OpenAI SSE HTTP ${resp.code}: ${resp.body?.string()?.take(240)}")
-            val source = resp.body?.source() ?: throw IOException("Missing SSE body")
-            while (!source.exhausted()) {
-                val line = source.readUtf8Line() ?: break
-                if (!line.startsWith("data:")) continue
-                val dataStr = line.substring(5).trim()
-                if (dataStr.isEmpty() || dataStr == "[DONE]") continue
-                val evt = runCatching { MiniJson.parseObject(dataStr) }.getOrNull() ?: continue
-                when (evt["type"]?.toString()) {
-                    "response.output_text.delta" -> {
-                        val delta = evt["delta"]?.toString().orEmpty()
-                        if (delta.isNotEmpty()) { textAcc.append(delta); emitEvent(LlmStreamEvent.TextDelta(delta)) }
-                    }
-                    "response.reasoning_summary_text.delta", "response.reasoning.delta" -> {
-                        val delta = evt["delta"]?.toString().orEmpty()
-                        if (delta.isNotEmpty()) { reasoningAcc.append(delta); emitEvent(LlmStreamEvent.ReasoningDelta(delta)) }
-                    }
-                    "response.output_text.annotation.added" -> {
-                        val ann = evt["annotation"] as? Map<String, Any?>
-                        if (ann?.get("type")?.toString() == "url_citation") {
-                            val uri = ann["url"]?.toString()?.trim().orEmpty()
-                            val title = ann["title"]?.toString()?.trim().orEmpty().ifBlank { uri }
-                            if (uri.isNotEmpty()) {
-                                allSources[uri] = GroundingSource(title, uri)
-                                emitEvent(LlmStreamEvent.Grounding(allSources.values.toList(), emptyList()))
+        var forceHttp11 = false
+        for (attempt in 0..1) {
+            textAcc.clear()
+            reasoningAcc.clear()
+            allSources.clear()
+            var sawTerminalFinish = false
+            try {
+                val client = SseStreamResilience.resolveClientForAttempt(httpClientProvider(), forceHttp11)
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("OpenAI SSE HTTP ${resp.code}: ${resp.body?.string()?.take(240)}")
+                    val source = resp.body?.source() ?: throw IOException("Missing SSE body")
+                    try {
+                        while (!source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (!line.startsWith("data:")) continue
+                            val dataStr = line.substring(5).trim()
+                            if (dataStr.isEmpty()) continue
+                            if (dataStr == "[DONE]") {
+                                sawTerminalFinish = true
+                                break
+                            }
+                            val evt = runCatching { MiniJson.parseObject(dataStr) }.getOrNull() ?: continue
+                            when (evt["type"]?.toString()) {
+                                "response.output_text.delta" -> {
+                                    val delta = evt["delta"]?.toString().orEmpty()
+                                    if (delta.isNotEmpty()) { textAcc.append(delta); emitEvent(LlmStreamEvent.TextDelta(delta)) }
+                                }
+                                "response.reasoning_summary_text.delta", "response.reasoning.delta" -> {
+                                    val delta = evt["delta"]?.toString().orEmpty()
+                                    if (delta.isNotEmpty()) { reasoningAcc.append(delta); emitEvent(LlmStreamEvent.ReasoningDelta(delta)) }
+                                }
+                                "response.output_text.annotation.added" -> {
+                                    val ann = evt["annotation"] as? Map<String, Any?>
+                                    if (ann?.get("type")?.toString() == "url_citation") {
+                                        val uri = ann["url"]?.toString()?.trim().orEmpty()
+                                        val title = ann["title"]?.toString()?.trim().orEmpty().ifBlank { uri }
+                                        if (uri.isNotEmpty()) {
+                                            allSources[uri] = GroundingSource(title, uri)
+                                            emitEvent(LlmStreamEvent.Grounding(allSources.values.toList(), emptyList()))
+                                        }
+                                    }
+                                }
+                                "response.completed" -> {
+                                    sawTerminalFinish = true
+                                    val rObj = evt["response"] as? Map<String, Any?>
+                                    if (rObj != null) {
+                                        val (t, r, srcs) = extractOpenAiResponsesOutputWithSources(rObj)
+                                        if (textAcc.isEmpty() && t.isNotEmpty()) {
+                                            textAcc.append(t)
+                                            emitEvent(LlmStreamEvent.TextDelta(t))
+                                        }
+                                        if (r.isNotEmpty() && reasoningAcc.isEmpty()) reasoningAcc.append(r)
+                                        if (srcs.isNotEmpty()) {
+                                            srcs.forEach { allSources[it.uri] = it }
+                                            emitEvent(LlmStreamEvent.Grounding(allSources.values.toList(), emptyList()))
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
-                    "response.completed" -> {
-                        val rObj = evt["response"] as? Map<String, Any?>
-                        if (rObj != null) {
-                            val (t, r, srcs) = extractOpenAiResponsesOutputWithSources(rObj)
-                            if (textAcc.isEmpty() && t.isNotEmpty()) {
-                                textAcc.append(t)
-                                emitEvent(LlmStreamEvent.TextDelta(t))
-                            }
-                            if (r.isNotEmpty() && reasoningAcc.isEmpty()) reasoningAcc.append(r)
-                            if (srcs.isNotEmpty()) {
-                                srcs.forEach { allSources[it.uri] = it }
-                                emitEvent(LlmStreamEvent.Grounding(allSources.values.toList(), emptyList()))
-                            }
+                    } catch (ioe: IOException) {
+                        if (!(sawTerminalFinish && textAcc.isNotEmpty())) {
+                            throw ioe
                         }
                     }
                 }
+                break
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                if (attempt == 0 && textAcc.isEmpty() && SseStreamResilience.isRetryableStreamError(err)) {
+                    forceHttp11 = forceHttp11 || SseStreamResilience.isHttp2StreamError(err)
+                    if (streamRetryDelayMs > 0L) delay(streamRetryDelayMs)
+                    continue
+                }
+                throw err
             }
         }
         val srcList = allSources.values.toList()
@@ -582,22 +615,54 @@ class DualLlmEngine(
         val textAcc = StringBuilder()
         val thoughtAcc = StringBuilder()
         val allSources = LinkedHashMap<String, GroundingSource>()
-        httpClientProvider().newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("Gemini SSE HTTP ${resp.code}: ${resp.body?.string()?.take(240)}")
-            val source = resp.body?.source() ?: throw IOException("Missing SSE body")
-            while (!source.exhausted()) {
-                val line = source.readUtf8Line() ?: break
-                if (!line.startsWith("data:")) continue
-                val dataStr = line.substring(5).trim()
-                if (dataStr.isEmpty() || dataStr == "[DONE]") continue
-                val evt = runCatching { MiniJson.parseObject(dataStr) }.getOrNull() ?: continue
-                val (tDelta, rDelta, sources) = extractGeminiCandidate(evt)
-                if (rDelta.isNotEmpty()) { thoughtAcc.append(rDelta); emitEvent(LlmStreamEvent.ReasoningDelta(rDelta)) }
-                if (tDelta.isNotEmpty()) { textAcc.append(tDelta); emitEvent(LlmStreamEvent.TextDelta(tDelta)) }
-                if (sources.isNotEmpty()) {
-                    sources.forEach { allSources[it.uri] = it }
-                    emitEvent(LlmStreamEvent.Grounding(allSources.values.toList(), emptyList()))
+        var forceHttp11 = false
+        for (attempt in 0..1) {
+            textAcc.clear()
+            thoughtAcc.clear()
+            allSources.clear()
+            var sawTerminalFinish = false
+            try {
+                val client = SseStreamResilience.resolveClientForAttempt(httpClientProvider(), forceHttp11)
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("Gemini SSE HTTP ${resp.code}: ${resp.body?.string()?.take(240)}")
+                    val source = resp.body?.source() ?: throw IOException("Missing SSE body")
+                    try {
+                        while (!source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (!line.startsWith("data:")) continue
+                            val dataStr = line.substring(5).trim()
+                            if (dataStr.isEmpty()) continue
+                            if (dataStr == "[DONE]") {
+                                sawTerminalFinish = true
+                                break
+                            }
+                            val evt = runCatching { MiniJson.parseObject(dataStr) }.getOrNull() ?: continue
+                            if (SseStreamResilience.hasGeminiTerminalFinishReason(evt)) {
+                                sawTerminalFinish = true
+                            }
+                            val (tDelta, rDelta, sources) = extractGeminiCandidate(evt)
+                            if (rDelta.isNotEmpty()) { thoughtAcc.append(rDelta); emitEvent(LlmStreamEvent.ReasoningDelta(rDelta)) }
+                            if (tDelta.isNotEmpty()) { textAcc.append(tDelta); emitEvent(LlmStreamEvent.TextDelta(tDelta)) }
+                            if (sources.isNotEmpty()) {
+                                sources.forEach { allSources[it.uri] = it }
+                                emitEvent(LlmStreamEvent.Grounding(allSources.values.toList(), emptyList()))
+                            }
+                        }
+                    } catch (ioe: IOException) {
+                        if (!(sawTerminalFinish && textAcc.isNotEmpty())) {
+                            throw ioe
+                        }
+                    }
                 }
+                break
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                if (attempt == 0 && textAcc.isEmpty() && SseStreamResilience.isRetryableStreamError(err)) {
+                    forceHttp11 = forceHttp11 || SseStreamResilience.isHttp2StreamError(err)
+                    if (streamRetryDelayMs > 0L) delay(streamRetryDelayMs)
+                    continue
+                }
+                throw err
             }
         }
         val srcList = allSources.values.toList()

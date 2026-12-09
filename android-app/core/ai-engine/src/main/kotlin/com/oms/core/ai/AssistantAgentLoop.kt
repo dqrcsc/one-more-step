@@ -2,6 +2,7 @@ package com.oms.core.ai
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -35,6 +36,7 @@ data class AssistantToolExecutionResult(
 sealed class AssistantLoopEvent {
     data class ToolStepStarted(val stepIndex: Int, val toolName: String, val hint: String) : AssistantLoopEvent()
     data class ToolStepCompleted(val stepIndex: Int, val toolName: String, val badge: String) : AssistantLoopEvent()
+    data class StreamRetryReset(val hint: String, val clearReasoning: Boolean = false) : AssistantLoopEvent()
     data class TextDelta(val text: String) : AssistantLoopEvent()
     data class ReasoningDelta(val text: String) : AssistantLoopEvent()
     data class Grounding(val sources: List<GroundingSource>) : AssistantLoopEvent()
@@ -59,7 +61,8 @@ class AssistantAgentLoop(
     private val httpClientProvider: () -> OkHttpClient,
     private val llmEngine: DualLlmEngine,
     private val maxSteps: Int = 6,
-    private val singleToolTimeoutMs: Long = 45_000L
+    private val singleToolTimeoutMs: Long = 45_000L,
+    private val streamRetryDelayMs: Long = 350L
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -73,13 +76,50 @@ class AssistantAgentLoop(
     ): Flow<AssistantLoopEvent> = flow {
         val lastUser = turns.lastOrNull()?.content.orEmpty()
         val hasImgs = turns.any { it.images.isNotEmpty() }
-        val primary = llmEngine.decideRoute(intent, lastUser, hasImgs, forceWebSearch)
+        val candidates = llmEngine.resolveCandidateChain(intent, lastUser, hasImgs, forceWebSearch, jsonMode = false)
+        var lastError: Throwable? = null
 
-        when (primary.protocol) {
-            "openai_responses" -> runOpenAiResponsesLoop(primary, developerPrompt, turns, tools, toolExecutor) { emit(it) }
-            "gemini_native" -> runGeminiNativeLoop(primary, developerPrompt, turns, tools, toolExecutor) { emit(it) }
-            else -> runOpenAiChatLoop(primary, developerPrompt, turns, tools, toolExecutor) { emit(it) }
+        for ((idx, candidate) in candidates.withIndex()) {
+            var anyToolStarted = false
+            var emittedText = false
+            try {
+                val emitWrapper: suspend (AssistantLoopEvent) -> Unit = { ev ->
+                    when (ev) {
+                        is AssistantLoopEvent.ToolStepStarted -> anyToolStarted = true
+                        is AssistantLoopEvent.TextDelta -> if (ev.text.isNotEmpty()) emittedText = true
+                        is AssistantLoopEvent.StreamRetryReset -> emittedText = false
+                        else -> Unit
+                    }
+                    emit(ev)
+                }
+                when (candidate.protocol) {
+                    "openai_responses" -> runOpenAiResponsesLoop(candidate, developerPrompt, turns, tools, toolExecutor, emitWrapper)
+                    "gemini_native" -> runGeminiNativeLoop(candidate, developerPrompt, turns, tools, toolExecutor, emitWrapper)
+                    else -> runOpenAiChatLoop(candidate, developerPrompt, turns, tools, toolExecutor, emitWrapper)
+                }
+                llmEngine.quotaTracker.recordSuccess(candidate.provider.providerId)
+                return@flow
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                llmEngine.quotaTracker.recordFailure(candidate.provider.providerId, err)
+                lastError = err
+                val canFailover = !anyToolStarted &&
+                    idx < candidates.lastIndex &&
+                    (!emittedText || SseStreamResilience.isRetryableStreamError(err))
+                if (!canFailover) {
+                    throw err
+                }
+                if (emittedText) {
+                    emit(
+                        AssistantLoopEvent.StreamRetryReset(
+                            hint = "📡 节点流中断，正在切换备用模型继续…",
+                            clearReasoning = true
+                        )
+                    )
+                }
+            }
         }
+        throw (lastError ?: IOException("All configured AI providers failed"))
     }.flowOn(Dispatchers.IO)
 
     private suspend fun executeToolSafely(
@@ -171,6 +211,7 @@ class AssistantAgentLoop(
         val executedBadges = ArrayList<String>()
         val accumulatedReasoning = StringBuilder()
         val allSources = LinkedHashMap<String, GroundingSource>()
+        var preferHttp11 = false
 
         for (stepIdx in 0 until maxSteps) {
             val allowToolsThisStep = tools.isNotEmpty() && stepIdx < maxSteps - 1
@@ -197,124 +238,169 @@ class AssistantAgentLoop(
             val stepText = StringBuilder()
             val echoedOutputItems = ArrayList<Map<String, Any?>>()
             val pendingCalls = ArrayList<AssistantToolInvocation>()
+            val reasoningLenBeforeStep = accumulatedReasoning.length
+            val sourcesBeforeStep = LinkedHashMap(allSources)
 
-            httpClientProvider().newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("OpenAI Responses HTTP ${resp.code} (${decision.model}): ${resp.body?.string()?.take(240)}")
-                }
-                val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                if (contentType.contains("text/event-stream")) {
-                    val source = resp.body?.source() ?: throw IOException("Missing SSE body")
-                    val seenCallIds = HashSet<String>()
-                    while (!source.exhausted()) {
-                        val line = source.readUtf8Line() ?: break
-                        if (!line.startsWith("data:")) continue
-                        val dataStr = line.substring(5).trim()
-                        if (dataStr.isEmpty() || dataStr == "[DONE]") continue
-                        val evt = runCatching { MiniJson.parseObject(dataStr) }.getOrNull() ?: continue
-                        when (evt["type"]?.toString()) {
-                            "response.output_text.delta" -> {
-                                val delta = evt["delta"]?.toString().orEmpty()
-                                if (delta.isNotEmpty()) {
-                                    stepText.append(delta)
-                                    emitEvent(AssistantLoopEvent.TextDelta(delta))
-                                }
-                            }
-                            "response.reasoning_summary_text.delta", "response.reasoning.delta" -> {
-                                val delta = evt["delta"]?.toString().orEmpty()
-                                if (delta.isNotEmpty()) {
-                                    accumulatedReasoning.append(delta)
-                                    emitEvent(AssistantLoopEvent.ReasoningDelta(delta))
-                                }
-                            }
-                            "response.output_text.annotation.added" -> {
-                                val ann = evt["annotation"] as? Map<String, Any?>
-                                if (ann?.get("type")?.toString() == "url_citation") {
-                                    val uri = ann["url"]?.toString()?.trim().orEmpty()
-                                    val title = ann["title"]?.toString()?.trim().orEmpty().ifBlank { uri }
-                                    if (uri.isNotEmpty()) {
-                                        allSources[uri] = GroundingSource(title, uri)
-                                        emitEvent(AssistantLoopEvent.Grounding(allSources.values.toList()))
+            for (attempt in 0..1) {
+                stepText.clear()
+                echoedOutputItems.clear()
+                pendingCalls.clear()
+                accumulatedReasoning.setLength(reasoningLenBeforeStep)
+                allSources.clear()
+                allSources.putAll(sourcesBeforeStep)
+                var sawTerminalFinish = false
+
+                try {
+                    val client = SseStreamResilience.resolveClientForAttempt(httpClientProvider(), preferHttp11)
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IOException("OpenAI Responses HTTP ${resp.code} (${decision.model}): ${resp.body?.string()?.take(240)}")
+                        }
+                        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                        if (contentType.contains("text/event-stream")) {
+                            val source = resp.body?.source() ?: throw IOException("Missing SSE body")
+                            val seenCallIds = HashSet<String>()
+                            try {
+                                while (!source.exhausted()) {
+                                    val line = source.readUtf8Line() ?: break
+                                    if (!line.startsWith("data:")) continue
+                                    val dataStr = line.substring(5).trim()
+                                    if (dataStr.isEmpty()) continue
+                                    if (dataStr == "[DONE]") {
+                                        sawTerminalFinish = true
+                                        break
                                     }
-                                }
-                            }
-                            "response.output_item.done" -> {
-                                val item = evt["item"] as? Map<String, Any?> ?: continue
-                                val itemType = item["type"]?.toString()
-                                if (itemType == "reasoning") {
-                                    echoedOutputItems.add(item)
-                                } else if (itemType == "function_call") {
-                                    val callId = item["call_id"]?.toString().orEmpty().ifBlank { "call_${UUID.randomUUID()}" }
-                                    if (seenCallIds.add(callId)) {
-                                        echoedOutputItems.add(item)
-                                        val fnName = item["name"]?.toString().orEmpty()
-                                        val argsStr = item["arguments"]?.toString().orEmpty()
-                                        val argsMap = runCatching { MiniJson.parseObject(argsStr) }.getOrDefault(emptyMap())
-                                        if (fnName.isNotBlank()) {
-                                            pendingCalls.add(AssistantToolInvocation(callId, fnName, argsMap))
+                                    val evt = runCatching { MiniJson.parseObject(dataStr) }.getOrNull() ?: continue
+                                    when (evt["type"]?.toString()) {
+                                        "response.output_text.delta" -> {
+                                            val delta = evt["delta"]?.toString().orEmpty()
+                                            if (delta.isNotEmpty()) {
+                                                stepText.append(delta)
+                                                emitEvent(AssistantLoopEvent.TextDelta(delta))
+                                            }
                                         }
-                                    }
-                                }
-                            }
-                            "response.completed" -> {
-                                val rObj = evt["response"] as? Map<String, Any?> ?: continue
-                                val (t, r, srcs) = llmEngine.extractOpenAiResponsesOutputWithSources(rObj)
-                                if (stepText.isEmpty() && t.isNotEmpty()) {
-                                    stepText.append(t)
-                                    emitEvent(AssistantLoopEvent.TextDelta(t))
-                                }
-                                if (r.isNotEmpty() && accumulatedReasoning.isEmpty()) {
-                                    accumulatedReasoning.append(r)
-                                }
-                                srcs.forEach { allSources[it.uri] = it }
-                                val outArr = rObj["output"] as? List<*> ?: emptyList<Any?>()
-                                for (rawIt in outArr) {
-                                    val om = rawIt as? Map<String, Any?> ?: continue
-                                    if (om["type"]?.toString() == "function_call") {
-                                        val callId = om["call_id"]?.toString().orEmpty().ifBlank { "call_${UUID.randomUUID()}" }
-                                        if (seenCallIds.add(callId)) {
-                                            echoedOutputItems.add(om)
-                                            val fnName = om["name"]?.toString().orEmpty()
-                                            val argsMap = runCatching {
-                                                MiniJson.parseObject(om["arguments"]?.toString().orEmpty())
-                                            }.getOrDefault(emptyMap())
-                                            if (fnName.isNotBlank()) {
-                                                pendingCalls.add(AssistantToolInvocation(callId, fnName, argsMap))
+                                        "response.reasoning_summary_text.delta", "response.reasoning.delta" -> {
+                                            val delta = evt["delta"]?.toString().orEmpty()
+                                            if (delta.isNotEmpty()) {
+                                                accumulatedReasoning.append(delta)
+                                                emitEvent(AssistantLoopEvent.ReasoningDelta(delta))
+                                            }
+                                        }
+                                        "response.output_text.annotation.added" -> {
+                                            val ann = evt["annotation"] as? Map<String, Any?>
+                                            if (ann?.get("type")?.toString() == "url_citation") {
+                                                val uri = ann["url"]?.toString()?.trim().orEmpty()
+                                                val title = ann["title"]?.toString()?.trim().orEmpty().ifBlank { uri }
+                                                if (uri.isNotEmpty()) {
+                                                    allSources[uri] = GroundingSource(title, uri)
+                                                    emitEvent(AssistantLoopEvent.Grounding(allSources.values.toList()))
+                                                }
+                                            }
+                                        }
+                                        "response.output_item.done" -> {
+                                            val item = evt["item"] as? Map<String, Any?> ?: continue
+                                            val itemType = item["type"]?.toString()
+                                            if (itemType == "reasoning") {
+                                                echoedOutputItems.add(item)
+                                            } else if (itemType == "function_call") {
+                                                val callId = item["call_id"]?.toString().orEmpty().ifBlank { "call_${UUID.randomUUID()}" }
+                                                if (seenCallIds.add(callId)) {
+                                                    echoedOutputItems.add(item)
+                                                    val fnName = item["name"]?.toString().orEmpty()
+                                                    val argsStr = item["arguments"]?.toString().orEmpty()
+                                                    val argsMap = runCatching { MiniJson.parseObject(argsStr) }.getOrDefault(emptyMap())
+                                                    if (fnName.isNotBlank()) {
+                                                        pendingCalls.add(AssistantToolInvocation(callId, fnName, argsMap))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        "response.completed" -> {
+                                            sawTerminalFinish = true
+                                            val rObj = evt["response"] as? Map<String, Any?> ?: continue
+                                            val (t, r, srcs) = llmEngine.extractOpenAiResponsesOutputWithSources(rObj)
+                                            if (stepText.isEmpty() && t.isNotEmpty()) {
+                                                stepText.append(t)
+                                                emitEvent(AssistantLoopEvent.TextDelta(t))
+                                            }
+                                            if (r.isNotEmpty() && accumulatedReasoning.isEmpty()) {
+                                                accumulatedReasoning.append(r)
+                                            }
+                                            srcs.forEach { allSources[it.uri] = it }
+                                            val outArr = rObj["output"] as? List<*> ?: emptyList<Any?>()
+                                            for (rawIt in outArr) {
+                                                val om = rawIt as? Map<String, Any?> ?: continue
+                                                if (om["type"]?.toString() == "function_call") {
+                                                    val callId = om["call_id"]?.toString().orEmpty().ifBlank { "call_${UUID.randomUUID()}" }
+                                                    if (seenCallIds.add(callId)) {
+                                                        echoedOutputItems.add(om)
+                                                        val fnName = om["name"]?.toString().orEmpty()
+                                                        val argsMap = runCatching {
+                                                            MiniJson.parseObject(om["arguments"]?.toString().orEmpty())
+                                                        }.getOrDefault(emptyMap())
+                                                        if (fnName.isNotBlank()) {
+                                                            pendingCalls.add(AssistantToolInvocation(callId, fnName, argsMap))
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
+                            } catch (ioe: IOException) {
+                                if (!(sawTerminalFinish && (stepText.isNotEmpty() || pendingCalls.isNotEmpty()))) {
+                                    throw ioe
+                                }
+                            }
+                        } else {
+                            val raw = resp.body?.string().orEmpty()
+                            val parsed = MiniJson.parseObject(raw)
+                            val (t, r, srcs) = llmEngine.extractOpenAiResponsesOutputWithSources(parsed)
+                            if (r.isNotEmpty()) accumulatedReasoning.append(r)
+                            srcs.forEach { allSources[it.uri] = it }
+                            val outArr = parsed["output"] as? List<*> ?: emptyList<Any?>()
+                            for (rawIt in outArr) {
+                                val om = rawIt as? Map<String, Any?> ?: continue
+                                val itType = om["type"]?.toString()
+                                if (itType == "reasoning") {
+                                    echoedOutputItems.add(om)
+                                } else if (itType == "function_call") {
+                                    echoedOutputItems.add(om)
+                                    val callId = om["call_id"]?.toString().orEmpty().ifBlank { "call_${UUID.randomUUID()}" }
+                                    val fnName = om["name"]?.toString().orEmpty()
+                                    val argsMap = runCatching {
+                                        MiniJson.parseObject(om["arguments"]?.toString().orEmpty())
+                                    }.getOrDefault(emptyMap())
+                                    if (fnName.isNotBlank()) {
+                                        pendingCalls.add(AssistantToolInvocation(callId, fnName, argsMap))
+                                    }
+                                }
+                            }
+                            if (pendingCalls.isEmpty() && t.isNotEmpty()) {
+                                stepText.append(t)
+                                emitEvent(AssistantLoopEvent.TextDelta(t))
                             }
                         }
                     }
-                } else {
-                    val raw = resp.body?.string().orEmpty()
-                    val parsed = MiniJson.parseObject(raw)
-                    val (t, r, srcs) = llmEngine.extractOpenAiResponsesOutputWithSources(parsed)
-                    if (r.isNotEmpty()) accumulatedReasoning.append(r)
-                    srcs.forEach { allSources[it.uri] = it }
-                    val outArr = parsed["output"] as? List<*> ?: emptyList<Any?>()
-                    for (rawIt in outArr) {
-                        val om = rawIt as? Map<String, Any?> ?: continue
-                        val itType = om["type"]?.toString()
-                        if (itType == "reasoning") {
-                            echoedOutputItems.add(om)
-                        } else if (itType == "function_call") {
-                            echoedOutputItems.add(om)
-                            val callId = om["call_id"]?.toString().orEmpty().ifBlank { "call_${UUID.randomUUID()}" }
-                            val fnName = om["name"]?.toString().orEmpty()
-                            val argsMap = runCatching {
-                                MiniJson.parseObject(om["arguments"]?.toString().orEmpty())
-                            }.getOrDefault(emptyMap())
-                            if (fnName.isNotBlank()) {
-                                pendingCalls.add(AssistantToolInvocation(callId, fnName, argsMap))
-                            }
+                    break
+                } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
+                    if (attempt == 0 && SseStreamResilience.isRetryableStreamError(err)) {
+                        val hadVisibleOutput = stepText.isNotEmpty()
+                        val hadNewReasoning = accumulatedReasoning.length > reasoningLenBeforeStep
+                        if (hadVisibleOutput || (stepIdx == 0 && hadNewReasoning)) {
+                            emitEvent(
+                                AssistantLoopEvent.StreamRetryReset(
+                                    hint = "📡 流连接重置，正在自动重连…",
+                                    clearReasoning = stepIdx == 0 && hadNewReasoning
+                                )
+                            )
                         }
+                        preferHttp11 = preferHttp11 || SseStreamResilience.isHttp2StreamError(err)
+                        if (streamRetryDelayMs > 0L) delay(streamRetryDelayMs)
+                        continue
                     }
-                    if (pendingCalls.isEmpty() && t.isNotEmpty()) {
-                        stepText.append(t)
-                        emitEvent(AssistantLoopEvent.TextDelta(t))
-                    }
+                    throw err
                 }
             }
 
@@ -380,6 +466,7 @@ class AssistantAgentLoop(
         val executedBadges = ArrayList<String>()
         val accumulatedThought = StringBuilder()
         val allSources = LinkedHashMap<String, GroundingSource>()
+        var preferHttp11 = false
 
         for (stepIdx in 0 until maxSteps) {
             val allowToolsThisStep = fnDecls.isNotEmpty() && stepIdx < maxSteps - 1
@@ -411,6 +498,8 @@ class AssistantAgentLoop(
             val stepText = StringBuilder()
             val modelRawParts = ArrayList<Map<String, Any?>>()
             val pendingCalls = ArrayList<AssistantToolInvocation>()
+            val thoughtLenBeforeStep = accumulatedThought.length
+            val sourcesBeforeStep = LinkedHashMap(allSources)
 
             fun processGeminiParsedChunk(chunkObj: Map<String, Any?>) {
                 val first = (chunkObj["candidates"] as? List<*>)?.firstOrNull() as? Map<String, Any?> ?: return
@@ -453,32 +542,77 @@ class AssistantAgentLoop(
                 }
             }
 
-            httpClientProvider().newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("Gemini HTTP ${resp.code} ($cleanModel): ${resp.body?.string()?.take(240)}")
-                }
-                val ct = resp.header("Content-Type").orEmpty().lowercase()
-                if (ct.contains("text/event-stream")) {
-                    val source = resp.body?.source() ?: throw IOException("Missing Gemini SSE body")
-                    while (!source.exhausted()) {
-                        val line = source.readUtf8Line() ?: break
-                        if (!line.startsWith("data:")) continue
-                        val dataStr = line.substring(5).trim()
-                        if (dataStr.isEmpty() || dataStr == "[DONE]") continue
-                        val evt = runCatching { MiniJson.parseObject(dataStr) }.getOrNull() ?: continue
-                        val prevLen = stepText.length
-                        processGeminiParsedChunk(evt)
-                        if (pendingCalls.isEmpty() && stepText.length > prevLen) {
-                            emitEvent(AssistantLoopEvent.TextDelta(stepText.substring(prevLen)))
+            for (attempt in 0..1) {
+                stepText.clear()
+                modelRawParts.clear()
+                pendingCalls.clear()
+                accumulatedThought.setLength(thoughtLenBeforeStep)
+                allSources.clear()
+                allSources.putAll(sourcesBeforeStep)
+                var sawTerminalFinish = false
+
+                try {
+                    val client = SseStreamResilience.resolveClientForAttempt(httpClientProvider(), preferHttp11)
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IOException("Gemini HTTP ${resp.code} ($cleanModel): ${resp.body?.string()?.take(240)}")
+                        }
+                        val ct = resp.header("Content-Type").orEmpty().lowercase()
+                        if (ct.contains("text/event-stream")) {
+                            val source = resp.body?.source() ?: throw IOException("Missing Gemini SSE body")
+                            try {
+                                while (!source.exhausted()) {
+                                    val line = source.readUtf8Line() ?: break
+                                    if (!line.startsWith("data:")) continue
+                                    val dataStr = line.substring(5).trim()
+                                    if (dataStr.isEmpty()) continue
+                                    if (dataStr == "[DONE]") {
+                                        sawTerminalFinish = true
+                                        break
+                                    }
+                                    val evt = runCatching { MiniJson.parseObject(dataStr) }.getOrNull() ?: continue
+                                    if (SseStreamResilience.hasGeminiTerminalFinishReason(evt)) {
+                                        sawTerminalFinish = true
+                                    }
+                                    val prevLen = stepText.length
+                                    processGeminiParsedChunk(evt)
+                                    if (pendingCalls.isEmpty() && stepText.length > prevLen) {
+                                        emitEvent(AssistantLoopEvent.TextDelta(stepText.substring(prevLen)))
+                                    }
+                                }
+                            } catch (ioe: IOException) {
+                                if (!(sawTerminalFinish && (stepText.isNotEmpty() || pendingCalls.isNotEmpty()))) {
+                                    throw ioe
+                                }
+                            }
+                        } else {
+                            val raw = resp.body?.string().orEmpty()
+                            val parsed = MiniJson.parseObject(raw)
+                            processGeminiParsedChunk(parsed)
+                            if (pendingCalls.isEmpty() && stepText.isNotEmpty()) {
+                                emitEvent(AssistantLoopEvent.TextDelta(stepText.toString()))
+                            }
                         }
                     }
-                } else {
-                    val raw = resp.body?.string().orEmpty()
-                    val parsed = MiniJson.parseObject(raw)
-                    processGeminiParsedChunk(parsed)
-                    if (pendingCalls.isEmpty() && stepText.isNotEmpty()) {
-                        emitEvent(AssistantLoopEvent.TextDelta(stepText.toString()))
+                    break
+                } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
+                    if (attempt == 0 && SseStreamResilience.isRetryableStreamError(err)) {
+                        val hadVisibleOutput = stepText.isNotEmpty()
+                        val hadNewThought = accumulatedThought.length > thoughtLenBeforeStep
+                        if (hadVisibleOutput || (stepIdx == 0 && hadNewThought)) {
+                            emitEvent(
+                                AssistantLoopEvent.StreamRetryReset(
+                                    hint = "📡 流连接重置，正在自动重连…",
+                                    clearReasoning = stepIdx == 0 && hadNewThought
+                                )
+                            )
+                        }
+                        preferHttp11 = preferHttp11 || SseStreamResilience.isHttp2StreamError(err)
+                        if (streamRetryDelayMs > 0L) delay(streamRetryDelayMs)
+                        continue
                     }
+                    throw err
                 }
             }
 
