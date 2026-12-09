@@ -268,7 +268,11 @@ const HELP_SECTIONS: Record<string, string> = {
   oms chief radar [--refresh] [--q <kw>] [--push] [--tts]
                                                 获取今日 HuggingFace 热门/新模型雷达精选
   oms chief schedule [today|tomorrow|week|next] 查询钉钉日程与今日/逾期待办
-  oms chief prepare [会议主题] [--deep] [--push] 跨邮箱/钉钉/知识库生成会前准备包（--deep 派 Mac 后台深度准备）`,
+  oms chief prepare [会议主题] [--deep] [--push] 跨邮箱/钉钉/知识库生成会前准备包（--deep 派 Mac 后台深度准备）
+  oms chief drive [daily|search <kw>] [--next] [--dry-run]
+                                                扫描 Google Drive 调研目录生成每日推送或检索论文笔记
+  oms chief proactive [status|tick|test --kind mail|meeting|drive] [--dry-run]
+                                                查看/触发/实测主动参谋推送卡片（直推手机随身秘书对话）`,
 };
 
 const CMD_TO_HELP_SECTION: Record<string, string> = {
@@ -1777,6 +1781,74 @@ async function main() {
           120000
         );
         console.log(flags.json ? JSON.stringify(res, null, 2) : res.markdown || res.spokenSummary);
+        break;
+      }
+      if (chiefSub === "drive" || chiefSub === "gdrive") {
+        const mode = (positional[1] || "daily").toLowerCase();
+        const query =
+          mode === "search"
+            ? positional.slice(2).join(" ").trim() || (typeof flags.q === "string" ? flags.q : "")
+            : undefined;
+        const dryRun = Boolean(flags["dry-run"] || flags.dryRun);
+        if (dryRun) {
+          const { GoogleDriveRadarService } = await import("../radar/drive-radar.js");
+          const svc = new GoogleDriveRadarService({ homeDir });
+          if (mode === "search") {
+            const hits = svc.search(query || "", 8);
+            console.log(JSON.stringify({ ok: true, query, hits }, null, 2));
+          } else {
+            const digest = await svc.buildDailyPush({
+              forceEvergreenNext: Boolean(flags.next),
+              dryRun: true,
+            });
+            console.log(flags.json ? JSON.stringify(digest, null, 2) : digest.markdown || digest.spokenSummary);
+          }
+          break;
+        }
+        const res = await ipc.call(
+          "chief.drive",
+          {
+            mode: mode === "search" ? "search" : "daily",
+            query,
+            next: Boolean(flags.next),
+            dryRun,
+          },
+          60000
+        );
+        console.log(flags.json ? JSON.stringify(res, null, 2) : res.markdown || res.spokenSummary);
+        break;
+      }
+      if (chiefSub === "proactive") {
+        const pSub = (positional[1] || "status").toLowerCase();
+        const dryRun = Boolean(flags["dry-run"] || flags.dryRun);
+        if (pSub === "test") {
+          const kind = typeof flags.kind === "string" ? flags.kind : positional[2] || "drive";
+          if (dryRun) {
+            const { MailSecretaryService } = await import("../mail/mail-service.js");
+            const { ChiefAgentHub } = await import("../chief/chief-agent-hub.js");
+            const mail = new MailSecretaryService({ homeDir });
+            const hub = new ChiefAgentHub({ homeDir, mail });
+            try {
+              const normKind = kind === "mail" || kind === "meeting" ? kind : "drive";
+              const card = await hub.proactive.buildTestCard(normKind, Date.now(), true);
+              console.log(JSON.stringify({ ok: true, dryRun: true, card }, null, 2));
+            } finally {
+              hub.dispose();
+              mail.dispose();
+            }
+            break;
+          }
+          const res = await ipc.call("chief.proactive.test", { kind, dryRun }, 60000);
+          console.log(JSON.stringify(res, null, 2));
+          break;
+        }
+        if (pSub === "tick") {
+          const res = await ipc.call("chief.proactive.tick", {}, 60000);
+          console.log(JSON.stringify(res, null, 2));
+          break;
+        }
+        const res = await ipc.call("chief.proactive.status", {}, 30000);
+        console.log(JSON.stringify(res, null, 2));
         break;
       }
       printStructuredHelp("mail");

@@ -149,30 +149,41 @@ describe("ProactiveChiefEngine", () => {
       const todayEvents: DingTalkEventItem[] = [
         {
           id: "ev_afternoon",
+          calendarId: "primary",
           title: "AI Agent 架构评审",
           startTime: localIso(2026, 12, 9, 15, 0),
           endTime: localIso(2026, 12, 9, 16, 0),
           location: "3楼会议室",
           organizer: "王明",
           attendees: ["王明", "李华"],
+          description: "",
+          status: "confirmed",
         },
       ];
       const tomorrowEvents: DingTalkEventItem[] = [
         {
           id: "ev_early_tomorrow",
+          calendarId: "primary",
           title: "晨间项目同步会",
           startTime: localIso(2026, 12, 10, 9, 0),
           endTime: localIso(2026, 12, 10, 9, 30),
           location: "钉钉线上",
           organizer: "陈总",
+          attendees: [],
+          description: "",
+          status: "confirmed",
         },
         {
           id: "ev_late_tomorrow",
+          calendarId: "primary",
           title: "下午客户交流",
           startTime: localIso(2026, 12, 10, 14, 30),
           endTime: localIso(2026, 12, 10, 15, 30),
           location: "钉钉线上",
           organizer: "陈总",
+          attendees: [],
+          description: "",
+          status: "confirmed",
         },
       ];
 

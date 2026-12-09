@@ -8,6 +8,7 @@ import { startBunWanRelayServer } from "../../wan-relay/server.mjs";
 import {
   ChiefAgentHub,
   DingTalkWorkspaceBridge,
+  GoogleDriveRadarService,
   type DwsCommandRunner,
 } from "../src/chief/index.js";
 import {
@@ -227,6 +228,19 @@ describe("OMS Chief-of-Staff Hub (DingTalk + Mail + HF Radar + Meeting Prep)", (
       llmInvoker: async () => null,
     });
 
+    const driveDir = path.join(home, "mock-drive");
+    fs.mkdirSync(driveDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(driveDir, "RSI-Note.md"),
+      "# RSI 递归自我改进核心脉络\n总结自主研究闭环与评估指标。\n",
+      "utf8"
+    );
+    const driveRadar = new GoogleDriveRadarService({
+      homeDir: home,
+      watchPaths: [driveDir],
+      llmInvoker: async () => null,
+    });
+
     const pushedDocs: string[] = [];
     const dispatchedPrompts: string[] = [];
     const hub = new ChiefAgentHub({
@@ -234,6 +248,7 @@ describe("OMS Chief-of-Staff Hub (DingTalk + Mail + HF Radar + Meeting Prep)", (
       mail,
       dingtalk,
       hfRadar,
+      driveRadar,
       llmInvoker: async () => null,
       hooks: {
         getOpenCommitments: () => [{ title: "完成模型压测", dueHint: "今天" }],
@@ -285,7 +300,12 @@ describe("OMS Chief-of-Staff Hub (DingTalk + Mail + HF Radar + Meeting Prep)", (
         fetcher: async () => SAMPLE_HF_MODELS,
         llmInvoker: async () => null,
       });
-      const hub2 = new ChiefAgentHub({ homeDir: home2, mail, dingtalk, hfRadar: radar2 });
+      const driveRadar2 = new GoogleDriveRadarService({
+        homeDir: home2,
+        watchPaths: [driveDir],
+        llmInvoker: async () => null,
+      });
+      const hub2 = new ChiefAgentHub({ homeDir: home2, mail, dingtalk, hfRadar: radar2, driveRadar: driveRadar2 });
       const morning0815 = new Date(2026, 11, 6, 8, 15, 0).getTime();
       expect((await hub2.runSchedulerTick(morning0815)).hfRefreshed).toBe(true);
       expect((await hub2.runSchedulerTick(morning0815 + 10_000)).hfRefreshed).toBe(false);
@@ -349,9 +369,25 @@ describe("OMS Chief-of-Staff Hub (DingTalk + Mail + HF Radar + Meeting Prep)", (
         });
         expect((opened.schedule as any).today[0].title).toBe("架构评审会");
         expect((opened.radar as any).items[0].id).toBe("Qwen/Qwen4-35B-A3B");
+        expect(opened.drive).toBeDefined();
       } finally {
         relay.stop(true);
       }
+
+      // 6. Google Drive radar & search + proactive dismiss tools
+      const driveDailyRes = await hub.executeTool("chief_drive_radar", { dryRun: true });
+      expect(driveDailyRes.ok).toBe(true);
+      expect(driveDailyRes.markdown).toContain("RSI");
+
+      const driveSearchRes = await hub.executeTool("chief_drive_search", { query: "递归自我改进" });
+      expect(driveSearchRes.ok).toBe(true);
+      expect((driveSearchRes.data?.hits as any[])?.length).toBeGreaterThan(0);
+
+      const dismissRes = await hub.executeTool("chief_proactive_dismiss", {
+        cardId: "meeting:ev1:pre_90m",
+        meetingEventKey: "ev1",
+      });
+      expect(dismissRes.ok).toBe(true);
     } finally {
       hub.dispose();
       mail.dispose();

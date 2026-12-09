@@ -353,6 +353,11 @@ export class OmsDaemon {
           }
           return { pushed, ttsPlayed };
         },
+        onSyncCompleted: async ({ syncedAtMs }) => {
+          try {
+            await this.chief?.proactive.handleMailSyncCompleted(syncedAtMs);
+          } catch {}
+        },
         onLog: (msg) => console.log(msg),
       },
     });
@@ -462,6 +467,36 @@ export class OmsDaemon {
           return { pushed, ttsPlayed };
         },
         publishCloudSnapshot: (snapshot) => this.session.publishChiefSnapshotToWan(snapshot),
+        deliverProactiveCard: async (card, { isQuietHours }) => {
+          if (!isQuietHours) {
+            this.showMacDesktopNotification(card.notificationTitle, card.notificationBody);
+          }
+          const tier = this.session.getActiveTier();
+          if (tier !== "DISCONNECTED") {
+            try {
+              await this.session.callPhone(
+                "chief.proactive_push",
+                {
+                  ...card,
+                  silentByHostQuietHours: isQuietHours,
+                } as unknown as Record<string, unknown>,
+                6000
+              );
+              return { deliveredVia: "direct" as const };
+            } catch {}
+          }
+          const queued = this.session.postWanMailboxEnvelope(
+            "agent_event",
+            card.priority,
+            {
+              eventType: "chief.proactive_card",
+              silentByHostQuietHours: isQuietHours,
+              card,
+            },
+            card.cardId
+          );
+          return { deliveredVia: queued ? ("mailbox" as const) : ("none" as const) };
+        },
         onLog: (msg) => console.log(msg),
       },
     });
@@ -5434,6 +5469,53 @@ export class OmsDaemon {
       }
       case "chief.daily_brief": {
         return await this.chief.executeTool("chief_daily_brief", params);
+      }
+      case "chief.drive": {
+        const mode = String(params.mode || "daily").toLowerCase();
+        if (mode === "search") {
+          return await this.chief.executeTool("chief_drive_search", params);
+        }
+        return await this.chief.executeTool("chief_drive_radar", params);
+      }
+      case "chief.proactive.status": {
+        return { ok: true, status: this.chief.proactive.getStatus() };
+      }
+      case "chief.proactive.config": {
+        const patch = params.patch && typeof params.patch === "object" ? params.patch : params;
+        const cfg = this.chief.proactive.updateConfig(patch as any);
+        return { ok: true, config: cfg };
+      }
+      case "chief.proactive.tick": {
+        const res = await this.chief.proactive.runTick();
+        return { ok: true, emittedCount: res.emitted.length, emitted: res.emitted };
+      }
+      case "chief.proactive.test": {
+        const rawKind = String(params.kind || "drive").toLowerCase();
+        const kind: "mail" | "meeting" | "drive" =
+          rawKind === "mail" || rawKind === "meeting" ? rawKind : "drive";
+        const dryRun = Boolean(params.dryRun);
+        const card = await this.chief.proactive.buildTestCard(kind, Date.now(), true);
+        if (dryRun) {
+          return { ok: true, dryRun: true, card };
+        }
+        const tier = this.session.getActiveTier();
+        let deliveredVia: "direct" | "mailbox" | "none" = "none";
+        if (tier !== "DISCONNECTED") {
+          try {
+            await this.session.callPhone("chief.proactive_push", card as unknown as Record<string, unknown>, 6000);
+            deliveredVia = "direct";
+          } catch {}
+        }
+        if (deliveredVia === "none") {
+          const queued = this.session.postWanMailboxEnvelope(
+            "agent_event",
+            card.priority,
+            { eventType: "chief.proactive_card", card },
+            card.cardId
+          );
+          if (queued) deliveredVia = "mailbox";
+        }
+        return { ok: true, deliveredVia, card };
       }
 
       default:

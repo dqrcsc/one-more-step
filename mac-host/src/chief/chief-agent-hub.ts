@@ -3,11 +3,16 @@ import path from "node:path";
 import type { MailSecretaryService } from "../mail/mail-service.js";
 import { createDefaultMailLlmInvoker, type MailLlmInvoker } from "../mail/mail-triage.js";
 import { HuggingFaceRadarService, type HfRadarSnapshot } from "../radar/hf-radar.js";
+import { GoogleDriveRadarService } from "../radar/drive-radar.js";
 import {
   DingTalkWorkspaceBridge,
   type DingTalkEventItem,
   type DingTalkTodoItem,
 } from "./dingtalk-bridge.js";
+import {
+  ProactiveChiefEngine,
+  type ProactiveCardDeliverer,
+} from "./proactive-engine.js";
 
 export interface ChiefAgentHooks {
   getOpenCommitments?: () => Array<{ title: string; dueHint?: string; source?: string }>;
@@ -28,6 +33,7 @@ export interface ChiefAgentHooks {
   publishCloudSnapshot?: (
     snapshot: Record<string, unknown>
   ) => Promise<{ ok: boolean; updatedAtMs?: number; error?: string }>;
+  deliverProactiveCard?: ProactiveCardDeliverer;
   onLog?: (msg: string) => void;
 }
 
@@ -64,6 +70,8 @@ function formatEventTimeWindow(ev: DingTalkEventItem): string {
 export class ChiefAgentHub {
   public readonly dingtalk: DingTalkWorkspaceBridge;
   public readonly hfRadar: HuggingFaceRadarService;
+  public readonly driveRadar: GoogleDriveRadarService;
+  public readonly proactive: ProactiveChiefEngine;
   private readonly homeDir: string;
   private readonly prepDir: string;
   private readonly mail: MailSecretaryService;
@@ -78,6 +86,7 @@ export class ChiefAgentHub {
     mail: MailSecretaryService;
     dingtalk?: DingTalkWorkspaceBridge;
     hfRadar?: HuggingFaceRadarService;
+    driveRadar?: GoogleDriveRadarService;
     llmInvoker?: MailLlmInvoker;
     hooks?: ChiefAgentHooks;
   }) {
@@ -93,7 +102,22 @@ export class ChiefAgentHub {
         homeDir: this.homeDir,
         llmInvoker: this.llmInvoker,
       });
+    this.driveRadar =
+      opts.driveRadar ||
+      new GoogleDriveRadarService({
+        homeDir: this.homeDir,
+        llmInvoker: this.llmInvoker,
+      });
     this.hooks = opts.hooks || {};
+    this.proactive = new ProactiveChiefEngine({
+      homeDir: this.homeDir,
+      mail: this.mail,
+      dingtalk: this.dingtalk,
+      driveRadar: this.driveRadar,
+      searchVaultNotes: this.hooks.searchVaultNotes,
+      deliverCard: this.hooks.deliverProactiveCard,
+      onLog: this.hooks.onLog,
+    });
   }
 
   public startScheduler(): void {
@@ -159,6 +183,7 @@ export class ChiefAgentHub {
     ]);
 
     const latestRadar = this.hfRadar.getCachedSnapshot(dateKey);
+    const driveSummary = this.driveRadar.getSnapshotSummary();
     const commitments = (this.hooks.getOpenCommitments?.() || []).slice(0, 10);
 
     return {
@@ -213,6 +238,7 @@ export class ChiefAgentHub {
             })),
           }
         : null,
+      drive: driveSummary,
       commitments,
     };
   }
@@ -235,7 +261,7 @@ export class ChiefAgentHub {
 
   public async runSchedulerTick(
     nowMs = Date.now()
-  ): Promise<{ hfRefreshed: boolean; cloudSnapshotPublished?: boolean }> {
+  ): Promise<{ hfRefreshed: boolean; cloudSnapshotPublished?: boolean; proactiveEmittedCount?: number }> {
     const cfg = this.hfRadar.getConfig();
     let hfRefreshed = false;
     if (cfg.enabled) {
@@ -252,15 +278,23 @@ export class ChiefAgentHub {
       }
     }
 
+    let proactiveEmittedCount = 0;
+    try {
+      const proactiveRes = await this.proactive.runTick(nowMs);
+      proactiveEmittedCount = proactiveRes.emitted.length;
+    } catch (err: any) {
+      this.hooks.onLog?.(`[chief] proactive tick failed: ${err?.message || err}`);
+    }
+
     let cloudSnapshotPublished = false;
     if (
       this.hooks.publishCloudSnapshot &&
-      (hfRefreshed || nowMs - this.lastCloudSnapshotAtMs >= 10 * 60_000)
+      (hfRefreshed || proactiveEmittedCount > 0 || nowMs - this.lastCloudSnapshotAtMs >= 10 * 60_000)
     ) {
       const res = await this.publishCloudSnapshotNow(nowMs);
       cloudSnapshotPublished = res.ok;
     }
-    return { hfRefreshed, cloudSnapshotPublished };
+    return { hfRefreshed, cloudSnapshotPublished, proactiveEmittedCount };
   }
 
   public async executeTool(
@@ -300,6 +334,28 @@ export class ChiefAgentHub {
         case "chief_dispatch_task":
         case "dispatch_mac_task":
           return await this.handleDispatchTask(args);
+
+        case "chief_drive_radar":
+        case "drive_radar":
+        case "drive_daily":
+          return await this.handleDriveRadar(args);
+
+        case "chief_drive_search":
+        case "drive_search":
+          return await this.handleDriveSearch(args);
+
+        case "chief_proactive_dismiss":
+        case "proactive_dismiss": {
+          const cardId = String(args.cardId || "").trim();
+          const meetingEventKey = typeof args.meetingEventKey === "string" ? args.meetingEventKey : undefined;
+          const res = this.proactive.dismissCard(cardId, meetingEventKey);
+          return {
+            ok: res.ok,
+            tool: "chief_proactive_dismiss",
+            spokenSummary: "好的，这项提醒已为你标记处理，不再重复打扰。",
+            data: { cardId, meetingEventKey },
+          };
+        }
 
         default:
           return {
@@ -813,6 +869,72 @@ export class ChiefAgentHub {
         ? `已经帮你把这个任务派给 Mac 后台的 ${res.backend || "智能体"} 开始执行了，你可以继续聊别的，做完后我会提醒你。`
         : `派单暂时没成功：${res.message || "请检查 Mac 后台状态"}`,
       data: res as unknown as Record<string, unknown>,
+    };
+  }
+
+  private async handleDriveRadar(args: Record<string, any>): Promise<ChiefToolExecutionResult> {
+    const digest = await this.driveRadar.buildDailyPush({
+      forceEvergreenNext: Boolean(args.next || args.forceEvergreenNext),
+      dryRun: Boolean(args.dryRun),
+    });
+    return {
+      ok: digest.ok,
+      tool: "chief_drive_radar",
+      spokenSummary: digest.spokenSummary,
+      markdown: digest.markdown,
+      data: {
+        mode: digest.mode,
+        dateKey: digest.dateKey,
+        title: digest.title,
+        subtitle: digest.subtitle,
+        items: digest.items,
+        rootPaths: digest.rootPaths,
+      },
+      error: digest.error,
+    };
+  }
+
+  private async handleDriveSearch(args: Record<string, any>): Promise<ChiefToolExecutionResult> {
+    const query = String(args.query || args.q || "").trim();
+    if (!query) {
+      const summary = this.driveRadar.getSnapshotSummary();
+      return {
+        ok: summary.ok,
+        tool: "chief_drive_search",
+        spokenSummary: summary.ok
+          ? `你的 Google Drive 监控目录下共有 ${summary.totalDocs} 份文档和 ${summary.totalIndexPapers} 篇索引论文，包括：${summary.recentTitles.slice(0, 3).join("、")}。你想查哪个主题？`
+          : "当前未检测到本机 Google Drive 监控目录。",
+        data: summary as unknown as Record<string, unknown>,
+      };
+    }
+    const limit = typeof args.limit === "number" ? Math.min(12, Math.max(1, args.limit)) : 6;
+    const hits = this.driveRadar.search(query, limit);
+    if (hits.length === 0) {
+      return {
+        ok: true,
+        tool: "chief_drive_search",
+        spokenSummary: `在你的 Google Drive 调研目录里暂时没有搜到和「${query}」直接相关的笔记或论文。`,
+        data: { query, hits: [] },
+      };
+    }
+    const markdown = [
+      `在你的 Google Drive 中找到 **${hits.length} 条** 与「${query}」相关的研究资料：`,
+      "",
+      ...hits.map(
+        (h, i) =>
+          `${i + 1}. **${h.title}**（${h.folder}）\n   - ${h.snippet || h.relPath}${h.url ? `\n   - 链接：${h.url}` : ""}`
+      ),
+    ].join("\n");
+    const spoken = `在你的 Google Drive 里找到${hits.length}条关于${query}的资料，最相关的是${hits
+      .slice(0, 2)
+      .map((h) => h.title)
+      .join("和")}。`;
+    return {
+      ok: true,
+      tool: "chief_drive_search",
+      spokenSummary: spoken,
+      markdown,
+      data: { query, hits },
     };
   }
 }

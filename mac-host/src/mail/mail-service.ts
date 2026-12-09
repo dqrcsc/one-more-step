@@ -32,6 +32,7 @@ export interface MailSecretaryHooks {
     brief: MailBriefingRecord,
     opts: { pushToPhone: boolean; speakTts: boolean }
   ) => Promise<{ pushed: boolean; ttsPlayed: boolean }>;
+  onSyncCompleted?: (summary: { syncedAtMs: number; insertedTotal: number }) => Promise<void> | void;
   onLog?: (msg: string) => void;
 }
 
@@ -291,7 +292,14 @@ export class MailSecretaryService {
       for (const account of targets) {
         results.push(await this.syncSingleAccount(account, cfg));
       }
-      return { ok: true, syncedAtMs: Date.now(), results };
+      const syncedAtMs = Date.now();
+      const insertedTotal = results.reduce((acc, r) => acc + r.inserted, 0);
+      if (this.hooks.onSyncCompleted) {
+        try {
+          await this.hooks.onSyncCompleted({ syncedAtMs, insertedTotal });
+        } catch {}
+      }
+      return { ok: true, syncedAtMs, results };
     } finally {
       this.syncInFlight = false;
     }

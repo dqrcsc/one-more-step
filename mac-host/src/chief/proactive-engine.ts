@@ -742,11 +742,15 @@ export class ProactiveChiefEngine {
       const sched = await this.dingtalk.getSchedule("today").catch(() => ({ ok: false, range: "today" as const, count: 0, events: [] }));
       const ev: DingTalkEventItem = sched.events[0] || {
         id: `demo_${suffix}`,
+        calendarId: "primary",
         title: "产品与技术方案评审会",
         startTime: new Date(nowMs + 90 * 60_000).toISOString(),
         endTime: new Date(nowMs + 150 * 60_000).toISOString(),
         location: "钉钉线上会议",
         organizer: "产品负责人",
+        attendees: [],
+        description: "",
+        status: "confirmed",
       };
       const card = this.buildMeetingPrepCard(ev, "pre_90m", nowMs);
       return {
