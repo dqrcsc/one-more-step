@@ -272,7 +272,7 @@ const HELP_SECTIONS: Record<string, string> = {
   oms chief drive [daily|search <kw>] [--next] [--dry-run]
                                                 扫描 Google Drive 调研目录生成每日推送或检索论文笔记
   oms chief proactive [status|tick|test --kind mail|meeting|drive] [--dry-run]
-                                                查看/触发/实测主动参谋推送卡片（直推手机随身秘书对话）`,
+                                                查看/触发/实测主动参谋推送卡片（直推手机随行助理对话）`,
 };
 
 const CMD_TO_HELP_SECTION: Record<string, string> = {

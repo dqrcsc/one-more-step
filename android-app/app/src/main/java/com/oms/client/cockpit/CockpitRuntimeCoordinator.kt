@@ -695,7 +695,7 @@ class CockpitRuntimeCoordinator(
 
         val devPrompt = buildString {
             append(baseDevPrompt)
-            append("\n\n【v4.5 首席随身秘书（Chief-of-Staff 主 Agent）端/Mac 分流与多步工具准则】：")
+            append("\n\n【v4.5 首席随行助理（Chief-of-Staff 主 Agent）端/Mac 分流与多步工具准则】：")
             append("\n- 你已挂载原生多步工具（最多 6 步串联），涵盖：**随身总管实况工具（邮箱 `chief_check_mail`/`chief_mail_action`、钉钉日程待办 `chief_check_schedule`、自动联动备会 `chief_prepare_meeting`、HuggingFace 每日热门模型雷达 `chief_hf_radar`、Google Drive 论文与调研雷达/检索 `chief_drive_radar`/`chief_drive_search`、一键综合简报 `chief_daily_brief`）**、日程/待办/知识库只读检索、手机应用与导航、**可配置 Mac 多智能体调度（`mac_agent_dispatch`、`routing_policy_manage`、`mac_agent_inspect_diff`）**、以及 **AI 多镜头影视工坊与音乐制作工坊（`studio_plan_video`、`studio_plan_song`）**。")
             append("\n- 【首席秘书优先直连工具】：")
             append("\n  · 问邮箱有没有需要关注的/重要邮件 → 立即调用 `chief_check_mail`；要求回复邮件先调用 `chief_mail_action(action=\"draft_reply\")` 给用户确认草稿，**绝不在用户明确确认前调用 `send_draft(confirmed=true)`**。")
@@ -1382,7 +1382,7 @@ class CockpitRuntimeCoordinator(
                             title = "打开网页：$title",
                             target = url,
                             extra = title,
-                            detail = "在内置免 VPN 应用舱打开",
+                            detail = "在内置免 VPN 伴读浏览器打开",
                             requiresConfirm = false
                         )
                     )
@@ -1391,7 +1391,7 @@ class CockpitRuntimeCoordinator(
                     callId = inv.callId,
                     name = inv.name,
                     outputJson = MiniJson.stringify(linkedMapOf("ok" to url.isNotBlank(), "url" to url)),
-                    stepBadge = "已在应用舱打开网页"
+                    stepBadge = "已在伴读浏览器打开网页"
                 )
             }
 
@@ -3966,7 +3966,7 @@ class CockpitRuntimeCoordinator(
             withContext(Dispatchers.Main) {
                 if (resp?.optBoolean("ok", false) == true) {
                     com.oms.client.ui.theme.OmsFeedbackController.show(
-                        "已触发测试卡片，请查看「随身秘书」对话",
+                        "已触发测试卡片，请查看「随行助理」对话",
                         com.oms.client.ui.theme.OmsToastKind.SUCCESS
                     )
                 } else {
@@ -4152,7 +4152,7 @@ class CockpitRuntimeCoordinator(
                     threadId = rep.watch.threadId,
                     role = "assistant",
                     content = rep.assistantMarkdown,
-                    modelUsed = "随身助理·主动盯办",
+                    modelUsed = "随行助理·主动盯办",
                     richCards = listOf(followUpCard),
                     toolBadges = listOf("后台盯办已回执"),
                     status = "DONE",
@@ -4876,7 +4876,7 @@ class CockpitRuntimeCoordinator(
             edgeStore.markBrowserUrlCurated(canonicalUrl)
             edgeStore.enqueuePendingBrowserCurate(reqJson)
             syncLocalFallbackMemoryCenter()
-            onComplete?.invoke(true, "随身助理已记住核心要点，连上电脑后将自动归入知识库")
+            onComplete?.invoke(true, "随行助理已记住核心要点，连上电脑后将自动归入知识库")
         }
     }
 

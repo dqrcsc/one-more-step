@@ -813,11 +813,11 @@ export class ProactiveChiefEngine {
       cardId: `mail:test:${suffix}`,
       kind: "mail_alert",
       title: first ? `✉️ 重要邮件摘要：${first.subject.slice(0, 34)}` : "✉️ 重要邮件摘要（测试）",
-      subtitle: first ? `发件人：${first.fromName || first.fromEmail}` : "随身秘书邮件提醒测试",
+      subtitle: first ? `发件人：${first.fromName || first.fromEmail}` : "随行助理邮件提醒测试",
       assistantMarkdown: first
         ? `帮你整理了这封邮件的重点：\n- **发件人**：${first.fromName || first.fromEmail}\n- **主题**：${first.subject}\n- **摘要**：${first.oneLineSummary || first.snippet}\n\n需要我帮你起草回复吗？`
         : "这是一条主动邮件提醒测试：当收到紧急或需要回复的新邮件时，我会第一时间提炼摘要推到这里，你可以一键让我起草回复。",
-      notificationTitle: first ? `✉️ ${first.fromName || first.fromEmail}` : "✉️ 随身秘书邮件提醒",
+      notificationTitle: first ? `✉️ ${first.fromName || first.fromEmail}` : "✉️ 随行助理邮件提醒",
       notificationBody: first ? `${first.subject} — ${(first.oneLineSummary || "").slice(0, 70)}` : "主动邮件摘要卡片测试",
       actions: [
         {

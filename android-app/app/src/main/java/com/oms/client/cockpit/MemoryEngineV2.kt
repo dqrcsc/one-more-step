@@ -169,7 +169,7 @@ object MemoryPromptComposer {
         val cappedBody = if (body.length <= MAX_TOTAL_CHARS) body else body.take(MAX_TOTAL_CHARS) + "…"
         return """
             |<PERSONAL_SECRETARY_MEMORY>
-            |你是用户的长期随身助理，拥有跨对话的持续结构化记忆。回答时自然承接以下背景，不要机械复述。
+            |你是用户的长期随行助理，拥有跨对话的持续结构化记忆。回答时自然承接以下背景，不要机械复述。
             |当用户明确说「记住… / 以后都… / 忘掉… / 改一下偏好」时，优先调用 `memory_manage` 立即落库；若用户顺口提到待办承诺，可调 `todo_manage` 或在末尾附 `[COMMITMENT:事项|时间提示]`。
             |$cappedBody
             |</PERSONAL_SECRETARY_MEMORY>

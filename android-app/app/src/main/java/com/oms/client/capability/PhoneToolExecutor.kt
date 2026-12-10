@@ -141,7 +141,7 @@ object PhoneToolExecutor {
     suspend fun execute(
         context: Context,
         action: ProposedPhoneToolAction,
-        onOpenInWebAppHub: ((url: String, title: String) -> Unit)? = null
+        onOpenInCompanionBrowser: ((url: String, title: String) -> Unit)? = null
     ): PhoneToolExecResult {
         return when (action.tool) {
             "launch_app" -> {
@@ -159,11 +159,11 @@ object PhoneToolExecutor {
 
             "open_in_browser" -> {
                 val url = action.target.trim()
-                if (onOpenInWebAppHub != null && url.startsWith("http", ignoreCase = true)) {
+                if (onOpenInCompanionBrowser != null && url.startsWith("http", ignoreCase = true)) {
                     withContext(Dispatchers.Main) {
-                        onOpenInWebAppHub(url, action.extra.ifBlank { action.title })
+                        onOpenInCompanionBrowser(url, action.extra.ifBlank { action.title })
                     }
-                    PhoneToolExecResult(true, "已在免 VPN 应用舱打开网页")
+                    PhoneToolExecResult(true, "已在免 VPN 伴读浏览器打开网页")
                 } else {
                     val (ok, err) = AppLauncherHelper.openUrl(context, url)
                     PhoneToolExecResult(ok, if (ok) "已在浏览器打开" else (err ?: "打开网页失败"))

@@ -58,7 +58,7 @@ object AssistantToolCatalog {
         ),
         AssistantToolSpec(
             name = "todo_manage",
-            description = "管理随身助理的待办/未闭环事项：list(列出)、add(新增待办)、toggle(完成或取消完成指定id)。",
+            description = "管理随行助理的待办/未闭环事项：list(列出)、add(新增待办)、toggle(完成或取消完成指定id)。",
             parametersSchema = objSchema(
                 props = mapOf(
                     "action" to stringProp("list | add | toggle"),
@@ -123,7 +123,7 @@ object AssistantToolCatalog {
         ),
         AssistantToolSpec(
             name = "phone_open_webapp",
-            description = "在内置免VPN应用舱打开指定网址（支持 YouTube/Google/GitHub/X 等直达）。",
+            description = "在内置免VPN伴读浏览器打开指定网址（支持 YouTube/Google/GitHub/X/论文 等直达与一键入库）。",
             parametersSchema = objSchema(
                 props = mapOf(
                     "url" to stringProp("完整 https 网址"),

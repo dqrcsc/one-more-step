@@ -5860,6 +5860,6 @@ export class OmsDaemon {
       return `- [${kind}] 《${item.title}》 (${item.url})${summary ? `\n  提炼摘要: ${summary}` : ""}${paths ? `\n  本地知识库路径: ${paths}` : ""}`;
     });
 
-    return `${prompt}\n\n---\n[青简·伴读知识库上下文同步（用户近期在应用舱查看并沉淀的内容，可直接读取本地路径保持上下文一致）]\n${refLines.join("\n")}`;
+    return `${prompt}\n\n---\n[青简·伴读知识库上下文同步（用户近期在伴读浏览器查看并沉淀的内容，可直接读取本地路径保持上下文一致）]\n${refLines.join("\n")}`;
   }
 }

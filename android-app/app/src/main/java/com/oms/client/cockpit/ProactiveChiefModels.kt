@@ -112,7 +112,7 @@ object ProactiveChiefParser {
             }
         }
 
-        val effectiveTitle = title.ifBlank { "随身秘书提醒" }
+        val effectiveTitle = title.ifBlank { "随行助理提醒" }
         val effectiveNotifTitle = obj.optString("notificationTitle", "").trim().ifBlank { effectiveTitle }
         val effectiveNotifBody = obj.optString("notificationBody", "").trim()
             .ifBlank { body.replace(Regex("[#*`>]+"), "").take(96) }

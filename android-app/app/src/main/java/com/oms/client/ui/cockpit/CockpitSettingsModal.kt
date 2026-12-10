@@ -1800,7 +1800,7 @@ private fun ProactiveChiefSettingsPane(coordinator: CockpitRuntimeCoordinator) {
                 Spacer(modifier = Modifier.height(6.dp))
                 SettingSwitchRow(
                     title = "开启主动参谋提醒",
-                    subtitle = "所有主动提醒统一送入置顶「随身秘书」对话流，可随时按项微调或暂停",
+                    subtitle = "所有主动提醒统一送入置顶「随行助理」对话流，可随时按项微调或暂停",
                     checked = config.enabled,
                     onCheckedChange = { on ->
                         coordinator.vibrateTick()
@@ -1962,7 +1962,7 @@ private fun ProactiveChiefSettingsPane(coordinator: CockpitRuntimeCoordinator) {
                 Text("夜间免打扰静默时段", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "静默时段内的主动消息仍会安静写入「随身秘书」对话流，但通知无声不震动",
+                    text = "静默时段内的主动消息仍会安静写入「随行助理」对话流，但通知无声不震动",
                     color = palette.textTertiary,
                     fontSize = 12.sp,
                     lineHeight = 17.sp
@@ -2002,7 +2002,7 @@ private fun ProactiveChiefSettingsPane(coordinator: CockpitRuntimeCoordinator) {
                 Text("即时体验与测试", color = palette.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "立即让 Mac 向「随身秘书」推送一条测试卡片，验证通知与交互按钮",
+                    text = "立即让 Mac 向「随行助理」推送一条测试卡片，验证通知与交互按钮",
                     color = palette.textTertiary,
                     fontSize = 12.sp
                 )

@@ -115,4 +115,26 @@ class ProactiveChiefModelsTest {
         }
         assertFalse(ProactiveQuietHours.isQuietForConfig(parsed, cal0900.timeInMillis))
     }
+
+    @Test
+    fun usesSuixingAssistantFallbackTitleAndMigratesLegacyThreadTitle() {
+        val fallbackPayload = ProactiveChiefParser.parsePayload(
+            JSONObject()
+                .put("cardId", "drive:fallback:1")
+                .put("kind", "drive_daily")
+                .put("assistantMarkdown", "今日调研速览")
+        )
+        assertNotNull(fallbackPayload)
+        assertEquals("随行助理提醒", fallbackPayload!!.title)
+
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val repo = ChatMemoryRepository(ctx)
+        repo.ensureProactiveSecretaryThread()
+        // Simulate legacy v4.6.0 thread title in SQLite and verify migration to 随行助理
+        repo.renameThread(ChatMemoryRepository.PROACTIVE_SECRETARY_THREAD_ID, "随身秘书")
+        val migrated = repo.ensureProactiveSecretaryThread()
+        assertEquals(ChatMemoryRepository.PROACTIVE_SECRETARY_THREAD_ID, migrated.threadId)
+        assertEquals("随行助理", migrated.title)
+        repo.close()
+    }
 }

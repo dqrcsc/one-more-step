@@ -845,7 +845,7 @@ fun LiveVoiceAndGlassModal(
             val capsule = OmsApplication.instance?.edgeStore?.loadContextCapsule()
             val proactiveCtx = coordinator.consumeLiveVoiceInitialContext()
             val mergedCtx = listOfNotNull(
-                proactiveCtx?.let { "【用户刚从随身秘书卡片切入语音，优先围绕此话题展开】\n$it" },
+                proactiveCtx?.let { "【用户刚从随行助理卡片切入语音，优先围绕此话题展开】\n$it" },
                 capsule?.nowSummary?.takeIf { it.isNotBlank() }
             ).joinToString("\n\n")
             coordinator.liveVoiceController.start(
@@ -872,7 +872,7 @@ fun LiveVoiceAndGlassModal(
             val capsule = OmsApplication.instance?.edgeStore?.loadContextCapsule()
             val proactiveCtx = coordinator.consumeLiveVoiceInitialContext()
             val mergedCtx = listOfNotNull(
-                proactiveCtx?.let { "【用户刚从随身秘书卡片切入语音，优先围绕此话题展开】\n$it" },
+                proactiveCtx?.let { "【用户刚从随行助理卡片切入语音，优先围绕此话题展开】\n$it" },
                 capsule?.nowSummary?.takeIf { it.isNotBlank() }
             ).joinToString("\n\n")
             coordinator.liveVoiceController.start(
@@ -978,7 +978,7 @@ fun LiveVoiceAndGlassModal(
                     val isWalk = selectedMode == RealtimeBackendMode.OPENAI_WALK_TALK
                     LiveModeChip(
                         icon = OmsIcons.Waveform,
-                        label = "随身秘书通话",
+                        label = "随行助理通话",
                         selected = isWalk,
                         onClick = { selectedMode = RealtimeBackendMode.OPENAI_WALK_TALK }
                     )

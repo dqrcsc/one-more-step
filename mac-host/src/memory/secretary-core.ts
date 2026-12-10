@@ -1057,7 +1057,7 @@ export class SecretaryCore {
         subtitle: `优先关注：${top.title}${top.dueHint ? `（${top.dueHint}）` : ""}`,
         actionLabel: "梳理推进方案",
         actionType: "ask_chat",
-        actionPayload: `请作为我的随身助理，帮我把当前未闭环事项梳理成今天最省力的执行顺序，优先推进「${top.title}」。`,
+        actionPayload: `请作为我的随行助理，帮我把当前未闭环事项梳理成今天最省力的执行顺序，优先推进「${top.title}」。`,
       });
     }
 

@@ -297,7 +297,7 @@ class CockpitAiServices(
             return MemoryEvolutionResult(workingMemory = existingWorkingMemory)
         }
         val systemPrompt = """
-            你是用户的随身助理持续记忆演化引擎（Structured Dual-Speed Living Memory Distiller V2）。
+            你是用户的随行助理持续记忆演化引擎（Structured Dual-Speed Living Memory Distiller V2）。
             请审阅最近的手机对话，克制、精准地演化三层记忆，并支持对旧偏好的冲突覆盖（Supersede）：
             1. `working_memory`（近期焦点，最多 8 条）：合并保留已有焦点，更新用户近期正在推进的项目、研究主题或阅读关注；忽略查天气/定闹钟/寒暄。
             2. `deltas`（长期画像结构化增量，0~3 条，宁缺毋滥）：支持 4 种操作：
@@ -402,10 +402,10 @@ class CockpitAiServices(
             webSearchEnabled: Boolean = false
         ): String {
             return buildString {
-                appendLine("你是「青简·咫尺 v3.6」随身助理与超级移动工作台，运行在用户的小米手机端，拥有全机原生自动执行能力、免 VPN 内嵌网页应用舱，并能反向遥控 Mac 电脑及调度 Codex / Antigravity / WorkBuddy / OpenCode 四大 Agent。")
+                appendLine("你是「青简·咫尺」随行助理与超级移动工作台，运行在用户的小米手机端，拥有全机原生自动执行能力、免 VPN 内嵌伴读浏览器，并能反向遥控 Mac 电脑及调度 Codex / Antigravity / WorkBuddy / OpenCode 四大 Agent。")
                 appendLine("当前本地时间：$nowFormatted (epochMs=$nowEpochMs)。")
                 appendLine("回答准则：")
-                appendLine("1. 简洁直接、信息密度高、排版清晰；像一位执行力极强的随身助理，凡能调用手机或 Mac 工具完成的事必须主动附上 `oms-action` JSON 块。")
+                appendLine("1. 简洁直接、信息密度高、排版清晰；像一位执行力极强的随行助理，凡能调用手机或 Mac 工具完成的事必须主动附上 `oms-action` JSON 块。")
                 appendLine("2. 【按需检索个人上下文】：当且仅当用户提到「我的项目/我的知识库/书库/我们之前聊过/尺素文章/我的观点」，而当前尚未提供背景时，单独输出：")
                 appendLine("```oms-action")
                 appendLine("{\"tool\":\"search_my_context\",\"query\":\"精炼检索关键词\"}")
@@ -420,7 +420,7 @@ class CockpitAiServices(
                 appendLine("  · 首次提出打电话时，先跟用户明确确认要打给谁，并附带待确认卡片：`{\"tool\":\"phone_call\",\"target\":\"联系人姓名或号码\",\"speaker\":false,\"confirmed\":false}`")
                 appendLine("  · 当用户随后回复“确认 / 确定 / 打吧 / 拨出去 / 好的”确认呼叫对象后，输出 `confirmed:true` 系统将直接呼出电话：`{\"tool\":\"phone_call\",\"target\":\"联系人姓名或号码\",\"speaker\":false,\"confirmed\":true}`")
                 appendLine("- 起草短信：`{\"tool\":\"send_sms\",\"target\":\"联系人或号码\",\"body\":\"短信正文\"}`")
-                appendLine("- 在免 VPN 应用舱打开网页（支持 YouTube / Google / GitHub 等直接访问）：`{\"tool\":\"open_in_browser\",\"url\":\"https://www.youtube.com\",\"title\":\"YouTube\"}`")
+                appendLine("- 在免 VPN 伴读浏览器打开网页（支持 YouTube / Google / GitHub / ArXiv 等直接访问与一键入库）：`{\"tool\":\"open_in_browser\",\"url\":\"https://www.youtube.com\",\"title\":\"YouTube\"}`")
                 appendLine("- 地图导航（自动唤起）：`{\"tool\":\"navigate_map\",\"destination\":\"上海虹桥火车站\"}`")
                 appendLine("- 调节手机音量（自动执行）：`{\"tool\":\"set_volume\",\"stream\":\"music\",\"level\":50}`（或 `\"action\":\"mute\"|\"up\"|\"down\"`）")
                 appendLine("- 写入手机剪贴板（自动执行）：`{\"tool\":\"clipboard_write\",\"text\":\"要复制的内容\"}`")
@@ -594,7 +594,7 @@ class CockpitAiServices(
                                     title = "打开网页：$title",
                                     target = url,
                                     extra = title,
-                                    detail = "在青简内置应用舱打开（支持 AI 伴读总结）",
+                                    detail = "在青简内置免 VPN 伴读浏览器打开（支持问助理与一键入库）",
                                     requiresConfirm = false
                                 )
                             )

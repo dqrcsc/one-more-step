@@ -901,18 +901,14 @@ private fun ChisuImmersiveReaderScreen(
                         ChisuMetaChip(label = "约 $estReadMin 分钟")
                     }
                     if (sourceUrl.isNotBlank()) {
+                        val urlOpener = LocalOmsUrlOpener.current
                         val chipShape = RoundedCornerShape(10.dp)
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier
                                 .omsBounceClick(scaleDown = 0.94f, shape = chipShape) {
-                                    runCatching {
-                                        context.startActivity(
-                                            Intent(Intent.ACTION_VIEW, Uri.parse(sourceUrl))
-                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        )
-                                    }
+                                    openHttpOrExternalUrl(context, urlOpener, sourceUrl, displayTitle)
                                 }
                                 .background(palette.accentSoft, chipShape)
                                 .border(0.6.dp, palette.accent.copy(alpha = 0.35f), chipShape)
@@ -1071,16 +1067,12 @@ private fun ChisuImmersiveReaderScreen(
                                     )
                                 }
                                 if (sourceUrl.isNotBlank()) {
+                                    val urlOpener = LocalOmsUrlOpener.current
                                     OmsPrimaryButton(
                                         label = "打开原网页",
                                         icon = OmsIcons.Globe,
                                         onClick = {
-                                            runCatching {
-                                                context.startActivity(
-                                                    Intent(Intent.ACTION_VIEW, Uri.parse(sourceUrl))
-                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                )
-                                            }
+                                            openHttpOrExternalUrl(context, urlOpener, sourceUrl, displayTitle)
                                         }
                                     )
                                 }

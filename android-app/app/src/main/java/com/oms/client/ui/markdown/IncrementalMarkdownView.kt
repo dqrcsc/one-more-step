@@ -3,9 +3,9 @@ package com.oms.client.ui.markdown
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.BitmapFactory
-import android.net.Uri
+import com.oms.client.ui.cockpit.LocalOmsUrlOpener
+import com.oms.client.ui.cockpit.openHttpOrExternalUrl
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -214,6 +214,7 @@ fun IncrementalMarkdownView(
 
         // 3. Sleek Grounding Citation Pills
         if (sources.isNotEmpty()) {
+            val urlOpener = LocalOmsUrlOpener.current
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -228,12 +229,7 @@ fun IncrementalMarkdownView(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier
                             .omsBounceClick(scaleDown = 0.95f, shape = pillShape) {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse(src.uri))
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    )
-                                }
+                                openHttpOrExternalUrl(context, urlOpener, src.uri, src.title)
                             }
                             .background(palette.subtleSurface, pillShape)
                             .border(0.6.dp, palette.hairline, pillShape)
@@ -462,24 +458,20 @@ private fun LinkableMarkdownText(
         return
     }
     var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val urlOpener = LocalOmsUrlOpener.current
     Text(
         text = annotated,
         color = color,
         fontSize = fontSize,
         lineHeight = lineHeight,
         onTextLayout = { layoutResult = it },
-        modifier = modifier.pointerInput(annotated) {
+        modifier = modifier.pointerInput(annotated, urlOpener) {
             detectTapGestures { offset ->
                 val lr = layoutResult ?: return@detectTapGestures
                 val idx = lr.getOffsetForPosition(offset)
                 val url = annotated.getStringAnnotations(tag = "URL", start = idx, end = idx)
                     .firstOrNull()?.item ?: return@detectTapGestures
-                runCatching {
-                    context.startActivity(
-                        Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }
+                openHttpOrExternalUrl(context, urlOpener, url)
             }
         }
     )
@@ -561,18 +553,14 @@ private fun MarkdownImageBlockView(
             }
         }
     } else if (src.startsWith("http://", ignoreCase = true) || src.startsWith("https://", ignoreCase = true)) {
+        val urlOpener = LocalOmsUrlOpener.current
         val pillShape = RoundedCornerShape(10.dp)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .omsBounceClick(scaleDown = 0.96f, shape = pillShape) {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(src))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
-                    }
+                    openHttpOrExternalUrl(context, urlOpener, src, cleanAlt)
                 }
                 .background(palette.subtleSurface, pillShape)
                 .border(0.6.dp, palette.hairline, pillShape)

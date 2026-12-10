@@ -57,7 +57,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -128,8 +128,7 @@ import java.util.Calendar
 enum class CockpitTab {
     CHAT,
     CHISU,
-    MISSION_HUB,
-    WEB_APPS
+    MISSION_HUB
 }
 
 data class SearchJumpRequest(
@@ -140,11 +139,11 @@ data class SearchJumpRequest(
 )
 
 /**
- * v3.5 Root Flagship Shell:
- * - Minimalist Contextual Top Bar + Bottom 4-Tab Bar (`工作台 · 尺素 · 协同 · 应用舱`)
- * - Auto-hiding Bottom Bar on deep immersive screens (Chat Thread, Chisu Reader, Agent Detail, Active WebView)
+ * Root Flagship Shell:
+ * - Minimalist Contextual Top Bar + Bottom 3-Tab Bar (`工作台 · 尺素 · 协同`)
+ * - Auto-hiding Bottom Bar on deep immersive screens (Chat Thread, Chisu Reader, Agent Detail)
+ * - On-Demand VPN-Free Companion Browser Modal routing all in-app external links via [LocalOmsUrlOpener]
  * - IDE-Grade Unified Navigation Drawer (Flat Collapsible Mac Project Tree + Chat History)
- * - Decoupled Full-Capability Workbench Home (`工作台`) + 120Hz Floating Pill Composer
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -193,16 +192,7 @@ fun OmsCockpitRootScreen() {
             coordinator.consumePendingOpenThread()
         }
     }
-    val webAppHubState = remember {
-        WebAppHubState(
-            onPersistTabs = { json -> app.edgeStore.saveOpenBrowserTabsJson(json) }
-        ).apply {
-            restoreFromJson(app.edgeStore.loadOpenBrowserTabsJson())
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose { webAppHubState.destroyWebView() }
-    }
+    var companionBrowserRequest by remember { mutableStateOf<CompanionBrowserRequest?>(null) }
 
     var showBotanicalCamera by remember { mutableStateOf(false) }
     var showLiveVoiceModal by remember { mutableStateOf(false) }
@@ -224,7 +214,6 @@ fun OmsCockpitRootScreen() {
     var missionDispatchNonce by remember { mutableLongStateOf(0L) }
     var missionSubViewTarget by remember { mutableStateOf<String?>(null) }
     var missionSubViewNonce by remember { mutableLongStateOf(0L) }
-    var webAppAddDialogNonce by remember { mutableLongStateOf(0L) }
     var renamingThread by remember { mutableStateOf<ChatThreadModel?>(null) }
     var renameInput by remember { mutableStateOf("") }
 
@@ -260,19 +249,17 @@ fun OmsCockpitRootScreen() {
         else -> palette.warning
     }
 
-    // Immersive state detection: hide bottom bar on deep views (including active WebView!) so YouTube/pages get 100% bottom height!
+    // Immersive state detection: hide bottom bar on deep views
     val isDeepChisuReader = currentTab == CockpitTab.CHISU && activeChisuDetail != null
     val isDeepAgentDetail = currentTab == CockpitTab.MISSION_HUB && selectedAgentSession != null
-    val isDeepWebBrowser = currentTab == CockpitTab.WEB_APPS && webAppHubState.isBrowsing
     val isTopLevelHome = when (currentTab) {
         CockpitTab.CHAT -> !isChatThreadOpen
         CockpitTab.CHISU -> activeChisuDetail == null
         CockpitTab.MISSION_HUB -> selectedAgentSession == null
-        CockpitTab.WEB_APPS -> !webAppHubState.isBrowsing
     }
     val isImeVisible = WindowInsets.ime.getBottom(density) > 0
     val showBottomBar = isTopLevelHome && !isImeVisible
-    val hideShellTopBar = isDeepChisuReader || isDeepAgentDetail || isDeepWebBrowser
+    val hideShellTopBar = isDeepChisuReader || isDeepAgentDetail
 
     // Predictive Back Gesture Hierarchy: Drawer -> Chat Thread -> Secondary Tab -> System Exit
     BackHandler(enabled = drawerState.isOpen) {
@@ -292,17 +279,22 @@ fun OmsCockpitRootScreen() {
         isChatThreadOpen = true
     }
 
-    fun openWebAppUrl(url: String?, title: String?) {
-        if (!url.isNullOrBlank()) {
-            webAppHubState.openUrl(url, title.orEmpty())
-        }
-        currentTab = CockpitTab.WEB_APPS
+    fun openCompanionBrowser(url: String?, title: String? = null) {
+        val cleanUrl = url?.trim().orEmpty()
+        if (cleanUrl.isBlank()) return
+        companionBrowserRequest = CompanionBrowserRequest(
+            url = cleanUrl,
+            title = title?.trim().orEmpty()
+        )
     }
 
+    CompositionLocalProvider(
+        LocalOmsUrlOpener provides { url, title -> openCompanionBrowser(url, title) }
+    ) {
     Box(modifier = Modifier.fillMaxSize().background(palette.canvas)) {
         ModalNavigationDrawer(
             drawerState = drawerState,
-            gesturesEnabled = drawerState.isOpen || !(currentTab == CockpitTab.WEB_APPS && webAppHubState.isBrowsing),
+            gesturesEnabled = true,
             drawerContent = {
                 CockpitUnifiedDrawerSheet(
                     coordinator = coordinator,
@@ -409,6 +401,10 @@ fun OmsCockpitRootScreen() {
                         scope.launch { drawerState.close() }
                         initialSettingsTab = tab
                         showSettingsModal = true
+                    },
+                    onOpenCompanionUrl = { url, title ->
+                        scope.launch { drawerState.close() }
+                        openCompanionBrowser(url, title)
                     }
                 )
             }
@@ -534,7 +530,6 @@ fun OmsCockpitRootScreen() {
                                 } else {
                                     "${agentProjects.size} 个项目 · ${agentSessions.size} 会话"
                                 }
-                                CockpitTab.WEB_APPS -> "青简 · 应用舱" to "内嵌网页与 AI 伴读"
                             }
 
                             Column(
@@ -594,32 +589,21 @@ fun OmsCockpitRootScreen() {
                                     badgeColor = connectionDotColor,
                                     onClick = { showQuickThemeSheet = true }
                                 )
-                                if (currentTab == CockpitTab.WEB_APPS) {
-                                    OmsCircleIconButton(
-                                        icon = OmsIcons.Plus,
-                                        contentDescription = "添加网页应用",
-                                        size = 38.dp,
-                                        iconSize = 19.dp,
-                                        contentColor = palette.textPrimary,
-                                        onClick = { webAppAddDialogNonce = System.nanoTime() }
-                                    )
-                                } else {
-                                    OmsCircleIconButton(
-                                        icon = OmsIcons.NewChat,
-                                        contentDescription = "开启新对话",
-                                        size = 38.dp,
-                                        iconSize = 19.dp,
-                                        contentColor = palette.textPrimary,
-                                        onClick = {
-                                            coordinator.vibrateTick()
-                                            if (activeMessages.isNotEmpty() || activeThread?.incognito == true) {
-                                                coordinator.chatRepo.createNewThread(incognito = false)
-                                            }
-                                            currentTab = CockpitTab.CHAT
-                                            isChatThreadOpen = true
+                                OmsCircleIconButton(
+                                    icon = OmsIcons.NewChat,
+                                    contentDescription = "开启新对话",
+                                    size = 38.dp,
+                                    iconSize = 19.dp,
+                                    contentColor = palette.textPrimary,
+                                    onClick = {
+                                        coordinator.vibrateTick()
+                                        if (activeMessages.isNotEmpty() || activeThread?.incognito == true) {
+                                            coordinator.chatRepo.createNewThread(incognito = false)
                                         }
-                                    )
-                                }
+                                        currentTab = CockpitTab.CHAT
+                                        isChatThreadOpen = true
+                                    }
+                                )
                             }
                         }
                     }
@@ -680,7 +664,7 @@ fun OmsCockpitRootScreen() {
                                 },
                                 onSwitchTab = { targetTab -> currentTab = targetTab },
                                 onOpenVaultDoc = { relPath -> coordinator.openVaultDoc(relPath) },
-                                onOpenWebAppHub = { url, title -> openWebAppUrl(url, title) },
+                                onOpenCompanionBrowser = { url, title -> openCompanionBrowser(url, title) },
                                 workbenchContent = { shortModelTag ->
                                     val latestNonEmptyThread = remember(threads) {
                                         threads.firstOrNull { !it.incognito && it.title != "新对话" } ?: threads.firstOrNull()
@@ -796,49 +780,7 @@ fun OmsCockpitRootScreen() {
                                     showSettingsModal = true
                                 }
                             )
-
-                            CockpitTab.WEB_APPS -> Box(modifier = Modifier.fillMaxSize())
                         }
-                    }
-
-                    // Persistent Multi-Tab Browser Host Layer:
-                    // Stays mounted across tab switches when tabs are open so YouTube/WebViews never detach or reload!
-                    if (currentTab == CockpitTab.WEB_APPS || webAppHubState.hasOpenTabs) {
-                        WebAppHubWorkspace(
-                            state = webAppHubState,
-                            isForegroundVisible = currentTab == CockpitTab.WEB_APPS,
-                            openAddDialogNonce = webAppAddDialogNonce,
-                            onOpenDrawer = { scope.launch { drawerState.open() } },
-                            onSwitchToAssistant = {
-                                webAppHubState.pauseActiveVideosForJumpOut()
-                                currentTab = CockpitTab.CHAT
-                                isChatThreadOpen = false
-                            },
-                            onAskSecretaryWithPage = { pageTitle, pageUrl, body ->
-                                webAppHubState.pauseActiveVideosForJumpOut()
-                                openChatWithPrefill(
-                                    buildString {
-                                        appendLine("请作为我的随身助理，帮我提炼这篇内容的核心要点并结合我的知识库给出建议：")
-                                        appendLine("- 标题：$pageTitle")
-                                        appendLine("- 链接：$pageUrl")
-                                        if (body.isNotBlank()) {
-                                            appendLine()
-                                            append(body.take(2600))
-                                        }
-                                    }
-                                )
-                            },
-                            onCuratePageToKnowledgeBase = { pageTitle, pageUrl, pageAuthor, body, mode, onDone ->
-                                coordinator.curateBrowserContentToKnowledgeBase(
-                                    url = pageUrl,
-                                    title = pageTitle,
-                                    author = pageAuthor,
-                                    extractedText = body,
-                                    captureMode = mode,
-                                    onComplete = onDone
-                                )
-                            }
-                        )
                     }
 
                     // Global Floating Commute Audio Mini-Player Bar (when TTS is speaking)
@@ -858,7 +800,7 @@ fun OmsCockpitRootScreen() {
                 }
 
                 // =================================================================
-                // Sleek 4-Domain Bottom Navigation Bar (Auto-hides on immersive views!)
+                // Sleek 3-Domain Bottom Navigation Bar (Auto-hides on immersive views!)
                 // =================================================================
                 AnimatedVisibility(
                     visible = showBottomBar,
@@ -873,13 +815,10 @@ fun OmsCockpitRootScreen() {
                     CockpitBottomNavBar(
                         currentTab = currentTab,
                         missionDotColor = missionDotColor,
-                        webAppActiveDot = webAppHubState.hasOpenTabs,
                         onSelectTab = { chosen ->
                             coordinator.vibrateTick()
                             if (chosen == CockpitTab.CHAT) {
                                 isChatThreadOpen = false
-                            } else if (chosen == CockpitTab.WEB_APPS && currentTab == CockpitTab.WEB_APPS && webAppHubState.isBrowsing) {
-                                webAppHubState.exitToDock()
                             }
                             currentTab = chosen
                         }
@@ -1241,13 +1180,45 @@ fun OmsCockpitRootScreen() {
             )
         }
     }
+
+    // On-Demand Lightweight VPN-Free Companion Browser Modal (stacks above other modals when triggered!)
+    companionBrowserRequest?.let { req ->
+        CompanionBrowserModal(
+            request = req,
+            onDismiss = { companionBrowserRequest = null },
+            onAskAssistantWithPage = { pageTitle, pageUrl, body ->
+                companionBrowserRequest = null
+                openChatWithPrefill(
+                    buildString {
+                        appendLine("请作为我的随行助理，帮我提炼这篇内容的核心要点并结合我的知识库给出建议：")
+                        appendLine("- 标题：$pageTitle")
+                        appendLine("- 链接：$pageUrl")
+                        if (body.isNotBlank()) {
+                            appendLine()
+                            append(body.take(2600))
+                        }
+                    }
+                )
+            },
+            onCuratePageToKnowledgeBase = { pageTitle, pageUrl, pageAuthor, body, onDone ->
+                coordinator.curateBrowserContentToKnowledgeBase(
+                    url = pageUrl,
+                    title = pageTitle,
+                    author = pageAuthor,
+                    extractedText = body,
+                    captureMode = "manual",
+                    onComplete = onDone
+                )
+            }
+        )
+    }
+    }
 }
 
 @Composable
 private fun CockpitBottomNavBar(
     currentTab: CockpitTab,
     missionDotColor: Color?,
-    webAppActiveDot: Boolean,
     onSelectTab: (CockpitTab) -> Unit
 ) {
     val palette = OmsTheme.colors
@@ -1260,8 +1231,7 @@ private fun CockpitBottomNavBar(
     val items = listOf(
         NavEntry(CockpitTab.CHAT, "工作台", OmsIcons.LayoutGrid),
         NavEntry(CockpitTab.CHISU, "尺素", OmsIcons.BookOpen),
-        NavEntry(CockpitTab.MISSION_HUB, "协同", OmsIcons.Bolt, badgeDot = missionDotColor),
-        NavEntry(CockpitTab.WEB_APPS, "应用舱", OmsIcons.Globe, badgeDot = if (webAppActiveDot) palette.accent else null)
+        NavEntry(CockpitTab.MISSION_HUB, "协同", OmsIcons.Bolt, badgeDot = missionDotColor)
     )
 
     Column(
@@ -1856,6 +1826,7 @@ private fun SpecimenFieldGuideGalleryModal(
                 }
 
                 if (card.sources.isNotEmpty()) {
+                    val urlOpener = LocalOmsUrlOpener.current
                     OmsSurfaceCard(cornerRadius = 16.dp, contentPadding = PaddingValues(14.dp), modifier = Modifier.fillMaxWidth()) {
                         Text("参考检索来源", color = palette.textTertiary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(modifier = Modifier.height(6.dp))
@@ -1869,12 +1840,7 @@ private fun SpecimenFieldGuideGalleryModal(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(src.uri))
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
-                                        }
+                                        openHttpOrExternalUrl(context, urlOpener, src.uri, src.title)
                                     }
                                     .padding(vertical = 3.dp)
                             )

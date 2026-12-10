@@ -11,8 +11,8 @@ android {
         applicationId = "com.oms.client"
         minSdk = 30
         targetSdk = 34
-        versionCode = 82
-        versionName = "4.6.0"
+        versionCode = 83
+        versionName = "4.7.0"
     }
 
     signingConfigs {

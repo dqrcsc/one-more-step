@@ -171,7 +171,7 @@ fun ChatWorkspaceView(
     onEscalateToMacAgent: (promptSummary: String) -> Unit,
     onSwitchTab: (CockpitTab) -> Unit = {},
     onOpenVaultDoc: (relPath: String) -> Unit = {},
-    onOpenWebAppHub: (url: String?, title: String?) -> Unit = { _, _ -> },
+    onOpenCompanionBrowser: (url: String?, title: String?) -> Unit = { _, _ -> },
     workbenchContent: (@Composable (shortModelTag: String) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -593,7 +593,7 @@ fun ChatWorkspaceView(
                             }
                             Spacer(modifier = Modifier.height(14.dp))
                             Text(
-                                text = if (activeThread?.incognito == true) "开启无痕对话" else "随身助理已就绪",
+                                text = if (activeThread?.incognito == true) "开启无痕对话" else "随行助理已就绪",
                                 color = palette.textPrimary,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.SemiBold
@@ -637,7 +637,7 @@ fun ChatWorkspaceView(
                             onOpenBotanicalCamera = onOpenBotanicalCamera,
                             onOpenLiveVoice = { onOpenLiveVoice(false) },
                             onOpenMacDrop = { showPlusSheet = true },
-                            onOpenWebAppHub = { onOpenWebAppHub(null, null) }
+                            onOpenGlassCamera = { onOpenLiveVoice(true) }
                         )
                     }
                 } else {
@@ -679,7 +679,7 @@ fun ChatWorkspaceView(
                                         "请基于我在手机咫尺讨论的以下方案直接推进实施并验证：\n\n$recentCtx"
                                     )
                                 },
-                                onOpenWebAppHub = onOpenWebAppHub,
+                                onOpenCompanionBrowser = onOpenCompanionBrowser,
                                 onOpenAgentSessionInHub = { sess ->
                                     coordinator.selectAndLoadAgentSession(sess)
                                     onSwitchTab(CockpitTab.MISSION_HUB)
@@ -1232,7 +1232,7 @@ private fun EmptyChatWelcomeHero(
     onOpenBotanicalCamera: () -> Unit,
     onOpenLiveVoice: () -> Unit,
     onOpenMacDrop: () -> Unit,
-    onOpenWebAppHub: () -> Unit
+    onOpenGlassCamera: () -> Unit
 ) {
     val palette = OmsTheme.colors
     var showAddLoopDialog by remember { mutableStateOf(false) }
@@ -1251,8 +1251,8 @@ private fun EmptyChatWelcomeHero(
         }
     }
     val greetingTitle = brief?.let { "${it.greeting} · ${it.dateLabel}" } ?: fallbackGreeting
-    val subtitleLine = brief?.headline?.ifBlank { "$shortModelName · 随身助理持续记忆中" }
-        ?: "$shortModelName · 随身助理与知识库按需共鸣"
+    val subtitleLine = brief?.headline?.ifBlank { "$shortModelName · 随行助理持续记忆中" }
+        ?: "$shortModelName · 随行助理与知识库按需共鸣"
 
     Column(
         modifier = Modifier
@@ -1347,7 +1347,7 @@ private fun EmptyChatWelcomeHero(
             if (loops.isEmpty()) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "暂无待跟进事项。对话中随口说「提醒我这周……」，秘书会自动为你记入这里。",
+                    text = "暂无待跟进事项。对话中随口说「提醒我这周……」，随行助理会自动为你记入这里。",
                     color = palette.textTertiary,
                     fontSize = 12.sp,
                     lineHeight = 18.sp
@@ -1468,10 +1468,10 @@ private fun EmptyChatWelcomeHero(
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 WelcomeCompactActionTile(
-                    icon = OmsIcons.Globe,
-                    title = "应用舱",
-                    subtitle = "内置网页与AI伴读",
-                    onClick = onOpenWebAppHub,
+                    icon = OmsIcons.Video,
+                    title = "Glass 镜头",
+                    subtitle = "实时视觉随行通话",
+                    onClick = onOpenGlassCamera,
                     modifier = Modifier.weight(1f)
                 )
                 WelcomeCompactActionTile(
@@ -1569,11 +1569,11 @@ private fun EmptyChatWelcomeHero(
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { showMemoryDialog = false },
             containerColor = palette.composer,
-            title = { Text("随身助理长期记忆（每行一条）", color = palette.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text("随行助理长期记忆（每行一条）", color = palette.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "所有个人偏好与工作原则完全透明可控，会在非无痕对话中自动注入，让随身助理更懂你的节奏。",
+                        text = "所有个人偏好与工作原则完全透明可控，会在非无痕对话中自动注入，让随行助理更懂你的节奏。",
                         color = palette.textTertiary,
                         fontSize = 12.sp,
                         lineHeight = 17.sp
@@ -1605,7 +1605,7 @@ private fun EmptyChatWelcomeHero(
                     val lines = memoryEditorText.split('\n').map { it.trim() }.filter { it.isNotBlank() }
                     onSaveProfile(lines)
                     showMemoryDialog = false
-                    OmsFeedbackController.show("已更新秘书长期记忆", OmsToastKind.SUCCESS)
+                    OmsFeedbackController.show("已更新随行助理长期记忆", OmsToastKind.SUCCESS)
                 }) { Text("保存", color = palette.accent, fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = {
@@ -1720,7 +1720,7 @@ private fun ChatMessageTurn(
     onFollowUpSpecimen: (com.oms.core.ai.FieldGuideSpecimenCard) -> Unit,
     onRegenerate: () -> Unit,
     onEscalateToMacAgent: () -> Unit,
-    onOpenWebAppHub: (url: String?, title: String?) -> Unit = { _, _ -> },
+    onOpenCompanionBrowser: (url: String?, title: String?) -> Unit = { _, _ -> },
     onOpenAgentSessionInHub: (com.oms.client.cockpit.RemoteAgentSessionUi) -> Unit = {},
     onOpenLiveVoice: (glassCameraMode: Boolean) -> Unit = {}
 ) {
@@ -1956,7 +1956,7 @@ private fun ChatMessageTurn(
                         action = toolAct,
                         actionKey = "${msg.messageId}_tool_$idx",
                         messageCreatedAtMs = msg.createdAtMs,
-                        onOpenInWebAppHub = { url, title -> onOpenWebAppHub(url, title) }
+                        onOpenInCompanionBrowser = { url, title -> onOpenCompanionBrowser(url, title) }
                     )
                 }
 
@@ -2112,7 +2112,7 @@ private fun InlinePhoneToolActionCard(
     action: com.oms.core.ai.ProposedPhoneToolAction,
     actionKey: String = "",
     messageCreatedAtMs: Long = 0L,
-    onOpenInWebAppHub: (url: String, title: String) -> Unit
+    onOpenInCompanionBrowser: (url: String, title: String) -> Unit
 ) {
     val context = LocalContext.current
     val palette = OmsTheme.colors
@@ -2139,7 +2139,7 @@ private fun InlinePhoneToolActionCard(
             val res = com.oms.client.capability.PhoneToolExecutor.execute(
                 context = context,
                 action = action,
-                onOpenInWebAppHub = onOpenInWebAppHub
+                onOpenInCompanionBrowser = onOpenInCompanionBrowser
             )
             isRunning = false
             executed = res.ok
@@ -2190,7 +2190,7 @@ private fun InlinePhoneToolActionCard(
         isRunning -> "正在执行…"
         executed && action.tool == "phone_call" -> "再次呼叫"
         executed -> "已自动执行 · 再次运行"
-        action.tool == "open_in_browser" -> "应用舱内打开"
+        action.tool == "open_in_browser" -> "免 VPN 伴读打开"
         action.tool == "phone_call" -> "确认立即拨出"
         action.tool == "send_sms" -> "打开短信草稿"
         action.tool == "launch_app" -> "立即打开"
@@ -2225,7 +2225,7 @@ private fun InlinePhoneToolActionCard(
                 Icon(icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
                 Text(
                     text = when {
-                        executed -> "随身助理 · 已执行"
+                        executed -> "随行助理 · 已执行"
                         action.requiresConfirm -> "通话安全确认 · 说“确认”或点按钮直呼"
                         action.tool == "mac_control" -> "跨端遥控 Mac · 自动直行"
                         else -> "手机超级工具 · 自动直行"

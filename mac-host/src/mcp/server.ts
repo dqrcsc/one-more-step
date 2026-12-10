@@ -888,7 +888,7 @@ export const OMS_MCP_RESOURCES = [
   {
     uri: "oms://context/recent_curated",
     name: "Recent Browser & Chisu Curated Knowledge Context",
-    description: "用户近期在应用舱浏览器（如 YouTube 视频、技术文章）中浏览并由助理自动/手动整理存入个人知识库的摘要与本地文件路径，用于保持跨 AI 上下文一致",
+    description: "用户近期在伴读浏览器（如 YouTube 视频、技术文章、论文）中浏览并由随行助理一键整理存入个人知识库的摘要与本地文件路径，用于保持跨 AI 上下文一致",
     mimeType: "application/json",
   },
 ];

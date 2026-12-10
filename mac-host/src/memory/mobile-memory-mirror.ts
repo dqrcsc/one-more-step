@@ -355,7 +355,7 @@ export class MobileMemoryMirror {
     const bodyText = String(params.extractedText || "").trim();
     const summaryText = bodyText
       ? bodyText.replace(/\s+/g, " ").slice(0, 260)
-      : `已从应用舱收录${isVideo ? "视频" : "网页"}《${title}》`;
+      : `已从伴读浏览器收录${isVideo ? "视频" : "网页"}《${title}》`;
 
     if (!fs.existsSync(sourcePath)) {
       const rawDoc = [

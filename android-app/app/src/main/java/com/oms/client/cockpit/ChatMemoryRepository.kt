@@ -96,6 +96,7 @@ class ChatMemoryRepository(context: Context) :
     val activeMessagesFlow: StateFlow<List<ChatMessageModel>> = _activeMessagesFlow
 
     init {
+        migrateLegacyProactiveThreadTitle()
         refreshThreads()
         val existingFirst = _threadsFlow.value.firstOrNull { !it.incognito }?.threadId
         if (existingFirst != null) {
@@ -103,6 +104,24 @@ class ChatMemoryRepository(context: Context) :
         } else {
             createNewThread(incognito = false)
         }
+    }
+
+    @Synchronized
+    private fun migrateLegacyProactiveThreadTitle(): Boolean {
+        return runCatching {
+            val cv = ContentValues().apply {
+                put("title", PROACTIVE_ASSISTANT_TITLE)
+                put("revision", UUID.randomUUID().toString())
+                put("synced_to_mac", 0)
+            }
+            val updated = writableDatabase.update(
+                "chat_threads",
+                cv,
+                "thread_id = ? AND title IN (?, ?)",
+                arrayOf(PROACTIVE_SECRETARY_THREAD_ID, "随身秘书", "随行秘书")
+            )
+            updated > 0
+        }.getOrDefault(false)
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -233,12 +252,15 @@ class ChatMemoryRepository(context: Context) :
 
     @Synchronized
     fun ensureProactiveSecretaryThread(): ChatThreadModel {
+        if (migrateLegacyProactiveThreadTitle()) {
+            refreshThreads()
+        }
         val existing = getThreadById(PROACTIVE_SECRETARY_THREAD_ID)
         if (existing != null) return existing
         val now = System.currentTimeMillis()
         val model = ChatThreadModel(
             threadId = PROACTIVE_SECRETARY_THREAD_ID,
-            title = "随身秘书",
+            title = PROACTIVE_ASSISTANT_TITLE,
             pinned = true,
             incognito = false,
             syncedToMac = false,
@@ -981,5 +1003,6 @@ class ChatMemoryRepository(context: Context) :
     companion object {
         private const val DB_VERSION = 3
         const val PROACTIVE_SECRETARY_THREAD_ID = "chief_proactive_desk"
+        const val PROACTIVE_ASSISTANT_TITLE = "随行助理"
     }
 }

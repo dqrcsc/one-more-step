@@ -707,7 +707,7 @@ private fun InlineProactiveChiefCard(
         "chief_mail_digest" -> "邮箱摘要" to palette.accent
         "chief_meeting_prep" -> "会前沟通" to Color(0xFF0EA5E9)
         "chief_drive_daily" -> "Drive 知识雷达" to Color(0xFF10B981)
-        else -> "随身秘书" to palette.accent
+        else -> "随行助理" to palette.accent
     }
 
     OmsSurfaceCard(

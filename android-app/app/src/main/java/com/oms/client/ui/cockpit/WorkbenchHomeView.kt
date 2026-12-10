@@ -147,8 +147,8 @@ internal fun WorkbenchHomeView(
         }
     }
     val greetingTitle = brief?.let { "${it.greeting} · ${it.dateLabel}" } ?: fallbackGreeting
-    val subtitleLine = brief?.headline?.ifBlank { "$shortModelName · 随身助理持续记忆中" }
-        ?: "$shortModelName · 随身助理与知识库按需共鸣"
+    val subtitleLine = brief?.headline?.ifBlank { "$shortModelName · 随行助理持续记忆中" }
+        ?: "$shortModelName · 随行助理与知识库按需共鸣"
 
     val groupRealtime = listOf(
         WorkbenchToolSpec(OmsIcons.Waveform, "散步语音") { onOpenLiveVoice(false) },
@@ -202,7 +202,7 @@ internal fun WorkbenchHomeView(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 OmsSecondaryButton(
-                    label = "随身秘书",
+                    label = "随行助理",
                     icon = OmsIcons.Sparkles,
                     height = 31.dp,
                     onClick = onOpenProactiveSecretary
@@ -408,7 +408,7 @@ internal fun WorkbenchHomeView(
             if (loops.isEmpty()) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "暂无待跟进事项。对话中随口说「提醒我这周……」，秘书会自动为你记入这里。",
+                    text = "暂无待跟进事项。对话中随口说「提醒我这周……」，随行助理会自动为你记入这里。",
                     color = palette.textTertiary,
                     fontSize = 12.sp,
                     lineHeight = 18.sp
@@ -720,11 +720,11 @@ internal fun WorkbenchHomeView(
         AlertDialog(
             onDismissRequest = { showMemoryDialog = false },
             containerColor = palette.composer,
-            title = { Text("随身助理长期记忆（每行一条）", color = palette.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
+            title = { Text("随行助理长期记忆（每行一条）", color = palette.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "所有个人偏好与工作原则完全透明可控，会在非无痕对话中自动注入，让秘书更懂你的节奏。",
+                        text = "所有个人偏好与工作原则完全透明可控，会在非无痕对话中自动注入，让随行助理更懂你的节奏。",
                         color = palette.textTertiary,
                         fontSize = 12.sp,
                         lineHeight = 17.sp
@@ -756,7 +756,7 @@ internal fun WorkbenchHomeView(
                     val lines = memoryEditorText.split('\n').map { it.trim() }.filter { it.isNotBlank() }
                     onSaveProfile(lines)
                     showMemoryDialog = false
-                    OmsFeedbackController.show("已更新秘书长期记忆", OmsToastKind.SUCCESS)
+                    OmsFeedbackController.show("已更新随行助理长期记忆", OmsToastKind.SUCCESS)
                 }) { Text("保存", color = palette.accent, fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = {

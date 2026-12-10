@@ -28,7 +28,7 @@ export async function renderKnowledgeView(ctx, params = {}) {
         <div class="card-header">
           <div>
             <div class="card-title">今日简报</div>
-            <div class="card-desc">${escapeHtml(brief.dateLabel || "随身秘书每日汇总")}</div>
+            <div class="card-desc">${escapeHtml(brief.dateLabel || "随行助理每日汇总")}</div>
           </div>
         </div>
         ${

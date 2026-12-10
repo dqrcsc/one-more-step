@@ -221,7 +221,8 @@ internal fun CockpitUnifiedDrawerSheet(
     onSelectVaultDocHit: (relPath: String) -> Unit,
     onSelectAgentSession: (RemoteAgentSessionUi) -> Unit,
     onDispatchForProject: (projectPath: String) -> Unit,
-    onOpenSettings: (SettingsStudioTab) -> Unit
+    onOpenSettings: (SettingsStudioTab) -> Unit,
+    onOpenCompanionUrl: (url: String, title: String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val palette = OmsTheme.colors
@@ -305,7 +306,7 @@ internal fun CockpitUnifiedDrawerSheet(
                     Box(modifier = Modifier.weight(1f)) {
                         if (searchQuery.isEmpty()) {
                             Text(
-                                text = "搜随身助理对话·记忆·尺素·协同…",
+                                text = "搜随行助理对话·记忆·尺素·协同或输入网址…",
                                 color = palette.textTertiary,
                                 fontSize = 13.sp,
                                 maxLines = 1,
@@ -382,7 +383,7 @@ internal fun CockpitUnifiedDrawerSheet(
                 }
                 DrawerQuickNavPill(
                     icon = OmsIcons.Sparkles,
-                    label = "随身秘书",
+                    label = "随行助理",
                     active = activeThreadId == com.oms.client.cockpit.ChatMemoryRepository.PROACTIVE_SECRETARY_THREAD_ID && currentTab == CockpitTab.CHAT,
                     onClick = onOpenProactiveSecretary,
                     modifier = Modifier.fillMaxWidth()
@@ -392,6 +393,9 @@ internal fun CockpitUnifiedDrawerSheet(
             // 3. Main Scroll Area: Search Results OR Everyday Assistant Dialogues (Top) + Collapsible Collaboration (Bottom)
             if (searchQuery.isNotBlank()) {
                 val qLower = searchQuery.trim().lowercase(Locale.ROOT)
+                val directOpenUrl = remember(searchQuery) {
+                    BrowserCompanionUrlJudge.detectDirectUrlFromQuery(searchQuery)
+                }
                 val chatHits = remember(searchQuery, threads) {
                     coordinator.chatRepo.searchGlobalMessages(searchQuery, limit = 15)
                 }
@@ -423,10 +427,57 @@ internal fun CockpitUnifiedDrawerSheet(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (directOpenUrl != null) {
+                        item(key = "sec_search_direct_url") {
+                            OmsSurfaceCard(
+                                cornerRadius = 13.dp,
+                                contentPadding = PaddingValues(11.dp),
+                                onClick = {
+                                    onSearchQueryChange("")
+                                    onOpenCompanionUrl(directOpenUrl, directOpenUrl)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = OmsIcons.Globe,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "免 VPN 伴读打开网页",
+                                            color = palette.accent,
+                                            fontSize = 12.8.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = directOpenUrl,
+                                            color = palette.textSecondary,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = OmsIcons.ChevronRight,
+                                        contentDescription = null,
+                                        tint = palette.textTertiary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Search Priority 1: Everyday Assistant Chats
                     if (chatHits.isNotEmpty()) {
                         item(key = "sec_search_chat") {
-                            DrawerSearchSectionLabel("随身助理对话")
+                            DrawerSearchSectionLabel("随行助理对话")
                         }
                         items(items = chatHits, key = { it.messageId }) { hit ->
                             OmsSurfaceCard(
@@ -572,7 +623,7 @@ internal fun CockpitUnifiedDrawerSheet(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     // =============================================================
-                    // Section 1 (TOP, Default Expanded): 随身助理对话
+                    // Section 1 (TOP, Default Expanded): 随行助理对话
                     // =============================================================
                     item(key = "drawer_sec_chat_header") {
                         Row(
@@ -595,7 +646,7 @@ internal fun CockpitUnifiedDrawerSheet(
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(
-                                    text = "随身助理对话 (${threads.size})",
+                                    text = "随行助理对话 (${threads.size})",
                                     color = palette.textSecondary,
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Bold,
@@ -850,7 +901,7 @@ internal fun CockpitUnifiedDrawerSheet(
                         Icon(OmsIcons.Sparkles, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
                     }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("青简 · 随身助理", color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("青简 · 随行助理", color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         val sub = when {
                             activeTier == "LAN_WS" -> "$pairedMacName · 局域网直连"
                             activeTier == "WAN_WEBRTC" -> "$pairedMacName · 跨网在线"

@@ -741,39 +741,6 @@ class EdgeSecureStore(context: Context) {
         return if (digits.length >= 3) digits to "" else null
     }
 
-    fun loadPinnedWebApps(): List<com.oms.client.ui.cockpit.PinnedWebAppItem> {
-        val raw = prefs.getString("pinned_web_apps_v1", null) ?: return emptyList()
-        return runCatching {
-            val arr = org.json.JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val url = o.optString("url", "").trim()
-                if (url.isBlank()) return@mapNotNull null
-                com.oms.client.ui.cockpit.PinnedWebAppItem(
-                    id = o.optString("id", "web_$i"),
-                    name = o.optString("name", url),
-                    url = url,
-                    tag = o.optString("tag", "自定义应用"),
-                    isBuiltin = false
-                )
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    fun savePinnedWebApps(items: List<com.oms.client.ui.cockpit.PinnedWebAppItem>) {
-        val arr = org.json.JSONArray()
-        items.filterNot { it.isBuiltin }.take(30).forEach { item ->
-            arr.put(
-                org.json.JSONObject()
-                    .put("id", item.id)
-                    .put("name", item.name)
-                    .put("url", item.url)
-                    .put("tag", item.tag)
-            )
-        }
-        prefs.edit().putString("pinned_web_apps_v1", arr.toString()).apply()
-    }
-
     // =========================================================================
     // v3.5 Layout Preferences (Workbench Matrix, Project Tree Fold, Mission Grouping)
     // =========================================================================
@@ -812,7 +779,7 @@ class EdgeSecureStore(context: Context) {
     }
 
     // =========================================================================
-    // v3.6 Web App Hub Proxy Mode, Automation Playbooks & Multi-Agent Selection
+    // Companion Browser Proxy Mode, Multi-Agent Selection & Manual Curate Queue
     // =========================================================================
 
     fun getWebAppProxyMode(): String =
@@ -827,31 +794,6 @@ class EdgeSecureStore(context: Context) {
 
     fun setSelectedMissionAgent(backend: String) {
         prefs.edit().putString("ui_mission_selected_agent_v1", backend).apply()
-    }
-
-    fun loadAutomationPlaybooksJson(): String? =
-        prefs.getString("web_app_automation_playbooks_v1", null)
-
-    fun saveAutomationPlaybooksJson(json: String) {
-        prefs.edit().putString("web_app_automation_playbooks_v1", json).apply()
-    }
-
-    // =========================================================================
-    // v3.6.1 Browser Auto-Curate Toggle, Deduplication Set & Offline Queue
-    // =========================================================================
-
-    fun isBrowserAutoCurateEnabled(): Boolean =
-        prefs.getBoolean("web_app_auto_curate_enabled_v1", false)
-
-    fun setBrowserAutoCurateEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("web_app_auto_curate_enabled_v1", enabled).apply()
-    }
-
-    fun getBrowserAutoCurateDwellSec(): Int =
-        prefs.getInt("web_app_auto_curate_dwell_sec_v1", 15).coerceIn(8, 60)
-
-    fun setBrowserAutoCurateDwellSec(seconds: Int) {
-        prefs.edit().putInt("web_app_auto_curate_dwell_sec_v1", seconds.coerceIn(8, 60)).apply()
     }
 
     fun loadCuratedBrowserUrls(): Set<String> = synchronized(lock) {
@@ -903,12 +845,5 @@ class EdgeSecureStore(context: Context) {
             val arr = org.json.JSONArray(raw)
             (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
         }.getOrDefault(emptyList())
-    }
-
-    fun loadOpenBrowserTabsJson(): String? =
-        prefs.getString("web_app_open_tabs_v1", null)
-
-    fun saveOpenBrowserTabsJson(json: String) {
-        prefs.edit().putString("web_app_open_tabs_v1", json).apply()
     }
 }

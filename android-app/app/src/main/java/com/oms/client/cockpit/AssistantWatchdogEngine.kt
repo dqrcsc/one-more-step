@@ -184,7 +184,7 @@ class AssistantWatchdogEngine(
                         appendLine("- 项目：`$repoShort` · 任务：$effectiveTitle")
                         if (cleanSummary.isNotEmpty()) appendLine("- 当前节点：$cleanSummary")
                     }.trim(),
-                    speechText = "随身助理提醒：家里电脑上的 $agentName 在 $repoShort 项目等待你确认操作。"
+                    speechText = "随行助理提醒：家里电脑上的 $agentName 在 $repoShort 项目等待你确认操作。"
                 )
                 isFailed -> TriggeredWatchReport(
                     watch = w.copy(sessionId = sessionId, workspacePath = effectiveWorkspace),
@@ -196,7 +196,7 @@ class AssistantWatchdogEngine(
                         appendLine("- 项目：`$repoShort` · 任务：$effectiveTitle")
                         if (cleanSummary.isNotEmpty()) appendLine("- 原因摘要：$cleanSummary")
                     }.trim(),
-                    speechText = "随身助理汇报：家里电脑上的 $agentName 任务执行遇到异常，请抽空查看。"
+                    speechText = "随行助理汇报：家里电脑上的 $agentName 任务执行遇到异常，请抽空查看。"
                 )
                 else -> TriggeredWatchReport(
                     watch = w.copy(sessionId = sessionId, workspacePath = effectiveWorkspace),
@@ -209,7 +209,7 @@ class AssistantWatchdogEngine(
                         if (cleanSummary.isNotEmpty()) appendLine("- 结果摘要：$cleanSummary")
                         appendLine("- 点击下方卡片可直接审阅 **Git Diff** 或继续追问。")
                     }.trim(),
-                    speechText = "随身助理汇报：家里电脑上的 $agentName 已经完成 $repoShort 的任务，随时可以查看代码变更。"
+                    speechText = "随行助理汇报：家里电脑上的 $agentName 已经完成 $repoShort 的任务，随时可以查看代码变更。"
                 )
             }
         }

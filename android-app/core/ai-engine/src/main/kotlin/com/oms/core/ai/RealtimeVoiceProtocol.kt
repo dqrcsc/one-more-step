@@ -706,7 +706,7 @@ class RealtimeVoiceSessionEngine(
             "chief_drive_search" -> "正在检索 Google Drive 里的论文与笔记…"
             "chief_daily_brief" -> "正在汇总今日日程、邮件与模型雷达…"
             "chief_dispatch_task" -> "正在派单给 Mac 后台智能体…"
-            else -> "正在联动随身秘书工具…"
+            else -> "正在联动随行助理工具…"
         }
 
         fun buildLiveInstructions(mode: RealtimeBackendMode, options: RealtimeSessionOptions): String {
@@ -1006,7 +1006,7 @@ class RealtimeVoiceSessionEngine(
                     val output = try {
                         executor(fnReq.name, fnReq.argumentsJson)
                     } catch (e: Throwable) {
-                        """{"ok":false,"spokenSummary":"随身秘书工具执行遇到异常：${(e.message ?: "unknown").replace("\"", "'")}"}"""
+                        """{"ok":false,"spokenSummary":"随行助理工具执行遇到异常：${(e.message ?: "unknown").replace("\"", "'")}"}"""
                     }
                     sendOpenAiToolOutput(myGen, webSocket, fnReq.callId, output, listener)
                 }
@@ -1067,7 +1067,7 @@ class RealtimeVoiceSessionEngine(
                         val output = try {
                             executor(call.name, MiniJson.stringify(call.args))
                         } catch (e: Throwable) {
-                            """{"ok":false,"spokenSummary":"随身秘书工具执行异常：${(e.message ?: "unknown").replace("\"", "'")}"}"""
+                            """{"ok":false,"spokenSummary":"随行助理工具执行异常：${(e.message ?: "unknown").replace("\"", "'")}"}"""
                         }
                         responses.add(
                             linkedMapOf(

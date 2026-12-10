@@ -154,7 +154,7 @@ fun MemoryCenterModal(
                     )
                     Column {
                         Text(
-                            text = "随身助理 · 记忆中心",
+                            text = "随行助理 · 记忆中心",
                             color = palette.textPrimary,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Bold
@@ -307,7 +307,7 @@ fun MemoryCenterModal(
                             }
                             Text("当前分类下暂无记忆片段", color = palette.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
                             Text(
-                                text = "随身助理会在日常非无痕对话中自动沉淀高价值偏好，你也可以点右上角「手动添加」随时录入。",
+                                text = "随行助理会在日常非无痕对话中自动沉淀高价值偏好，你也可以点右上角「手动添加」随时录入。",
                                 color = palette.textTertiary,
                                 fontSize = 12.5.sp,
                                 lineHeight = 19.sp
@@ -366,7 +366,7 @@ fun MemoryCenterModal(
             containerColor = palette.composer,
             title = {
                 Text(
-                    text = if (editingEntry == null) "手动添加随身助理记忆" else "编辑记忆片段",
+                    text = if (editingEntry == null) "手动添加随行助理记忆" else "编辑记忆片段",
                     color = palette.textPrimary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
