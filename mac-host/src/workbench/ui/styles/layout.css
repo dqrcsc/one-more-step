@@ -10,12 +10,11 @@
   display: flex;
   flex-direction: column;
   background: var(--bg-sidebar);
-  backdrop-filter: blur(22px) saturate(160%);
-  -webkit-backdrop-filter: blur(22px) saturate(160%);
   border-right: 1px solid var(--border-subtle);
   padding: 12px 10px;
   user-select: none;
   overflow-y: auto;
+  contain: layout style;
 }
 
 .sidebar-drag-spacer {
@@ -243,9 +242,8 @@ body.embed-hud .sidebar-drag-spacer {
   gap: 16px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   flex-shrink: 0;
+  contain: layout style;
 }
 
 .topbar-left {
@@ -282,6 +280,8 @@ body.embed-hud .sidebar-drag-spacer {
   flex: 1;
   overflow-y: auto;
   padding: 20px 24px 36px;
+  contain: layout style;
+  -webkit-overflow-scrolling: touch;
 }
 
 .view-stack {

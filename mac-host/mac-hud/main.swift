@@ -38,6 +38,8 @@ struct HudToastPayload: Codable {
     let itemId: String?
     let channel: String?
     let wechatArticleId: Int?
+    let route: String?
+    let routeParams: [String: String]?
 }
 
 struct HudStatusSnapshot: Codable {
@@ -596,6 +598,8 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var currentToastItem: HudInboxItem?
     private var currentToastChannel: String = "phone"
     private var currentToastWeChatArticleId: Int?
+    private var currentToastRoute: String?
+    private var currentToastRouteParams: [String: String]?
     private var copyFeedbackButton: NSButton?
 
     // Detail panel state
@@ -772,6 +776,10 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         wbWeChat.target = self
         menu.addItem(wbWeChat)
 
+        let wbMail = NSMenuItem(title: "📧 邮箱秘书…", action: #selector(openWorkbenchMailFromMenu), keyEquivalent: "")
+        wbMail.target = self
+        menu.addItem(wbMail)
+
         let wbKnowledge = NSMenuItem(title: "📚 记忆与知识台…", action: #selector(openWorkbenchKnowledgeFromMenu), keyEquivalent: "")
         wbKnowledge.target = self
         menu.addItem(wbKnowledge)
@@ -809,6 +817,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc private func openWorkbenchInboxFromMenu() { openWorkbenchWindow(route: "inbox") }
     @objc private func openWorkbenchAgentsFromMenu() { openWorkbenchWindow(route: "agents") }
     @objc private func openWorkbenchWeChatFromMenu() { openWorkbenchWindow(route: "wechat") }
+    @objc private func openWorkbenchMailFromMenu() { openWorkbenchWindow(route: "mail") }
     @objc private func openWorkbenchKnowledgeFromMenu() { openWorkbenchWindow(route: "knowledge") }
     @objc private func openWorkbenchSettingsFromMenu() { openWorkbenchWindow(route: "settings") }
 
@@ -817,14 +826,11 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     @objc private func openWeChatFromMenu() {
-        openWeChatDetailTab(articleId: nil)
+        openWorkbenchWindow(route: "wechat")
     }
 
     @objc private func openMirrorFromMenu() {
-        if detailPanel == nil { buildDetailPanelWindow() }
-        ipc?.sendJson(["type": "request_sync"])
-        selectDetailTab(1)
-        showDetailPanel()
+        openWorkbenchWindow(route: "mirror")
     }
 
     @objc private func clearUnreadBadges() {
@@ -886,10 +892,19 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
                 upsertItem(item)
             }
             let targetId = env.itemId ?? env.item?.itemId ?? items.first?.itemId
-            openDetailPanel(selectingItemId: targetId)
+            if let tid = targetId, !tid.isEmpty {
+                markItemReadLocally(tid)
+                openWorkbenchWindow(route: "inbox", params: ["item": tid])
+            } else {
+                openWorkbenchWindow(route: "inbox")
+            }
 
         case "peek_wechat":
-            openWeChatDetailTab(articleId: env.wechatArticleId)
+            if let artId = env.wechatArticleId, artId > 0 {
+                openWorkbenchWindow(route: "wechat", params: ["article": String(artId)])
+            } else {
+                openWorkbenchWindow(route: "wechat")
+            }
 
         default:
             break
@@ -917,6 +932,8 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         currentToastItem = item
         currentToastChannel = toast.channel ?? "phone"
         currentToastWeChatArticleId = toast.wechatArticleId
+        currentToastRoute = toast.route
+        currentToastRouteParams = toast.routeParams
         let isWeChatToast = (currentToastChannel == "wechat")
 
         if let sndName = toast.soundName, !sndName.isEmpty {
@@ -1107,11 +1124,28 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let isWeChat = (currentToastChannel == "wechat")
         let wxId = currentToastWeChatArticleId
         let targetId = currentToastItem?.itemId ?? items.first?.itemId
+        let explicitRoute = currentToastRoute
+        let explicitParams = currentToastRouteParams
         dismissToastAnimated()
+        if let tid = targetId, !tid.isEmpty {
+            markItemReadLocally(tid)
+        }
+        if let route = explicitRoute, !route.isEmpty {
+            openWorkbenchWindow(route: route, params: explicitParams)
+            return
+        }
         if isWeChat {
-            openWeChatDetailTab(articleId: wxId)
+            if let id = wxId, id > 0 {
+                openWorkbenchWindow(route: "wechat", params: ["article": String(id)])
+            } else {
+                openWorkbenchWindow(route: "wechat")
+            }
+            return
+        }
+        if let tid = targetId, !tid.isEmpty {
+            openWorkbenchWindow(route: "inbox", params: ["item": tid])
         } else {
-            openDetailPanel(selectingItemId: targetId)
+            openWorkbenchWindow(route: "inbox")
         }
     }
 
@@ -2174,7 +2208,8 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private func validatedDashboardURL() -> URL? {
         guard let raw = statusSnapshot.dashboardUrl, let c = URLComponents(string: raw),
               c.scheme == "http", c.host == "127.0.0.1", c.user == nil, c.password == nil,
-              let port = c.port, (1...65535).contains(port), c.path == "/dashboard", c.fragment == nil
+              let port = c.port, (1...65535).contains(port),
+              ["/dashboard", "/workbench", "/inbox"].contains(c.path), c.fragment == nil
         else { return nil }
         return c.url
     }
@@ -2245,7 +2280,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         workbenchWebView?.evaluateJavaScript("window.omsDeactivate?.()", completionHandler: nil)
     }
 
-    private func openWorkbenchWindow(route: String? = nil) {
+    private func openWorkbenchWindow(route: String? = nil, params: [String: String]? = nil) {
         guard let baseURL = validatedDashboardURL() else {
             openDetailPanel(selectingItemId: items.first?.itemId)
             return
@@ -2253,19 +2288,34 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         buildWorkbenchWindow()
         guard let win = workbenchWindow, let web = workbenchWebView else { return }
         let requested = route ?? web.url?.fragment?.components(separatedBy: "?").first ?? "overview"
-        let safeRoute = ["overview", "mirror", "inbox", "agents", "wechat", "knowledge", "flow", "settings"].contains(requested) ? requested : "overview"
+        let validRoutes = ["overview", "mirror", "inbox", "agents", "wechat", "mail", "knowledge", "flow", "settings"]
+        let safeRoute = validRoutes.contains(requested) ? requested : "overview"
+        let cleanParams = (params ?? [:]).filter { !$0.key.isEmpty && !$0.value.isEmpty }
 
         if workbenchLoadedBaseURL == baseURL, web.url != nil {
-            if route != nil {
-                web.evaluateJavaScript("window.omsNavigate && window.omsNavigate('\(safeRoute)')", completionHandler: nil)
+            if route != nil || !cleanParams.isEmpty {
+                var paramsJson = "{}"
+                if !cleanParams.isEmpty,
+                   let data = try? JSONSerialization.data(withJSONObject: cleanParams, options: []),
+                   let str = String(data: data, encoding: .utf8) {
+                    paramsJson = str
+                }
+                web.evaluateJavaScript("window.omsNavigate && window.omsNavigate('\(safeRoute)', \(paramsJson))", completionHandler: nil)
             }
         } else {
             var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
             comps?.queryItems = [URLQueryItem(name: "embed", value: "hud")]
-            comps?.fragment = safeRoute
+            if cleanParams.isEmpty {
+                comps?.fragment = safeRoute
+            } else {
+                var fragComps = URLComponents()
+                fragComps.queryItems = cleanParams.map { URLQueryItem(name: $0.key, value: $0.value) }
+                let qs = fragComps.percentEncodedQuery ?? ""
+                comps?.fragment = qs.isEmpty ? safeRoute : "\(safeRoute)?\(qs)"
+            }
             if let targetURL = comps?.url {
                 workbenchLoadedBaseURL = baseURL
-                web.load(URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10))
+                web.load(URLRequest(url: targetURL, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 10))
             }
         }
         NSApp.activate(ignoringOtherApps: true)

@@ -9,6 +9,16 @@ import { handleWorkbenchMailRequest } from "./api-mail.js";
 import { handleWorkbenchSettingsRequest } from "./api-settings.js";
 
 const UI_ROOT = path.resolve(import.meta.dir, "ui");
+let cachedUiRootReal: string | null = null;
+function getUiRootReal(): string | null {
+  if (cachedUiRootReal) return cachedUiRootReal;
+  try {
+    cachedUiRootReal = fs.realpathSync(UI_ROOT);
+    return cachedUiRootReal;
+  } catch {
+    return null;
+  }
+}
 
 const MIME_BY_EXT: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -37,12 +47,8 @@ function resolveContainedAsset(relPath: string): string | null {
   if (normalized === ".." || normalized.startsWith("../") || normalized.includes("/../")) {
     return null;
   }
-  let rootReal: string;
-  try {
-    rootReal = fs.realpathSync(UI_ROOT);
-  } catch {
-    return null;
-  }
+  const rootReal = getUiRootReal();
+  if (!rootReal) return null;
   const candidate = path.resolve(rootReal, normalized);
   if (candidate !== rootReal && !candidate.startsWith(rootReal + path.sep)) {
     return null;
@@ -169,11 +175,26 @@ export async function handleWorkbenchHttpRequest(
     }
     const ext = path.extname(filePath).toLowerCase();
     const mime = MIME_BY_EXT[ext] || "application/octet-stream";
+    let etag = "";
+    try {
+      const st = fs.statSync(filePath);
+      etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+      if (req.headers.get("if-none-match") === etag) {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            ETag: etag,
+            "Cache-Control": "private, max-age=60, must-revalidate",
+          },
+        });
+      }
+    } catch {}
     return new Response(Bun.file(filePath), {
       status: 200,
       headers: {
         "Content-Type": mime,
-        "Cache-Control": "no-store",
+        ...(etag ? { ETag: etag } : {}),
+        "Cache-Control": "private, max-age=60, must-revalidate",
         "X-Content-Type-Options": "nosniff",
       },
     });

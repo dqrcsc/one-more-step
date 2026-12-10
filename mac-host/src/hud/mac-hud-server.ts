@@ -19,6 +19,8 @@ export interface HudToastPayload {
   itemId?: string;
   channel?: "phone" | "wechat";
   wechatArticleId?: number;
+  route?: string;
+  routeParams?: Record<string, string>;
 }
 
 export interface HudStatusPayload {

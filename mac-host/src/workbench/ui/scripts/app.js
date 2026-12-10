@@ -42,7 +42,9 @@ let drawerSeq = 0;
 let cmdFocus = null;
 let selectedCommand = 0;
 let statusSeq = 0;
+let lastSidebarDigest = "";
 let inboxObserver;
+const routeHtmlCache = new Map();
 
 function renderMirrorView(ctx) {
   ctx.setContent('<iframe id="workbenchMirror" class="mirror-frame" title="手机镜像" src="/mirror?hud=1"></iframe>');
@@ -174,23 +176,26 @@ async function refreshSidebarStatus() {
     const { diagnostics, unread } = await getWorkbenchSummary();
     if (seq !== statusSeq) return;
     const { tier, online, label, phone, battery } = deviceStatus(null, diagnostics);
+    const aw = diagnostics?.stayAwake;
+    const awText = !aw ? "未知" : aw.policy === "auto_away" ? "智能离席" : aw.policy === "always" ? "常开" : "关闭";
+    const phoneText = phone?.deviceModel ? `${phone.deviceModel} ${battery}` : label;
+    const unreadText = unread > 0 ? String(unread > 99 ? "99+" : unread) : "";
+    const digest = `${tier}|${online}|${phoneText}|${awText}|${unreadText}|${phone?.foregroundAppLabel || ""}|${diagnostics?.airpods?.activeOwner || ""}`;
+    if (digest === lastSidebarDigest) return;
+    lastSidebarDigest = digest;
+
     document.getElementById("connDot").className = "status-dot " + (!online ? "offline" : tier === "WAN_WEBRTC" ? "warn" : "online");
     document.getElementById("connLabel").textContent = label;
-    document.getElementById("miniPhoneText").textContent = phone?.deviceModel ? `${phone.deviceModel} ${battery}` : label;
+    document.getElementById("miniPhoneText").textContent = phoneText;
     const cards = document.getElementById("ovStatus");
     if (cards) cards.innerHTML = overviewStatus(null, diagnostics);
 
-    const aw = diagnostics?.stayAwake;
     const miniAwake = document.getElementById("miniAwakeText");
-    if (aw) {
-      miniAwake.textContent = aw.policy === "auto_away" ? "智能离席" : aw.policy === "always" ? "常开" : "关闭";
-    }
-
-    if (!aw) document.getElementById("miniAwakeText").textContent = "未知";
+    miniAwake.textContent = awText;
     const badge = document.getElementById("inboxUnreadBadge");
     badge.title = "最近 40 条中的未处理数";
     if (unread > 0) {
-      badge.textContent = String(unread > 99 ? "99+" : unread);
+      badge.textContent = unreadText;
       badge.classList.remove("hidden");
     } else {
       badge.classList.add("hidden");
@@ -206,21 +211,31 @@ async function refreshSidebarStatus() {
   }
 }
 
-async function renderCurrentRoute() {
+async function renderCurrentRoute(opts = {}) {
   cancelScreenWait();
   const seq = ++renderSeq;
-  const meta = ROUTES[currentRoute] || ROUTES.overview;
+  const routeName = currentRoute;
+  const preserveScroll = Boolean(opts.preserveScroll);
+  const meta = ROUTES[routeName] || ROUTES.overview;
   document.getElementById("pageTitle").textContent = meta.title;
   document.getElementById("pageSubtitle").textContent = meta.subtitle;
 
   document.querySelectorAll("#sidebarNav .nav-item").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.route === currentRoute);
+    btn.classList.toggle("active", btn.dataset.route === routeName);
   });
 
   const container = document.getElementById("viewContainer");
-  container.classList.toggle("mirror-page", currentRoute === "mirror");
-  container.innerHTML = '<div class="empty-state" role="status">正在加载…</div>';
-  activeViewClickHandler = null;
+  const prevScrollTop = preserveScroll ? container.scrollTop : 0;
+  container.classList.toggle("mirror-page", routeName === "mirror");
+  if (!preserveScroll) {
+    const cachedHtml = routeName !== "mirror" ? routeHtmlCache.get(routeName) : null;
+    if (cachedHtml) {
+      container.innerHTML = cachedHtml;
+    } else {
+      container.innerHTML = '<div class="empty-state" role="status">正在加载…</div>';
+    }
+    activeViewClickHandler = null;
+  }
   inboxObserver?.disconnect();
 
   const ctx = {
@@ -228,6 +243,12 @@ async function renderCurrentRoute() {
     setContent(html) {
       if (seq !== renderSeq) return;
       container.innerHTML = html;
+      if (routeName !== "mirror") {
+        routeHtmlCache.set(routeName, html);
+      }
+      if (preserveScroll && prevScrollTop > 0) {
+        container.scrollTop = prevScrollTop;
+      }
     },
     bindClickHandler(fn) {
       if (seq !== renderSeq) return;
@@ -245,7 +266,7 @@ async function renderCurrentRoute() {
     refreshStatus: refreshSidebarStatus,
     openLightbox,
     isCurrent: () => seq === renderSeq,
-    refresh: () => seq === renderSeq && renderCurrentRoute(),
+    refresh: () => seq === renderSeq && renderCurrentRoute({ preserveScroll: true }),
     navigate,
   };
 
@@ -303,7 +324,7 @@ window.omsNavigate = (route, params = {}) => {
 
 // Global event delegation
 document.addEventListener("click", async (e) => {
-  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-kn], [data-flow], [data-st], [data-cmd-idx]");
+  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-mail], [data-kn], [data-flow], [data-st], [data-cmd-idx]");
   if (!target) return;
 
   if (target.dataset.stopProp === "true" || (target.id === "lightboxBackdrop" && e.target !== target)) return;
@@ -327,8 +348,9 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (action === "refresh-current") {
+    lastSidebarDigest = "";
     refreshSidebarStatus();
-    await renderCurrentRoute();
+    await renderCurrentRoute({ preserveScroll: true });
     return;
   }
   if (action === "toggle-theme") {
@@ -430,4 +452,4 @@ currentRoute = init.route;
 currentParams = init.params;
 renderCurrentRoute();
 refreshSidebarStatus();
-setInterval(() => { if (!document.hidden) refreshSidebarStatus(); }, 10000);
+setInterval(() => { if (!document.hidden) refreshSidebarStatus(); }, 15000);

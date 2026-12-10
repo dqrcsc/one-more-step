@@ -509,13 +509,17 @@
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.42);
-  backdrop-filter: blur(4px);
+  background: rgba(0, 0, 0, 0.48);
   z-index: 60;
   display: flex;
   align-items: flex-start;
   justify-content: center;
   padding-top: 12vh;
+}
+
+[aria-busy="true"] {
+  opacity: 0.62;
+  cursor: progress !important;
 }
 
 .cmd-palette {

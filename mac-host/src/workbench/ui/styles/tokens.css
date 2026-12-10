@@ -4,11 +4,11 @@
 
   /* Light theme (macOS native refined) */
   --bg-canvas: #F5F5F7;
-  --bg-sidebar: rgba(242, 242, 247, 0.84);
+  --bg-sidebar: #EFEFF4;
   --bg-surface: #FFFFFF;
   --bg-surface-2: #F9F9FB;
   --bg-surface-hover: #F2F2F7;
-  --bg-elevated: rgba(255, 255, 255, 0.94);
+  --bg-elevated: #FFFFFF;
 
   --border-subtle: rgba(15, 23, 42, 0.08);
   --border-strong: rgba(15, 23, 42, 0.14);
@@ -46,11 +46,11 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg-canvas: #111215;
-    --bg-sidebar: rgba(22, 24, 29, 0.86);
+    --bg-sidebar: #16181D;
     --bg-surface: #1B1E24;
     --bg-surface-2: #161920;
     --bg-surface-hover: #232730;
-    --bg-elevated: rgba(27, 30, 36, 0.96);
+    --bg-elevated: #1B1E24;
 
     --border-subtle: rgba(255, 255, 255, 0.08);
     --border-strong: rgba(255, 255, 255, 0.15);
@@ -80,11 +80,11 @@
 
 :root[data-theme="dark"] {
   --bg-canvas: #111215;
-  --bg-sidebar: rgba(22, 24, 29, 0.86);
+  --bg-sidebar: #16181D;
   --bg-surface: #1B1E24;
   --bg-surface-2: #161920;
   --bg-surface-hover: #232730;
-  --bg-elevated: rgba(27, 30, 36, 0.96);
+  --bg-elevated: #1B1E24;
 
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.15);

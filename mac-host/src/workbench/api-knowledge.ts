@@ -24,12 +24,24 @@ function isSafeRelativeVaultPath(rawPath: string): boolean {
   return true;
 }
 
+const KNOWLEDGE_OVERVIEW_CACHE_TTL_MS = 5_000;
+let cachedKnowledgeOverview: { key: string; atMs: number; body: Record<string, unknown> } | null = null;
+
 export async function handleWorkbenchKnowledgeRequest(
   daemon: OmsDaemon,
   req: Request,
   url: URL
 ): Promise<Response | null> {
+  if (req.method !== "GET") {
+    cachedKnowledgeOverview = null;
+  }
+
   if (url.pathname === "/api/workbench/knowledge/overview" && req.method === "GET") {
+    const force = url.searchParams.get("force") === "1";
+    const now = Date.now();
+    if (!force && cachedKnowledgeOverview && cachedKnowledgeOverview.key === daemon.homeDir && now - cachedKnowledgeOverview.atMs < KNOWLEDGE_OVERVIEW_CACHE_TTL_MS) {
+      return jsonResponse(cachedKnowledgeOverview.body);
+    }
     const vaultRoot = daemon.memoryMirror.resolveVaultRoot();
     const workingMemory = daemon.memoryMirror.loadWorkingMemory();
     const agentSessions = daemon.agentHub.listSessions(24);
@@ -45,7 +57,7 @@ export async function handleWorkbenchKnowledgeRequest(
       vaultRoot,
     });
     const books = listImportedBooks(vaultRoot);
-    return jsonResponse({
+    const body = {
       ok: true,
       vaultRoot,
       brief,
@@ -53,8 +65,10 @@ export async function handleWorkbenchKnowledgeRequest(
       memoryCenter,
       workingMemory,
       books,
-      timestampMs: Date.now(),
-    });
+      timestampMs: now,
+    };
+    cachedKnowledgeOverview = { key: daemon.homeDir, atMs: now, body };
+    return jsonResponse(body);
   }
 
   if (url.pathname === "/api/workbench/knowledge/commitment" && req.method === "POST") {

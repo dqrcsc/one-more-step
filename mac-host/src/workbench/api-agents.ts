@@ -1,7 +1,10 @@
 import { generateUuidV7, type AgentBackendType } from "@oms/shared-protocol";
 import type { OmsDaemon } from "../daemon/oms-daemon.js";
-import { inspectWorkspaceGitDiff } from "../agent/agent-git-diff.js";
+import { inspectWorkspaceGitDiffAsync } from "../agent/agent-git-diff.js";
 import { normalizeRoutingBackend, normalizeTaskCategory } from "../agent/routing-policy-store.js";
+
+const AGENTS_OVERVIEW_CACHE_TTL_MS = 4_000;
+let cachedAgentsOverview: { key: string; atMs: number; body: Record<string, unknown> } | null = null;
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -25,18 +28,26 @@ export async function handleWorkbenchAgentsRequest(
   if (url.pathname === "/api/workbench/agents/overview" && req.method === "GET") {
     const limitRaw = Number(url.searchParams.get("limit") || 48);
     const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, Math.round(limitRaw))) : 48;
+    const force = url.searchParams.get("force") === "1";
+    const cacheKey = `${daemon.homeDir}|${limit}`;
+    const now = Date.now();
+    if (!force && cachedAgentsOverview && cachedAgentsOverview.key === cacheKey && now - cachedAgentsOverview.atMs < AGENTS_OVERVIEW_CACHE_TTL_MS) {
+      return jsonResponse(cachedAgentsOverview.body);
+    }
     const workspaces = daemon.agentHub.getWorkspaceCatalog(Math.max(limit, 96));
     const sessions = workspaces.sessions.slice(0, limit);
     const quotas = workspaces.quotas ?? daemon.agentHub.getQuotasSnapshot();
     const routingPolicy = daemon.routingPolicy.getPolicy();
-    return jsonResponse({
+    const body = {
       ok: true,
       sessions,
-      workspaces,
+      workspaces: { projects: workspaces.projects },
       quotas,
       routingPolicy,
-      timestampMs: Date.now(),
-    });
+      timestampMs: now,
+    };
+    cachedAgentsOverview = { key: cacheKey, atMs: now, body };
+    return jsonResponse(body);
   }
 
   if (url.pathname === "/api/workbench/agents/session" && req.method === "GET") {
@@ -48,7 +59,7 @@ export async function handleWorkbenchAgentsRequest(
     try {
       const detail = daemon.agentHub.getSessionDetail(backendRaw, id);
       const workspacePath = detail.session?.workspacePath || "";
-      const gitDiff = workspacePath ? inspectWorkspaceGitDiff(workspacePath) : null;
+      const gitDiff = workspacePath ? await inspectWorkspaceGitDiffAsync(workspacePath) : null;
       return jsonResponse({
         ok: true,
         detail,
@@ -57,6 +68,10 @@ export async function handleWorkbenchAgentsRequest(
     } catch (err: any) {
       return jsonResponse({ ok: false, error: err?.message || "Failed to load session detail" }, 404);
     }
+  }
+
+  if (req.method !== "GET") {
+    cachedAgentsOverview = null;
   }
 
   if (url.pathname === "/api/workbench/agents/action" && req.method === "POST") {

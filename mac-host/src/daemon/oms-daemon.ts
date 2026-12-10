@@ -304,7 +304,7 @@ export class OmsDaemon {
         onUrgentMail: async (mail) => {
           const title = `🚨 紧急邮件：${mail.fromName || mail.fromEmail}`;
           const body = `${mail.oneLineSummary}\n主题：${mail.subject}`;
-          this.showMacDesktopNotification(title, body);
+          this.showMacDesktopNotification(title, body, undefined, undefined, undefined, { route: "mail" });
           if (this.session.getActiveTier() !== "DISCONNECTED") {
             await this.session.callPhone("notify.send", {
               title,
@@ -318,7 +318,7 @@ export class OmsDaemon {
           let pushed = false;
           let ttsPlayed = false;
           const title = `📬 邮箱简报 (${brief.counts.urgent}急/${brief.counts.action}待办/${brief.counts.digest}讯)`;
-          this.showMacDesktopNotification(title, brief.ttsScript.slice(0, 120));
+          this.showMacDesktopNotification(title, brief.ttsScript.slice(0, 120), undefined, undefined, undefined, { route: "mail" });
           if (this.session.getActiveTier() === "DISCONNECTED") {
             return { pushed, ttsPlayed };
           }
@@ -372,7 +372,11 @@ export class OmsDaemon {
       onAssetHarvested: (asset) => {
         this.showMacDesktopNotification(
           "🎬 Google Flow 成片已自动回流 OMS",
-          `${asset.fileName}${asset.promptTitle ? ` · ${asset.promptTitle}` : ""}`
+          `${asset.fileName}${asset.promptTitle ? ` · ${asset.promptTitle}` : ""}`,
+          undefined,
+          undefined,
+          undefined,
+          { route: "flow" }
         );
       },
     });
@@ -469,7 +473,20 @@ export class OmsDaemon {
         publishCloudSnapshot: (snapshot) => this.session.publishChiefSnapshotToWan(snapshot),
         deliverProactiveCard: async (card, { isQuietHours }) => {
           if (!isQuietHours) {
-            this.showMacDesktopNotification(card.notificationTitle, card.notificationBody);
+            const targetRoute =
+              card.kind === "mail_alert" || card.kind === "mail_digest"
+                ? "mail"
+                : card.kind === "drive_daily"
+                  ? "knowledge"
+                  : "overview";
+            this.showMacDesktopNotification(
+              card.notificationTitle,
+              card.notificationBody,
+              undefined,
+              undefined,
+              undefined,
+              { route: targetRoute }
+            );
           }
           const tier = this.session.getActiveTier();
           if (tier !== "DISCONNECTED") {
@@ -3232,11 +3249,15 @@ export class OmsDaemon {
     message: string,
     subtitle?: string,
     soundName?: string,
-    item?: StoredInboxItem
+    item?: StoredInboxItem,
+    nav?: { route?: string; routeParams?: Record<string, string> }
   ): void {
     if (soundName) {
       this.session.getBluetoothBridge()?.suppressAirpodsAutoGrab(2600);
     }
+    const inferredRoute = nav?.route || (item ? "inbox" : undefined);
+    const inferredParams =
+      nav?.routeParams || (item?.itemId ? { item: item.itemId } : undefined);
     if (
       this.hudServer?.isConnected() &&
       this.hudServer.notify(
@@ -3246,6 +3267,8 @@ export class OmsDaemon {
           subtitle,
           soundName,
           itemId: item?.itemId,
+          route: inferredRoute,
+          routeParams: inferredParams,
         },
         {
           item,
