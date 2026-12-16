@@ -14,7 +14,7 @@ const ROUTES = {
   inbox: { title: "收件箱", subtitle: "验证码、文件投递流、语音转写与浏览器直传", render: renderInboxView },
   agents: { title: "智能体与路由", subtitle: "四端智能体会话、Git Diff 与可视化路由策略", render: renderAgentsView },
   wechat: { title: "微信尺素", subtitle: "公众号文章伴读、速记对话与定时早报", render: renderWeChatView },
-  mail: { title: "邮箱秘书", subtitle: "163/126/QQ 智能分诊、早晚简报、通勤播报与审批发信", render: renderMailView },
+  mail: { title: "邮箱助理", subtitle: "163/126/QQ 智能分诊、早晚简报、通勤播报与审批发信", render: renderMailView },
   knowledge: { title: "记忆与知识", subtitle: "今日简报、待办承诺、活记忆 V2、Vault 与 EPUB", render: renderKnowledgeView },
   flow: { title: "Google Flow 创作台", subtitle: "复用 Google 订阅 Flow 额度 · 独立应用窗送镜 · 成片自动回流与 FFmpeg 拼片", render: renderFlowView },
   settings: { title: "设置与诊断", subtitle: "全量系统配置与 LAN / BLE / WAN 三通道诊断", render: renderSettingsView },
@@ -25,7 +25,7 @@ const COMMANDS = [
   { label: "前往：收件箱", route: "inbox" },
   { label: "前往：智能体与路由", route: "agents" },
   { label: "前往：微信尺素", route: "wechat" },
-  { label: "前往：邮箱秘书", route: "mail" },
+  { label: "前往：邮箱助理", route: "mail" },
   { label: "前往：记忆与知识", route: "knowledge" },
   { label: "前往：Google Flow 创作台", route: "flow" },
   { label: "前往：设置与诊断", route: "settings" },
@@ -37,13 +37,24 @@ const COMMANDS = [
 let currentRoute = "overview";
 let currentParams = {};
 let activeViewClickHandler = null;
+let activeCleanups = [];
 let renderSeq = 0;
+
+function runActiveCleanups() {
+  const fns = activeCleanups;
+  activeCleanups = [];
+  for (const fn of fns) {
+    try { fn(); } catch {}
+  }
+}
 let drawerSeq = 0;
 let cmdFocus = null;
 let selectedCommand = 0;
 let statusSeq = 0;
 let lastSidebarDigest = "";
 let inboxObserver;
+let workbenchEventSource = null;
+let sseRefreshTimer = null;
 const routeHtmlCache = new Map();
 
 function renderMirrorView(ctx) {
@@ -173,14 +184,15 @@ function closeCmd() {
 async function refreshSidebarStatus() {
   const seq = ++statusSeq;
   try {
-    const { diagnostics, unread } = await getWorkbenchSummary();
+    const { diagnostics, unread, runningAgentsCount = 0 } = await getWorkbenchSummary();
     if (seq !== statusSeq) return;
     const { tier, online, label, phone, battery } = deviceStatus(null, diagnostics);
     const aw = diagnostics?.stayAwake;
     const awText = !aw ? "未知" : aw.policy === "auto_away" ? "智能离席" : aw.policy === "always" ? "常开" : "关闭";
     const phoneText = phone?.deviceModel ? `${phone.deviceModel} ${battery}` : label;
     const unreadText = unread > 0 ? String(unread > 99 ? "99+" : unread) : "";
-    const digest = `${tier}|${online}|${phoneText}|${awText}|${unreadText}|${phone?.foregroundAppLabel || ""}|${diagnostics?.airpods?.activeOwner || ""}`;
+    const runningText = runningAgentsCount > 0 ? String(runningAgentsCount > 99 ? "99+" : runningAgentsCount) : "";
+    const digest = `${tier}|${online}|${phoneText}|${awText}|${unreadText}|${runningText}|${phone?.foregroundAppLabel || ""}|${diagnostics?.airpods?.activeOwner || ""}`;
     if (digest === lastSidebarDigest) return;
     lastSidebarDigest = digest;
 
@@ -200,6 +212,15 @@ async function refreshSidebarStatus() {
     } else {
       badge.classList.add("hidden");
     }
+    const agentBadge = document.getElementById("agentsRunningBadge");
+    if (agentBadge) {
+      if (runningAgentsCount > 0) {
+        agentBadge.textContent = runningText;
+        agentBadge.classList.remove("hidden");
+      } else {
+        agentBadge.classList.add("hidden");
+      }
+    }
   } catch {
     if (seq !== statusSeq) return;
     document.getElementById("connDot").className = "status-dot offline";
@@ -213,6 +234,7 @@ async function refreshSidebarStatus() {
 
 async function renderCurrentRoute(opts = {}) {
   cancelScreenWait();
+  runActiveCleanups();
   const seq = ++renderSeq;
   const routeName = currentRoute;
   const preserveScroll = Boolean(opts.preserveScroll);
@@ -265,6 +287,9 @@ async function renderCurrentRoute(opts = {}) {
     observeInbox: () => observeInbox(container),
     refreshStatus: refreshSidebarStatus,
     openLightbox,
+    onCleanup(fn) {
+      if (seq === renderSeq && typeof fn === "function") activeCleanups.push(fn);
+    },
     isCurrent: () => seq === renderSeq,
     refresh: () => seq === renderSeq && renderCurrentRoute({ preserveScroll: true }),
     navigate,
@@ -397,6 +422,19 @@ document.getElementById("cmdInput")?.addEventListener("input", (e) => {
   renderCmdList(e.target.value);
 });
 
+const ENTER_SUBMIT_MAP = {
+  knVaultQuery: '[data-kn="search-vault"]',
+  knTodoTitle: '[data-kn="add-todo"]',
+  knTodoDue: '[data-kn="add-todo"]',
+  knProfileText: '[data-kn="add-profile"]',
+  knEpubPath: '[data-kn="import-epub"]',
+  mailSearchInput: '[data-mail="search"]',
+  mailDraftIntent: '[data-mail="create-draft"]',
+  wxIngestUrl: '[data-wx="ingest"]',
+  bindProjectKey: '[data-ag="add-binding"]',
+  bindAliases: '[data-ag="add-binding"]',
+};
+
 document.addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   const cmdOpen = !document.getElementById("cmdBackdrop").classList.contains("hidden");
@@ -406,8 +444,9 @@ document.addEventListener("keydown", (e) => {
     else selectCommand(selectedCommand + (e.key === "ArrowUp" ? -1 : 1));
     return;
   }
-  if (e.key === "Enter" && e.target.id === "knVaultQuery") {
-    document.querySelector('[data-kn="search-vault"]')?.click();
+  if (e.key === "Enter" && e.target?.id && ENTER_SUBMIT_MAP[e.target.id]) {
+    e.preventDefault();
+    document.querySelector(ENTER_SUBMIT_MAP[e.target.id])?.click();
     return;
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -422,12 +461,68 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+function isUserTypingInInput() {
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active.isContentEditable;
+}
+
+function handleWorkbenchSseEvent(evt) {
+  if (!evt || typeof evt !== "object") return;
+  const topic = String(evt.topic || "");
+  if (sseRefreshTimer) clearTimeout(sseRefreshTimer);
+  sseRefreshTimer = setTimeout(() => {
+    sseRefreshTimer = null;
+    if (document.hidden) return;
+    lastSidebarDigest = "";
+    refreshSidebarStatus();
+    window.dispatchEvent(new CustomEvent("oms:workbench-event", { detail: evt }));
+
+    if (isUserTypingInInput()) return;
+    if (topic === "inbox" && currentRoute === "inbox") {
+      renderCurrentRoute({ preserveScroll: true });
+    } else if (topic === "wechat" && currentRoute === "wechat") {
+      renderCurrentRoute({ preserveScroll: true });
+    } else if (topic === "mail" && currentRoute === "mail") {
+      renderCurrentRoute({ preserveScroll: true });
+    }
+  }, 280);
+}
+
+function connectWorkbenchEvents() {
+  if (typeof EventSource !== "function") return;
+  if (workbenchEventSource) {
+    try { workbenchEventSource.close(); } catch {}
+    workbenchEventSource = null;
+  }
+  try {
+    const es = new EventSource("/api/workbench/events");
+    es.addEventListener("workbench", (e) => {
+      try {
+        handleWorkbenchSseEvent(JSON.parse(e.data));
+      } catch {}
+    });
+    workbenchEventSource = es;
+  } catch {
+    // ignore SSE init failure; 15s fallback polling remains active
+  }
+}
+
 window.omsDeactivate = endWorkbenchViewing;
-window.addEventListener("pagehide", endWorkbenchViewing);
+window.addEventListener("pagehide", () => {
+  endWorkbenchViewing();
+  if (workbenchEventSource) {
+    try { workbenchEventSource.close(); } catch {}
+    workbenchEventSource = null;
+  }
+});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) endWorkbenchViewing();
   else {
+    lastSidebarDigest = "";
     refreshSidebarStatus();
+    if (!workbenchEventSource || workbenchEventSource.readyState === 2) connectWorkbenchEvents();
     if (currentRoute === "inbox") observeInbox(document.getElementById("viewContainer"));
   }
 });
@@ -452,4 +547,5 @@ currentRoute = init.route;
 currentParams = init.params;
 renderCurrentRoute();
 refreshSidebarStatus();
+connectWorkbenchEvents();
 setInterval(() => { if (!document.hidden) refreshSidebarStatus(); }, 15000);

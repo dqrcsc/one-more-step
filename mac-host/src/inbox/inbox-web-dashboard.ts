@@ -357,14 +357,45 @@ export async function handleDashboardHttpRequest(
             String(body.itemId || ""),
             body.processed !== false
           );
+          if (ok) {
+            daemon.syncMacHudState?.();
+            daemon.emitWorkbenchEvent?.("inbox");
+          }
           return Response.json({ ok });
+        }
+        case "mark_all_processed": {
+          const tag = typeof body.tag === "string" && body.tag ? body.tag : undefined;
+          const markedCount = daemon.inbox.markAllProcessed(tag as any);
+          daemon.syncMacHudState?.();
+          daemon.emitWorkbenchEvent?.("inbox");
+          return Response.json({ ok: true, markedCount });
+        }
+        case "update_tag": {
+          const itemId = String(body.itemId || "");
+          const intentTag = String(body.intentTag || "");
+          const allowedTags = new Set(["default_inbox", "pkb_vault", "voice_idea", "ui_bug", "sms_otp", "wechat_context"]);
+          if (!allowedTags.has(intentTag)) {
+            return Response.json({ ok: false, error: "无效标签" }, { status: 400 });
+          }
+          const updated = daemon.inbox.updateItemTag(itemId, intentTag as any);
+          if (updated) {
+            daemon.syncMacHudState?.();
+            daemon.emitWorkbenchEvent?.("inbox");
+          }
+          return Response.json({ ok: Boolean(updated), item: updated });
         }
         case "delete_item": {
           const ok = daemon.inbox.deleteItem(String(body.itemId || ""));
+          if (ok) {
+            daemon.syncMacHudState?.();
+            daemon.emitWorkbenchEvent?.("inbox");
+          }
           return Response.json({ ok });
         }
         case "clear_processed": {
           const removedCount = daemon.inbox.clearProcessed();
+          daemon.syncMacHudState?.();
+          daemon.emitWorkbenchEvent?.("inbox");
           return Response.json({ ok: true, removedCount });
         }
         case "open_preview":
@@ -382,6 +413,21 @@ export async function handleDashboardHttpRequest(
           }
           daemon.openFileOnMac(targetPath, action === "reveal_in_finder");
           return Response.json({ ok: true });
+        }
+        case "copy_image_clipboard": {
+          const item = daemon.inbox.getItem(String(body.itemId || ""));
+          const fileEntry = body.absPath
+            ? item?.files.find((file) => path.resolve(file.absPath) === path.resolve(String(body.absPath)))
+            : item?.files.find((file) => String(file.mimeType || "").startsWith("image/")) || item?.files[0];
+          if (!fileEntry) {
+            return Response.json({ ok: false, error: "Attachment is not registered to this item" }, { status: 403 });
+          }
+          const targetPath = containedFile(daemon.inbox.inboxRootDir, fileEntry.absPath);
+          if (!targetPath) {
+            return Response.json({ ok: false, error: "Forbidden attachment path" }, { status: 403 });
+          }
+          const copied = await daemon.copyImageToMacClipboard(targetPath);
+          return copied ? Response.json({ ok: true }) : Response.json({ ok: false, error: "图片写入剪贴板失败" });
         }
         case "copy_mac_clipboard": {
           const text = String(body.text || "");

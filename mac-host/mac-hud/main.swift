@@ -53,6 +53,8 @@ struct HudStatusSnapshot: Codable {
     var wechatLastPoll: String? = nil
     var wechatApiBaseUrl: String? = nil
     var wechatConfigUrl: String? = nil
+    var runningAgentsCount: Int? = nil
+    var runningAgentsSummary: String? = nil
 }
 
 struct HudIncomingEnvelope: Codable {
@@ -136,15 +138,31 @@ private func formatTimeLabel(_ ms: Double) -> String {
     return fmt.string(from: date)
 }
 
-    private func tagDisplayLabel(_ tag: String) -> String {
+private func tagDisplayLabel(_ tag: String) -> String {
     switch tag {
     case "pkb_vault": return "📚 存知识库"
     case "voice_idea": return "💡 语音闪念"
-    case "ui_bug": return "🐛 修UI报错"
+    case "ui_bug": return "🐛 UI 报错"
     case "sms_otp": return "🔑 验证码"
     case "wechat_context": return "💬 微信尺素"
-    default: return "📥 默认Inbox"
+    default: return "📥 收件箱"
     }
+}
+
+private func isScreenshotInboxItem(_ item: HudInboxItem) -> Bool {
+    guard item.intentTag == "default_inbox" else { return false }
+    let title = (item.title ?? "").lowercased()
+    if title.contains("截屏") || title.contains("screenshot") { return true }
+    return item.files.contains { file in
+        isImageFile(file) && (file.fileName.lowercased().contains("screenshot") || file.fileName.contains("截屏"))
+    }
+}
+
+private func itemTagDisplayLabel(_ item: HudInboxItem) -> String {
+    if isScreenshotInboxItem(item) {
+        return "📷 截屏"
+    }
+    return tagDisplayLabel(item.intentTag)
 }
 
 private func iconForItem(_ item: HudInboxItem) -> String {
@@ -720,7 +738,9 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         case "WAN_WEBRTC": tierText = "远程跨网在线"
         default: tierText = "离线待机"
         }
-        btn.toolTip = "青简·咫尺 — \(tierText)（左键开关工作台，右键选择收件箱或镜像）"
+        let runCnt = statusSnapshot.runningAgentsCount ?? 0
+        let agentTip = runCnt > 0 ? " · \(runCnt) 个智能体运行中" : ""
+        btn.toolTip = "青简·咫尺 — \(tierText)\(agentTip)（左键开关工作台，右键快捷操作）"
     }
 
     @objc private func handleStatusBarClick(_ sender: NSStatusBarButton) {
@@ -758,17 +778,34 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let wxEntry = NSMenuItem(title: wxDesc, action: nil, keyEquivalent: "")
         wxEntry.isEnabled = false
         menu.addItem(wxEntry)
+
+        let runAgents = statusSnapshot.runningAgentsCount ?? 0
+        let agentDesc: String
+        if runAgents > 0 {
+            let detail = (statusSnapshot.runningAgentsSummary ?? "").isEmpty ? "" : "：\(statusSnapshot.runningAgentsSummary!)"
+            agentDesc = "🟢 智能体运行中（\(runAgents)）\(detail)"
+        } else {
+            agentDesc = "⚪ 智能体：全部待命"
+        }
+        let agentEntry = NSMenuItem(title: agentDesc, action: nil, keyEquivalent: "")
+        agentEntry.isEnabled = false
+        menu.addItem(agentEntry)
         menu.addItem(NSMenuItem.separator())
 
         let wbOverview = NSMenuItem(title: "🖥️ 打开 OMS 工作台", action: #selector(openWorkbenchOverviewFromMenu), keyEquivalent: "")
         wbOverview.target = self
         menu.addItem(wbOverview)
 
-        let wbInbox = NSMenuItem(title: "📬 收件箱（\(min(items.count, 25)) 条）", action: #selector(openWorkbenchInboxFromMenu), keyEquivalent: "")
+        let unprocessedCount = items.filter { !$0.processed }.count
+        let inboxTitle = unprocessedCount > 0
+            ? "📬 收件箱（\(unprocessedCount) 条未处理）"
+            : "📬 收件箱（\(min(items.count, 25)) 条）"
+        let wbInbox = NSMenuItem(title: inboxTitle, action: #selector(openWorkbenchInboxFromMenu), keyEquivalent: "")
         wbInbox.target = self
         menu.addItem(wbInbox)
 
-        let wbAgents = NSMenuItem(title: "🤖 智能体与路由策略…", action: #selector(openWorkbenchAgentsFromMenu), keyEquivalent: "")
+        let agentsTitle = runAgents > 0 ? "🤖 智能体与路由（\(runAgents) 运行中）…" : "🤖 智能体与路由策略…"
+        let wbAgents = NSMenuItem(title: agentsTitle, action: #selector(openWorkbenchAgentsFromMenu), keyEquivalent: "")
         wbAgents.target = self
         menu.addItem(wbAgents)
 
@@ -776,7 +813,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         wbWeChat.target = self
         menu.addItem(wbWeChat)
 
-        let wbMail = NSMenuItem(title: "📧 邮箱秘书…", action: #selector(openWorkbenchMailFromMenu), keyEquivalent: "")
+        let wbMail = NSMenuItem(title: "📧 邮箱助理…", action: #selector(openWorkbenchMailFromMenu), keyEquivalent: "")
         wbMail.target = self
         menu.addItem(wbMail)
 
@@ -794,19 +831,22 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         mirrorItem.target = self
         menu.addItem(mirrorItem)
 
-        let quickHudItem = NSMenuItem(title: "⚡ 轻量悬浮收件箱…", action: #selector(openDetailFromMenu), keyEquivalent: "")
-        quickHudItem.target = self
-        menu.addItem(quickHudItem)
-
-        let markAllItem = NSMenuItem(title: "✓ 清除菜单栏未读角标", action: #selector(clearUnreadBadges), keyEquivalent: "")
+        let markAllItem = NSMenuItem(title: "✓ 全部标为已处理", action: #selector(markAllProcessedFromMenu), keyEquivalent: "")
         markAllItem.target = self
         menu.addItem(markAllItem)
 
+        let moreItem = NSMenuItem(title: "更多工具", action: nil, keyEquivalent: "")
+        let moreSubmenu = NSMenu()
+        let quickHudItem = NSMenuItem(title: "⚡ 轻量悬浮收件箱（旧版）…", action: #selector(openDetailFromMenu), keyEquivalent: "")
+        quickHudItem.target = self
+        moreSubmenu.addItem(quickHudItem)
         if let dir = statusSnapshot.inboxDir, !dir.isEmpty {
             let finderItem = NSMenuItem(title: "📂 在 Finder 中打开 Inbox 文件夹", action: #selector(openInboxFolderInFinder), keyEquivalent: "")
             finderItem.target = self
-            menu.addItem(finderItem)
+            moreSubmenu.addItem(finderItem)
         }
+        moreItem.submenu = moreSubmenu
+        menu.addItem(moreItem)
 
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
@@ -836,6 +876,12 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc private func clearUnreadBadges() {
         unreadItemIds.removeAll()
         updateStatusBarAppearance()
+    }
+
+    @objc private func markAllProcessedFromMenu() {
+        unreadItemIds.removeAll()
+        updateStatusBarAppearance()
+        ipc.sendJson(["type": "mark_all_processed"])
     }
 
     @objc private func openInboxFolderInFinder() {
@@ -992,7 +1038,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         brandLabel.frame = NSRect(x: 14, y: cardH - 26, width: 92, height: 16)
         root.addSubview(brandLabel)
 
-        let subText = toast.subtitle ?? (item != nil ? tagDisplayLabel(item!.intentTag) : "点击卡片查看详情")
+        let subText = toast.subtitle ?? (item != nil ? itemTagDisplayLabel(item!) : "点击卡片查看详情")
         let subLabel = NSTextField(labelWithString: subText)
         subLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subLabel.textColor = NSColor(calibratedWhite: 0.72, alpha: 1.0)
@@ -1064,13 +1110,13 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         detailBtn.frame = NSRect(x: 14, y: 10, width: 92, height: 24)
         root.addSubview(detailBtn)
 
-        if item != nil {
+        if let curItem = item {
             let copyTitle: String
-            if item?.otpCode != nil {
+            if curItem.otpCode != nil {
                 copyTitle = "📋 复制验证码"
-            } else if let f = item?.files.first, isImageFile(f) && (item?.textContent ?? "").isEmpty {
+            } else if let f = curItem.files.first, isImageFile(f) && (curItem.textContent ?? "").isEmpty {
                 copyTitle = "🖼️ 复制图片"
-            } else if let f = item?.files.first, (item?.textContent ?? "").isEmpty {
+            } else if let f = curItem.files.first, (curItem.textContent ?? "").isEmpty {
                 copyTitle = "📎 复制文件(\((f.fileName as NSString).pathExtension.uppercased()))"
             } else {
                 copyTitle = "📋 复制内容"
@@ -1084,6 +1130,17 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             copyBtn.frame = NSRect(x: 114, y: 10, width: 126, height: 24)
             root.addSubview(copyBtn)
             copyFeedbackButton = copyBtn
+
+            if !curItem.processed {
+                let doneBtn = makePillButton(
+                    title: "✓ 已处理",
+                    bg: NSColor(calibratedRed: 0.09, green: 0.64, blue: 0.29, alpha: 0.85),
+                    fg: .white,
+                    action: #selector(markToastProcessedClicked(_:))
+                )
+                doneBtn.frame = NSRect(x: 248, y: 10, width: 78, height: 24)
+                root.addSubview(doneBtn)
+            }
         }
 
         panel.contentView = root
@@ -1153,6 +1210,8 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         guard let item = currentToastItem else { return }
         if let otp = item.otpCode, !otp.isEmpty {
             copyStringToPasteboard(otp)
+            markItemReadLocally(item.itemId)
+            ipc.sendJson(["type": "mark_processed", "itemId": item.itemId])
         } else if let txt = item.textContent ?? item.voiceTranscript, !txt.isEmpty {
             copyStringToPasteboard(txt)
         } else if let first = item.files.first {
@@ -1163,6 +1222,13 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
         }
         sender.title = "✓ 已复制(可⌘V)"
+    }
+
+    @objc private func markToastProcessedClicked(_ sender: NSButton) {
+        guard let item = currentToastItem else { return }
+        markItemReadLocally(item.itemId)
+        ipc.sendJson(["type": "mark_processed", "itemId": item.itemId])
+        dismissToastAnimated()
     }
 
     // MARK: - Inline Quick-Detail Floating Panel (Zero External App!)
@@ -2689,7 +2755,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         vStack.addArrangedSubview(titleLbl)
 
         let statusBadge = item.processed ? "✓ 已处理" : "● 待处理"
-        let subInfo = "\(tagDisplayLabel(item.intentTag))  ·  \(formatTimeLabel(item.createdAtMs))  ·  \(statusBadge)"
+        let subInfo = "\(itemTagDisplayLabel(item))  ·  \(formatTimeLabel(item.createdAtMs))  ·  \(statusBadge)"
         let subLbl = NSTextField(labelWithString: subInfo)
         subLbl.font = NSFont.systemFont(ofSize: 11.5)
         subLbl.textColor = NSColor(calibratedRed: 0.58, green: 0.77, blue: 0.99, alpha: 1.0)

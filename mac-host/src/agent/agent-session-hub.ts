@@ -151,8 +151,23 @@ export class AgentSessionHub extends EventEmitter {
   private readonly sessionAliases = new Map<string, string>();
   private readonly fileSummaryCache = new Map<
     string,
-    { mtimeMs: number; size: number; summary: AgentSessionSummary | null }
+    { mtimeMs: number; size: number; summary: AgentSessionSummary | null; turnActive?: boolean }
   >();
+  private runningSummaryCache: {
+    atMs: number;
+    result: {
+      count: number;
+      sessions: Array<{
+        backend: AgentBackendType;
+        sessionId: string;
+        title: string;
+        projectDisplayName?: string;
+        status: AgentSessionSummary["status"];
+        updatedAtMs: number;
+        lastSummary?: string;
+      }>;
+    };
+  } | null = null;
   private cachedCodexQuota: { fingerprint: string; status: AgentBackendQuotaStatus } | null = null;
   private cachedAgyQuota: { fetchedAtMs: number; status: AgentBackendQuotaStatus } | null = null;
 
@@ -347,6 +362,42 @@ export class AgentSessionHub extends EventEmitter {
       });
 
     return sorted.slice(0, Math.max(1, Math.min(160, limit)));
+  }
+
+  public invalidateRunningSummaryCache(): void {
+    this.runningSummaryCache = null;
+  }
+
+  public getRunningAgentsSummary(force = false): {
+    count: number;
+    sessions: Array<{
+      backend: AgentBackendType;
+      sessionId: string;
+      title: string;
+      projectDisplayName?: string;
+      status: AgentSessionSummary["status"];
+      updatedAtMs: number;
+      lastSummary?: string;
+    }>;
+  } {
+    const now = Date.now();
+    if (!force && this.runningSummaryCache && now - this.runningSummaryCache.atMs < 4_000) {
+      return this.runningSummaryCache.result;
+    }
+    const active = this.listSessions(60)
+      .filter((s) => s.status === "running")
+      .map((s) => ({
+        backend: s.backend,
+        sessionId: s.sessionId,
+        title: s.title,
+        projectDisplayName: s.projectDisplayName,
+        status: s.status,
+        updatedAtMs: s.updatedAtMs,
+        lastSummary: s.lastSummary,
+      }));
+    const result = { count: active.length, sessions: active.slice(0, 8) };
+    this.runningSummaryCache = { atMs: now, result };
+    return result;
   }
 
   public getWorkspaceCatalog(sessionLimit = 96): AgentWorkspaceCatalogResult {
@@ -621,6 +672,7 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   public startSession(params: AgentSessionStartParams): AgentSessionSummary {
+    this.invalidateRunningSummaryCache();
     const workspace = this.resolveWorkspace(params.workspacePath);
     const provisionalId =
       params.backend === "workbuddy"
@@ -744,6 +796,7 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   public continueSession(params: AgentSessionContinueParams): AgentSessionSummary {
+    this.invalidateRunningSummaryCache();
     const targetSessionId = this.resolveAliasedSessionId(params.backend, params.sessionId);
     if (params.backend === "agy" && params.workspacePath && path.isAbsolute(params.workspacePath)
         && !this.isAgyWorkspaceAvailable(params.workspacePath)) {
@@ -916,8 +969,9 @@ export class AgentSessionHub extends EventEmitter {
       state.child = null;
     }
     state.summary.status = "failed";
-    state.summary.lastSummary = "⏹ 已由手机端中止任务";
+    state.summary.lastSummary = "⏹ 已由用户中止任务";
     state.summary.updatedAtMs = Date.now();
+    this.invalidateRunningSummaryCache();
     this.persistTasks();
     this.emitStreamEvent({
       backend,
@@ -3415,7 +3469,8 @@ export class AgentSessionHub extends EventEmitter {
     filePath: string,
     mtimeMs: number,
     size: number,
-    summary: AgentSessionSummary | null
+    summary: AgentSessionSummary | null,
+    turnActive = false
   ): void {
     if (this.fileSummaryCache.size >= 256 && !this.fileSummaryCache.has(filePath)) {
       const oldestKey = this.fileSummaryCache.keys().next().value;
@@ -3423,7 +3478,7 @@ export class AgentSessionHub extends EventEmitter {
         this.fileSummaryCache.delete(oldestKey);
       }
     }
-    this.fileSummaryCache.set(filePath, { mtimeMs, size, summary });
+    this.fileSummaryCache.set(filePath, { mtimeMs, size, summary, turnActive });
   }
 
   private loadCodexIndexMetadata(): {
@@ -3679,13 +3734,23 @@ export class AgentSessionHub extends EventEmitter {
         baseSummary = cached.summary
           ? {
               ...cached.summary,
-              status: Date.now() - f.mtimeMs < 20_000 ? "running" : "idle",
+              status: cached.turnActive
+                ? Date.now() - f.mtimeMs < 10 * 60_000
+                  ? "running"
+                  : "idle"
+                : cached.summary.status,
             }
           : null;
       } else {
-        const parsed = this.parseCodexRolloutFile(f.filePath, f.mtimeMs, false);
-        this.putSummaryCache(f.filePath, f.mtimeMs, f.size, parsed ? parsed.session : null);
-        baseSummary = parsed ? parsed.session : null;
+        const parsed = this.parseCodexRolloutFileWithTurnState(f.filePath, f.mtimeMs, false);
+        this.putSummaryCache(
+          f.filePath,
+          f.mtimeMs,
+          f.size,
+          parsed ? parsed.detail.session : null,
+          Boolean(parsed?.turnActive)
+        );
+        baseSummary = parsed ? parsed.detail.session : null;
       }
       if (!baseSummary) continue;
 
@@ -3794,6 +3859,14 @@ export class AgentSessionHub extends EventEmitter {
     mtimeMs: number,
     includeSteps: boolean
   ): AgentSessionDetailResult | null {
+    return this.parseCodexRolloutFileWithTurnState(filePath, mtimeMs, includeSteps)?.detail ?? null;
+  }
+
+  private parseCodexRolloutFileWithTurnState(
+    filePath: string,
+    mtimeMs: number,
+    includeSteps: boolean
+  ): { detail: AgentSessionDetailResult; turnActive: boolean } | null {
     try {
       const lines = this.readJsonlBoundedLines(
         filePath,
@@ -3808,6 +3881,9 @@ export class AgentSessionHub extends EventEmitter {
       let lastSummary = "";
       let lastPushedUser = "";
       let lastPushedAssistant = "";
+      let sawExplicitLifecycle = false;
+      let lastTurnState: "started" | "complete" | "aborted" | null = null;
+      let lastFallbackKind: "user" | "tool" | "assistant" | null = null;
       const steps: AgentStepItem[] = [];
 
       for (const line of lines) {
@@ -3825,7 +3901,17 @@ export class AgentSessionHub extends EventEmitter {
           workspacePath = String(obj.payload.cwd);
         } else if (obj.type === "event_msg" && obj.payload) {
           const pt = String(obj.payload.type || "");
-          if (pt === "user_message" && obj.payload.message) {
+          if (pt === "task_started") {
+            sawExplicitLifecycle = true;
+            lastTurnState = "started";
+          } else if (pt === "task_complete") {
+            sawExplicitLifecycle = true;
+            lastTurnState = "complete";
+          } else if (pt === "turn_aborted") {
+            sawExplicitLifecycle = true;
+            lastTurnState = "aborted";
+          } else if (pt === "user_message" && obj.payload.message) {
+            lastFallbackKind = "user";
             const msg = this.cleanBoilerplatePrompt(String(obj.payload.message));
             if (msg && (!title || title.startsWith("# AGENTS") || title.startsWith("<"))) {
               title = msg.slice(0, 64);
@@ -3841,6 +3927,7 @@ export class AgentSessionHub extends EventEmitter {
               });
             }
           } else if (pt === "agent_message" && obj.payload.message) {
+            lastFallbackKind = "assistant";
             const msg = String(obj.payload.message).trim();
             lastSummary = msg.replace(/\s+/g, " ").slice(0, 140);
             if (includeSteps && msg && msg !== lastPushedAssistant) {
@@ -3864,14 +3951,17 @@ export class AgentSessionHub extends EventEmitter {
           }
         } else if (obj.type === "response_item" && obj.payload) {
           const p = obj.payload;
-          if ((p.type === "function_call" || p.type === "custom_tool_call") && includeSteps) {
-            steps.push({
-              stepIndex: steps.length + 1,
-              kind: "tool",
-              title: `${p.name || p.type || "tool"}`,
-              detail: String(p.arguments || p.input || "").slice(0, 300),
-              timestampMs: ts,
-            });
+          if (p.type === "function_call" || p.type === "custom_tool_call") {
+            lastFallbackKind = "tool";
+            if (includeSteps) {
+              steps.push({
+                stepIndex: steps.length + 1,
+                kind: "tool",
+                title: `${p.name || p.type || "tool"}`,
+                detail: String(p.arguments || p.input || "").slice(0, 300),
+                timestampMs: ts,
+              });
+            }
           } else if (p.type === "message" && p.role === "user" && Array.isArray(p.content)) {
             const userTexts: string[] = [];
             for (const c of p.content) {
@@ -3881,6 +3971,7 @@ export class AgentSessionHub extends EventEmitter {
             }
             const combinedUser = userTexts.join("\n").trim();
             if (combinedUser) {
+              lastFallbackKind = "user";
               if (!title) title = combinedUser.slice(0, 64);
               if (includeSteps && combinedUser !== lastPushedUser) {
                 lastPushedUser = combinedUser;
@@ -3899,6 +3990,7 @@ export class AgentSessionHub extends EventEmitter {
               .map((c: any) => String(c.text).trim());
             const combinedAssistant = assistantTexts.join("\n\n").trim();
             if (combinedAssistant) {
+              lastFallbackKind = "assistant";
               lastSummary = combinedAssistant.replace(/\s+/g, " ").slice(0, 140);
               if (includeSteps && combinedAssistant !== lastPushedAssistant) {
                 lastPushedAssistant = combinedAssistant;
@@ -3924,19 +4016,43 @@ export class AgentSessionHub extends EventEmitter {
         return null;
       }
 
-      const recentlyModified = Date.now() - mtimeMs < 20_000;
+      const ageMs = Date.now() - mtimeMs;
+      let turnActive = false;
+      let status: AgentSessionSummary["status"] = "idle";
+      if (sawExplicitLifecycle) {
+        if (lastTurnState === "aborted") {
+          status = "failed";
+        } else if (lastTurnState === "complete") {
+          status = "completed";
+        } else if (lastTurnState === "started") {
+          turnActive = true;
+          status = ageMs < 10 * 60_000 ? "running" : "idle";
+        }
+      } else if (lastFallbackKind === "user" || lastFallbackKind === "tool") {
+        turnActive = true;
+        status = ageMs < 60_000 ? "running" : "idle";
+      } else if (lastFallbackKind === "assistant") {
+        status = "completed";
+      } else if (ageMs < 20_000) {
+        turnActive = true;
+        status = "running";
+      }
+
       const summary: AgentSessionSummary = {
         sessionId,
         backend: "codex",
         origin: "desktop",
         title: title || `Codex · ${path.basename(workspacePath)}`,
         workspacePath,
-        status: recentlyModified ? "running" : "idle",
+        status,
         lastSummary: lastSummary || "可点击查看执行轨迹或直接追问接续",
         updatedAtMs: Math.floor(mtimeMs),
         canContinue: true,
       };
-      return { session: summary, steps: includeSteps ? this.compactTrajectorySteps(steps) : [] };
+      return {
+        detail: { session: summary, steps: includeSteps ? this.compactTrajectorySteps(steps) : [] },
+        turnActive,
+      };
     } catch {
       return null;
     }
@@ -4045,13 +4161,23 @@ export class AgentSessionHub extends EventEmitter {
         baseSummary = cached.summary
           ? {
               ...cached.summary,
-              status: Date.now() - c.mtimeMs < 20_000 ? "running" : "idle",
+              status: cached.turnActive
+                ? Date.now() - c.mtimeMs < 120_000
+                  ? "running"
+                  : "idle"
+                : cached.summary.status,
             }
           : null;
       } else {
-        const parsed = this.parseAgyTranscript(c.convId, c.transcriptPath, c.mtimeMs, false);
-        this.putSummaryCache(c.transcriptPath, c.mtimeMs, c.size, parsed ? parsed.session : null);
-        baseSummary = parsed ? parsed.session : null;
+        const parsed = this.parseAgyTranscriptWithTurnState(c.convId, c.transcriptPath, c.mtimeMs, false);
+        this.putSummaryCache(
+          c.transcriptPath,
+          c.mtimeMs,
+          c.size,
+          parsed ? parsed.detail.session : null,
+          Boolean(parsed?.turnActive)
+        );
+        baseSummary = parsed ? parsed.detail.session : null;
       }
       if (!baseSummary) continue;
 
@@ -4093,12 +4219,23 @@ export class AgentSessionHub extends EventEmitter {
       this.compactHumanTitle(session.title) ||
       `Antigravity · ${ws ? path.basename(ws) : session.sessionId.slice(0, 8)}`;
 
+    let resolvedStatus: AgentSessionSummary["status"] = session.status;
+    if (meta) {
+      if (meta.status === "running") {
+        resolvedStatus = "running";
+      } else if (session.status === "running") {
+        // Trust authoritative DB idle unless transcript moved ahead of DB within the last minute
+        const transcriptNewerThanDb = session.updatedAtMs > meta.updatedAtMs && Date.now() - session.updatedAtMs < 60_000;
+        resolvedStatus = transcriptNewerThanDb ? "running" : "idle";
+      }
+    }
+
     return {
       ...session,
       title: preferredTitle,
       workspacePath: ws,
       projectDisplayName: ws ? path.basename(ws) || ws : "工作区",
-      status: session.status === "running" || meta?.status === "running" ? "running" : session.status,
+      status: resolvedStatus,
       updatedAtMs: Math.max(session.updatedAtMs, meta?.updatedAtMs || 0),
     };
   }
@@ -4149,6 +4286,15 @@ export class AgentSessionHub extends EventEmitter {
     mtimeMs: number,
     includeSteps: boolean
   ): AgentSessionDetailResult | null {
+    return this.parseAgyTranscriptWithTurnState(convId, transcriptPath, mtimeMs, includeSteps)?.detail ?? null;
+  }
+
+  private parseAgyTranscriptWithTurnState(
+    convId: string,
+    transcriptPath: string,
+    mtimeMs: number,
+    includeSteps: boolean
+  ): { detail: AgentSessionDetailResult; turnActive: boolean } | null {
     try {
       const lines = this.readJsonlBoundedLines(
         transcriptPath,
@@ -4159,6 +4305,7 @@ export class AgentSessionHub extends EventEmitter {
       let title = "";
       let lastSummary = "";
       let workspacePath = "";
+      let lastStepKind: "user" | "tool_call" | "assistant_final" | null = null;
       const steps: AgentStepItem[] = [];
 
       for (const line of lines) {
@@ -4187,6 +4334,7 @@ export class AgentSessionHub extends EventEmitter {
           const reqMatch = content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
           const cleanUser = (reqMatch ? reqMatch[1] : content).replace(/\s+/g, " ").trim();
           if (cleanUser && !cleanUser.startsWith("<CONTEXT_SUMMARY>")) {
+            lastStepKind = "user";
             if (!title) title = cleanUser.slice(0, 64);
             if (includeSteps) {
               steps.push({
@@ -4208,7 +4356,9 @@ export class AgentSessionHub extends EventEmitter {
               timestampMs: ts,
             });
           }
-          if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+          const hasToolCalls = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
+          if (hasToolCalls) {
+            lastStepKind = "tool_call";
             const toolNames = obj.tool_calls
               .map((tc: any) => tc?.name || tc?.tool_name || "tool")
               .join(", ");
@@ -4224,6 +4374,9 @@ export class AgentSessionHub extends EventEmitter {
             }
           }
           if (content.trim()) {
+            if (!hasToolCalls) {
+              lastStepKind = "assistant_final";
+            }
             lastSummary = content.replace(/\s+/g, " ").trim().slice(0, 150);
             if (includeSteps) {
               steps.push({
@@ -4245,20 +4398,31 @@ export class AgentSessionHub extends EventEmitter {
         return null;
       }
 
-      const recentlyModified = Date.now() - mtimeMs < 20_000;
+      const ageMs = Date.now() - mtimeMs;
+      const turnActive = lastStepKind === "user" || lastStepKind === "tool_call";
+      const status: AgentSessionSummary["status"] =
+        turnActive && ageMs < 120_000
+          ? "running"
+          : lastStepKind === "assistant_final"
+            ? "completed"
+            : "idle";
+
       return {
-        session: {
-          sessionId: convId,
-          backend: "agy",
-          origin: "desktop",
-          title: title || `Antigravity · ${convId.slice(0, 8)}`,
-          workspacePath,
-          status: recentlyModified ? "running" : "idle",
-          lastSummary: lastSummary || "可点击查看轨迹或发送新指令继续执行",
-          updatedAtMs: Math.floor(mtimeMs),
-          canContinue: true,
+        detail: {
+          session: {
+            sessionId: convId,
+            backend: "agy",
+            origin: "desktop",
+            title: title || `Antigravity · ${convId.slice(0, 8)}`,
+            workspacePath,
+            status,
+            lastSummary: lastSummary || "可点击查看轨迹或发送新指令继续执行",
+            updatedAtMs: Math.floor(mtimeMs),
+            canContinue: true,
+          },
+          steps: includeSteps ? this.compactTrajectorySteps(steps) : [],
         },
-        steps: includeSteps ? this.compactTrajectorySteps(steps) : [],
+        turnActive,
       };
     } catch {
       return null;
@@ -4816,17 +4980,20 @@ export class AgentSessionHub extends EventEmitter {
       return rows
         .filter((r) => r && r.id)
         .map((r) => {
+          const tsRaw = Number(r.last_activity_at || r.updated_at || r.created_at || Date.now());
+          const updatedAtMs = tsRaw < 1e11 ? tsRaw * 1000 : tsRaw;
           const rawSt = String(r.status || "").toLowerCase();
+          const isStaleRunning =
+            (rawSt === "running" || rawSt === "in_progress") &&
+            Date.now() - updatedAtMs > 15 * 60_000;
           const normStatus: AgentSessionSummary["status"] =
-            rawSt === "running" || rawSt === "in_progress"
+            (rawSt === "running" || rawSt === "in_progress") && !isStaleRunning
               ? "running"
               : rawSt === "failed" || rawSt === "error"
                 ? "failed"
                 : rawSt === "completed" || rawSt === "done"
                   ? "completed"
                   : "idle";
-          const tsRaw = Number(r.last_activity_at || r.updated_at || r.created_at || Date.now());
-          const updatedAtMs = tsRaw < 1e11 ? tsRaw * 1000 : tsRaw;
           const rawCwd = String(r.cwd || "").trim();
           const rawTransport = String(r.transport || "").trim().toLowerCase();
           const isCloudOnly =
@@ -5066,14 +5233,70 @@ export class AgentSessionHub extends EventEmitter {
         project_name?: string | null;
       }>;
 
+      const latestMsgBySession = new Map<string, { timeCreated: number; data: Record<string, any> }>();
+      try {
+        const sessionIds = rows.map((r) => r.id).filter(Boolean);
+        if (sessionIds.length > 0) {
+          const placeholders = sessionIds.map(() => "?").join(",");
+          const msgRows = db
+            .query(
+              `SELECT m.session_id, m.time_created, m.data
+               FROM message m
+               INNER JOIN (
+                 SELECT session_id, MAX(rowid) AS max_rowid
+                 FROM message
+                 WHERE session_id IN (${placeholders})
+                 GROUP BY session_id
+               ) latest ON m.rowid = latest.max_rowid`
+            )
+            .all(...sessionIds) as Array<{ session_id: string; time_created: number; data: string }>;
+          for (const mr of msgRows) {
+            try {
+              latestMsgBySession.set(mr.session_id, {
+                timeCreated: Number(mr.time_created || 0),
+                data: JSON.parse(mr.data || "{}"),
+              });
+            } catch {}
+          }
+        }
+      } catch {
+        // Older or minimal DBs may not include a message table
+      }
+
+      const nowMs = Date.now();
       return rows
         .filter((r) => r && r.id)
         .map((r) => {
           const rawDir = String(r.directory || r.worktree || "").trim();
           const ws = rawDir || this.defaultWorkspacePath;
           const modelLabel = this.parseOpenCodeModelLabel(r.model);
-          const updatedAtMs = Number(r.time_updated || r.time_created || Date.now());
+          const rawUpdated = Number(r.time_updated || r.time_created || nowMs);
+          const updatedAtMs = rawUpdated < 1e11 ? rawUpdated * 1000 : rawUpdated;
           const title = String(r.title || "OpenCode 会话").trim();
+
+          let status: AgentSessionSummary["status"] = "completed";
+          const latestMsg = latestMsgBySession.get(r.id);
+          if (latestMsg) {
+            const d = latestMsg.data || {};
+            const role = String(d.role || "").toLowerCase();
+            const finish = String(d.finish || "").toLowerCase();
+            const rawMsgTs = Number(d.time?.completed || d.time?.created || latestMsg.timeCreated || updatedAtMs);
+            const msgTsMs = rawMsgTs < 1e11 ? rawMsgTs * 1000 : rawMsgTs;
+            const ageMs = Math.max(0, nowMs - Math.max(updatedAtMs, msgTsMs));
+            if (d.error || finish === "error") {
+              status = "failed";
+            } else if (role === "assistant") {
+              const hasCompleted = Boolean(d.time?.completed);
+              if ((!hasCompleted && ageMs < 10 * 60_000) || (finish === "tool-calls" && ageMs < 5 * 60_000)) {
+                status = "running";
+              } else {
+                status = "completed";
+              }
+            } else if (role === "user") {
+              status = ageMs < 2 * 60_000 ? "running" : "idle";
+            }
+          }
+
           return {
             sessionId: r.id,
             backend: "opencode" as const,
@@ -5081,9 +5304,9 @@ export class AgentSessionHub extends EventEmitter {
             title,
             workspacePath: ws,
             projectDisplayName: r.project_name || (ws === "/" ? "全局会话" : undefined),
-            status: "completed" as const,
+            status,
             lastSummary: modelLabel ? `模型: ${modelLabel} · ${title}` : title,
-            updatedAtMs: updatedAtMs < 1e11 ? updatedAtMs * 1000 : updatedAtMs,
+            updatedAtMs,
             canContinue: true,
           };
         });

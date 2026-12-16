@@ -49,7 +49,7 @@ export async function renderKnowledgeView(ctx, params = {}) {
         <div class="card-header">
           <div>
             <div class="card-title">待办与承诺（${commitments.filter((c) => c.status === "open").length} 待完成）</div>
-            <div class="card-desc">与手机端秘书实时双向同步</div>
+            <div class="card-desc">与手机端随行助理实时双向同步</div>
           </div>
         </div>
         <div class="btn-group" style="margin-bottom:12px;">

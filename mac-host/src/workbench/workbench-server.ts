@@ -124,6 +124,65 @@ export async function handleWorkbenchHttpRequest(
     );
   }
 
+  if (url.pathname === "/api/workbench/events" && req.method === "GET") {
+    const encoder = new TextEncoder();
+    let unsubscribe: (() => void) | null = null;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let closed = false;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (unsubscribe) {
+        try { unsubscribe(); } catch {}
+        unsubscribe = null;
+      }
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const safeEnqueue = (chunk: string) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(chunk));
+          } catch {
+            cleanup();
+          }
+        };
+        safeEnqueue(`event: ready\ndata: {"ok":true}\n\n`);
+        unsubscribe =
+          daemon.subscribeWorkbenchEvents?.((evt) => {
+            safeEnqueue(`event: workbench\ndata: ${JSON.stringify(evt)}\n\n`);
+          }) ?? null;
+        pingTimer = setInterval(() => {
+          safeEnqueue(`: ping ${Date.now()}\n\n`);
+        }, 25_000);
+        (pingTimer as any).unref?.();
+        req.signal?.addEventListener("abort", () => {
+          cleanup();
+          try { controller.close(); } catch {}
+        });
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-store",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  }
+
   if (url.pathname.startsWith("/api/workbench/agents") || url.pathname === "/api/workbench/routing") {
     return handleWorkbenchAgentsRequest(daemon, req, url);
   }

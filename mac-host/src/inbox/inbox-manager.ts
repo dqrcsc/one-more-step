@@ -152,7 +152,11 @@ export class InboxManager {
 
     const normalizeBrand = (s: string | undefined): string => {
       const clean = (s || "").trim().toLowerCase();
-      return /^\+?\d[\d\s-]{2,}$/.test(clean) ? "" : clean;
+      if (!clean) return "";
+      if (/^\+?\d[\d\s-]{2,}$/.test(clean)) return "";
+      if (/^\d+\s*条(?:未读|消息|新消息)?$/.test(clean)) return "";
+      if (clean === "短信" || clean === "信息" || clean === "通知" || clean === "新消息") return "";
+      return clean;
     };
     const otpSender = normalizeBrand(params.otpSender || extracted?.sender);
     const sourceApp = (params.sourceApp || "").trim().toLowerCase();
@@ -403,6 +407,33 @@ export class InboxManager {
     next.set(itemId, { ...item, processed });
     this.rewriteIndex(next, [itemId]);
     return true;
+  }
+
+  public markAllProcessed(tag?: "all" | IntentTag): number {
+    const filterTag = tag && tag !== "all" ? tag : null;
+    const next = new Map(this.itemsMap);
+    const changedIds: string[] = [];
+    for (const [id, item] of this.itemsMap.entries()) {
+      if (item.processed) continue;
+      if (filterTag && item.intentTag !== filterTag) continue;
+      next.set(id, { ...item, processed: true });
+      changedIds.push(id);
+    }
+    if (changedIds.length > 0) {
+      this.rewriteIndex(next, changedIds);
+    }
+    return changedIds.length;
+  }
+
+  public updateItemTag(itemId: string, intentTag: IntentTag): StoredInboxItem | undefined {
+    const item = this.itemsMap.get(itemId);
+    if (!item) return undefined;
+    if (item.intentTag === intentTag) return item;
+    const updated: StoredInboxItem = { ...item, intentTag };
+    const next = new Map(this.itemsMap);
+    next.set(itemId, updated);
+    this.rewriteIndex(next, [itemId]);
+    return updated;
   }
 
   public updateItemTranscript(itemId: string, voiceTranscript: string): StoredInboxItem | undefined {

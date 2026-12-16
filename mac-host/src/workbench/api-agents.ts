@@ -85,6 +85,7 @@ export async function handleWorkbenchAgentsRequest(
     try {
       if (action === "reconcile_visibility") {
         const result = daemon.agentHub.reconcileDesktopVisibility();
+        daemon.emitWorkbenchEvent?.("agents");
         return jsonResponse({ ok: true, result });
       }
       if (action === "start") {
@@ -100,6 +101,8 @@ export async function handleWorkbenchAgentsRequest(
           ...(workspacePath ? { workspacePath } : {}),
           ...(model ? { model } : {}),
         });
+        daemon.syncMacHudState?.();
+        daemon.emitWorkbenchEvent?.("agents");
         return jsonResponse({ ok: true, session });
       }
       if (action === "continue") {
@@ -117,6 +120,8 @@ export async function handleWorkbenchAgentsRequest(
           ...(typeof body.workspace === "string" && body.workspace.trim() ? { workspacePath: body.workspace.trim() } : {}),
           ...(typeof body.model === "string" && body.model.trim() ? { model: body.model.trim() } : {}),
         });
+        daemon.syncMacHudState?.();
+        daemon.emitWorkbenchEvent?.("agents");
         return jsonResponse({ ok: true, session });
       }
       if (action === "cancel") {
@@ -126,6 +131,8 @@ export async function handleWorkbenchAgentsRequest(
           return jsonResponse({ ok: false, error: "backend and sessionId are required" }, 400);
         }
         const cancelled = daemon.agentHub.cancelSession(backendRaw, sessionId);
+        daemon.syncMacHudState?.();
+        daemon.emitWorkbenchEvent?.("agents");
         return jsonResponse({ ok: true, cancelled });
       }
       return jsonResponse({ ok: false, error: `Unknown agent action: ${action}` }, 400);

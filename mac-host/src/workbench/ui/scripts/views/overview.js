@@ -1,4 +1,4 @@
-import { apiGet, getWorkbenchSummary, apiPost, deviceStatus, callInboxAction, escapeHtml } from "../api.js";
+import { apiGet, getWorkbenchSummary, apiPost, deviceStatus, callInboxAction, escapeHtml, formatRelativeTime } from "../api.js";
 
 export function stopInlineMirror() {
   const box = document.getElementById("overviewMirrorBox");
@@ -96,14 +96,113 @@ export function overviewStatus(inbox, diagnostics) {
       </div>`;
 }
 
+function overviewTagLabel(item) {
+  if (item.intentTag === "sms_otp") return { text: "验证码", cls: "chip-blue" };
+  if (item.intentTag === "ui_bug") return { text: "UI 报错", cls: "chip-red" };
+  if (item.intentTag === "pkb_vault") return { text: "知识库", cls: "chip-purple" };
+  if (item.intentTag === "voice_idea") return { text: "灵感", cls: "chip-amber" };
+  const title = String(item.title || "");
+  const hasShot = title.includes("截屏") || /screenshot/i.test(title) ||
+    (Array.isArray(item.files) && item.files.some((f) => String(f.mimeType || "").startsWith("image/") && /screenshot|截屏/i.test(String(f.fileName || ""))));
+  if (item.intentTag === "default_inbox" && hasShot) return { text: "截屏", cls: "" };
+  return { text: "收件箱", cls: "" };
+}
+
+function renderOverviewAgentsBody(runningAgents) {
+  const list = Array.isArray(runningAgents) ? runningAgents : [];
+  if (!list.length) {
+    return `<div class="empty-state" style="padding:18px 10px;">当前没有运行中的智能体任务 · 全部待命</div>`;
+  }
+  return `<div class="list-stack">
+    ${list.slice(0, 4).map((s) => `
+      <div class="list-item selectable" style="padding:9px 12px;" data-action="nav" data-route="agents">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div class="btn-group" style="min-width:0;flex:1;">
+            <span class="chip chip-green"><span class="pulse-dot"></span>运行中</span>
+            <span class="chip chip-blue">${escapeHtml(s.backend)}</span>
+            <strong style="font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.title || s.sessionId)}</strong>
+          </div>
+          <span class="muted tabular" style="font-size:11px;flex-shrink:0;">${escapeHtml(formatRelativeTime(s.updatedAtMs))}</span>
+        </div>
+        ${s.lastSummary ? `<div class="session-summary-line" style="font-size:11.5px;margin-top:3px;">${escapeHtml(s.lastSummary)}</div>` : ""}
+      </div>
+    `).join("")}
+  </div>`;
+}
+
+function renderOverviewInboxBody(pendingItems) {
+  const list = Array.isArray(pendingItems) ? pendingItems : [];
+  if (!list.length) {
+    return `<div class="empty-state" style="padding:18px 10px;">收件箱已清空，暂无未处理投递</div>`;
+  }
+  return `<div class="list-stack">
+    ${list.slice(0, 5).map((item) => {
+      const badge = overviewTagLabel(item);
+      const files = Array.isArray(item.files) ? item.files : [];
+      const firstImg = files.find((f) => String(f.mimeType || "").startsWith("image/"));
+      const preview = item.otpCode
+        ? `验证码 ${item.otpCode}`
+        : item.title || item.textContent || item.voiceTranscript || files[0]?.fileName || "新投递";
+      return `
+        <div class="form-row" style="padding:7px 0;gap:10px;">
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="chip ${badge.cls}" style="font-size:10.5px;padding:1px 6px;">${escapeHtml(badge.text)}</span>
+              <span style="font-size:12.5px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(String(preview).slice(0, 64))}</span>
+            </div>
+            <div class="muted tabular" style="font-size:11px;margin-top:2px;">${escapeHtml(formatRelativeTime(item.createdAtMs))}</div>
+          </div>
+          <div class="btn-group" style="flex-shrink:0;">
+            ${item.otpCode ? `<button class="btn btn-sm" data-ov="quick-copy-otp" data-item-id="${escapeHtml(item.itemId)}" data-otp="${escapeHtml(item.otpCode)}">复制码</button>` : ""}
+            ${!item.otpCode && firstImg ? `<button class="btn btn-secondary btn-sm" data-ov="quick-copy-img" data-item-id="${escapeHtml(item.itemId)}" data-abs-path="${escapeHtml(firstImg.absPath || "")}">复制图</button>` : ""}
+            ${!item.otpCode && !firstImg && item.textContent ? `<button class="btn btn-secondary btn-sm" data-ov="quick-copy-text" data-item-id="${escapeHtml(item.itemId)}">复制</button>` : ""}
+            <button class="btn btn-ghost btn-sm" data-ov="quick-mark-done" data-item-id="${escapeHtml(item.itemId)}" title="标为已处理">✓</button>
+          </div>
+        </div>
+      `;
+    }).join("")}
+  </div>`;
+}
+
 export async function renderOverviewView(ctx) {
   const summary = await getWorkbenchSummary().catch(() => ({ ok: false }));
   if (!ctx.isCurrent()) return;
+  let pendingItems = Array.isArray(summary.recentPendingInbox) ? summary.recentPendingInbox : [];
+  let runningAgents = Array.isArray(summary.runningAgents) ? summary.runningAgents : [];
+  let unreadCount = Number(summary.unread || pendingItems.length || 0);
   const contacts = summary.contacts || {};
   const contactEntries = Object.entries(contacts);
   const html = `
     <div class="view-stack">
       <div id="ovStatus">${overviewStatus(null, summary.diagnostics)}</div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">正在运行的智能体<span id="ovAgentsCountText">${runningAgents.length > 0 ? `（${runningAgents.length}）` : ""}</span></div>
+              <div class="card-desc">Codex / Antigravity / WorkBuddy / OpenCode 实时状态</div>
+            </div>
+            <button class="btn btn-ghost btn-sm" data-action="nav" data-route="agents">全部会话</button>
+          </div>
+          <div id="ovAgentsBody">${renderOverviewAgentsBody(runningAgents)}</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">待处理收件箱<span id="ovPendingCountText">${unreadCount > 0 ? `（${unreadCount}）` : ""}</span></div>
+              <div class="card-desc">手机推来的验证码、截屏与备忘，一键复制或完成</div>
+            </div>
+            <div class="btn-group">
+              ${unreadCount > 0 ? `<button class="btn btn-secondary btn-sm" id="ovMarkAllBtn" data-ov="quick-mark-all-done">全部已处理</button>` : `<button class="btn btn-secondary btn-sm hidden" id="ovMarkAllBtn" data-ov="quick-mark-all-done">全部已处理</button>`}
+              <button class="btn btn-ghost btn-sm" data-action="nav" data-route="inbox">收件箱</button>
+            </div>
+          </div>
+          <div id="ovInboxBody">${renderOverviewInboxBody(pendingItems)}</div>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-header">
           <div>
@@ -202,7 +301,47 @@ export async function renderOverviewView(ctx) {
   const titleInput = document.getElementById("ovPushTitle");
   const textInput = document.getElementById("ovPushText");
   if (titleInput) titleInput.oninput = () => { draftTitle = titleInput.value; };
-  if (textInput) textInput.oninput = () => { draftText = textInput.value; };
+  if (textInput) {
+    textInput.oninput = () => { draftText = textInput.value; };
+    if (typeof textInput.addEventListener === "function") {
+      textInput.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          document.querySelector('[data-ov="push-phone"]')?.click();
+        }
+      });
+    }
+  }
+
+  const refreshLiveWidgets = async () => {
+    const fresh = await getWorkbenchSummary().catch(() => null);
+    if (!fresh || !ctx.isCurrent()) return;
+    pendingItems = Array.isArray(fresh.recentPendingInbox) ? fresh.recentPendingInbox : [];
+    runningAgents = Array.isArray(fresh.runningAgents) ? fresh.runningAgents : [];
+    unreadCount = Number(fresh.unread || pendingItems.length || 0);
+    const agBody = document.getElementById("ovAgentsBody");
+    if (agBody) agBody.innerHTML = renderOverviewAgentsBody(runningAgents);
+    const agCount = document.getElementById("ovAgentsCountText");
+    if (agCount) agCount.textContent = runningAgents.length > 0 ? `（${runningAgents.length}）` : "";
+    const inbBody = document.getElementById("ovInboxBody");
+    if (inbBody) inbBody.innerHTML = renderOverviewInboxBody(pendingItems);
+    const pendCount = document.getElementById("ovPendingCountText");
+    if (pendCount) pendCount.textContent = unreadCount > 0 ? `（${unreadCount}）` : "";
+    const markAllBtn = document.getElementById("ovMarkAllBtn");
+    if (markAllBtn) markAllBtn.classList.toggle("hidden", unreadCount === 0);
+  };
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function" && ctx.onCleanup) {
+    const onSse = (e) => {
+      const topic = e?.detail?.topic;
+      if (topic === "inbox" || topic === "agents" || topic === "status") {
+        void refreshLiveWidgets();
+      }
+    };
+    window.addEventListener("oms:workbench-event", onSse);
+    ctx.onCleanup(() => window.removeEventListener("oms:workbench-event", onSse));
+  }
+
   ctx.bindClickHandler(async (el) => {
     const onScreen = payload => runOnScreen(ctx, payload, el.textContent?.trim() || "手机操作");
     const phoneControl = params => {
@@ -214,7 +353,38 @@ export async function renderOverviewView(ctx) {
     const ov = el.dataset.ov;
     if (!ov) return false;
     try {
-      if (ov === "airpods-mac") {
+      if (ov === "quick-copy-otp") {
+        const otp = el.dataset.otp || "";
+        const itemId = el.dataset.itemId || "";
+        await callInboxAction({ action: "copy_mac_clipboard", text: otp });
+        if (itemId) await callInboxAction({ action: "mark_processed", itemId, processed: true }).catch(() => {});
+        ctx.toast("验证码已复制并标为已处理");
+        ctx.refreshStatus?.();
+        await refreshLiveWidgets();
+      } else if (ov === "quick-copy-img") {
+        const itemId = el.dataset.itemId || "";
+        const absPath = el.dataset.absPath || "";
+        const r = await callInboxAction({ action: "copy_image_clipboard", itemId, absPath });
+        ctx.toast(r.ok ? "图片已复制到剪贴板" : r.error || "复制图片失败", !r.ok);
+      } else if (ov === "quick-copy-text") {
+        const itemId = el.dataset.itemId || "";
+        const found = pendingItems.find((x) => x.itemId === itemId);
+        if (found?.textContent) {
+          await callInboxAction({ action: "copy_mac_clipboard", text: found.textContent });
+          ctx.toast("已复制到剪贴板");
+        }
+      } else if (ov === "quick-mark-done") {
+        const itemId = el.dataset.itemId || "";
+        await callInboxAction({ action: "mark_processed", itemId, processed: true });
+        ctx.toast("已标为已处理");
+        ctx.refreshStatus?.();
+        await refreshLiveWidgets();
+      } else if (ov === "quick-mark-all-done") {
+        const r = await callInboxAction({ action: "mark_all_processed" });
+        ctx.toast(r.ok ? `已将 ${r.markedCount ?? 0} 条标为已处理` : r.error || "操作失败", !r.ok);
+        ctx.refreshStatus?.();
+        await refreshLiveWidgets();
+      } else if (ov === "airpods-mac") {
         const r = await callInboxAction({ action: "airpods_switch_mac" });
         ctx.toast(r.ok ? "AirPods 已切换到 Mac" : r.error || "切换失败", !r.ok);
         ctx.refreshStatus?.();

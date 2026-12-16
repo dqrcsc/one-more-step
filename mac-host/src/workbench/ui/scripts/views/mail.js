@@ -159,7 +159,7 @@ export async function renderMailView(ctx) {
     const actionsHtml =
       Array.isArray(mail.actionItems) && mail.actionItems.length > 0
         ? `<div style="margin-top:8px;">
-             <div class="muted" style="font-size:11.5px;margin-bottom:4px;">📌 已提取待办（同步至秘书记忆）</div>
+             <div class="muted" style="font-size:11.5px;margin-bottom:4px;">📌 已提取待办（同步至助理记忆）</div>
              <ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.6;">
                ${mail.actionItems
                  .map((a) => `<li>${escapeHtml(a.title)}${a.dueHint ? ` <span class="pill">${escapeHtml(a.dueHint)}</span>` : ""}</li>`)
@@ -195,7 +195,7 @@ export async function renderMailView(ctx) {
         </div>
 
         <div style="padding:12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-subtle);">
-          <div class="muted" style="font-size:11.5px;margin-bottom:4px;">✨ 秘书一句话结论</div>
+          <div class="muted" style="font-size:11.5px;margin-bottom:4px;">✨ 助理一句话结论</div>
           <div style="font-size:13.5px;font-weight:600;line-height:1.55;">${escapeHtml(mail.oneLineSummary)}</div>
           ${actionsHtml}
           ${attachmentsHtml}

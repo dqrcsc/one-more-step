@@ -125,7 +125,7 @@ class ScreenshotPillController(private val context: Context) {
         if (!Settings.canDrawOverlays(context)) return
         dismissPill()
 
-        val defaultTag = if (isScreenshot) "ui_bug" else "default_inbox"
+        val defaultTag = "default_inbox"
         val titlePrefix = if (isScreenshot) "手机截屏" else "手机拍照"
 
         val pill = LinearLayout(context).apply {

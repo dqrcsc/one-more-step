@@ -2,10 +2,10 @@ import { apiGet, apiPost, escapeHtml, formatRelativeTime } from "../api.js";
 import { renderGitDiff } from "../components/diff-viewer.js";
 
 const BACKENDS = [
-  { id: "agy", label: "Antigravity (agy)" },
-  { id: "codex", label: "Codex" },
-  { id: "workbuddy", label: "WorkBuddy" },
-  { id: "opencode", label: "OpenCode" },
+  { id: "agy", label: "Antigravity (agy)", short: "Antigravity" },
+  { id: "codex", label: "Codex", short: "Codex" },
+  { id: "workbuddy", label: "WorkBuddy", short: "WorkBuddy" },
+  { id: "opencode", label: "OpenCode", short: "OpenCode" },
 ];
 
 const CATEGORIES = [
@@ -19,6 +19,30 @@ const CATEGORIES = [
 let subTab = "sessions";
 let backendFilter = "all";
 let workspaceFilter = "";
+let onlyRunningFilter = false;
+let draftBackend = "";
+let draftWorkspace = "";
+let draftPrompt = "";
+let activeDrawerSession = null;
+
+function backendShortLabel(id) {
+  return BACKENDS.find((b) => b.id === id)?.short || id || "Agent";
+}
+
+function renderStatusChip(status) {
+  switch (status) {
+    case "running":
+      return `<span class="chip chip-green"><span class="pulse-dot"></span>运行中</span>`;
+    case "waiting_approval":
+      return `<span class="chip chip-amber">等待审批</span>`;
+    case "completed":
+      return `<span class="chip chip-blue">已完成</span>`;
+    case "failed":
+      return `<span class="chip chip-red">已中止/失败</span>`;
+    default:
+      return `<span class="chip">待命</span>`;
+  }
+}
 
 function backendOptions(selected) {
   return BACKENDS.map(
@@ -26,7 +50,7 @@ function backendOptions(selected) {
   ).join("");
 }
 
-function renderQuotaCards(quotas) {
+function renderQuotaCards(quotas, sessions = []) {
   const backendsMap = quotas || {};
   return `
     <div class="grid-4">
@@ -35,11 +59,16 @@ function renderQuotaCards(quotas) {
         const window = info.windows?.find((w) => Number.isFinite(w.remainingPercent));
         const pct = info.available && window ? Math.max(0, Math.min(100, window.remainingPercent)) : null;
         const barCls = pct !== null ? (pct <= 10 ? "critical" : pct <= 25 ? "low" : "") : "";
+        const runningCount = sessions.filter((s) => s.backend === b.id && (s.status === "running" || s.status === "waiting_approval")).length;
+        const subParts = [window?.label, info.creditsSummary, info.planLabel, info.statusNote].filter(Boolean);
         return `
           <div class="stat-card">
-            <div class="stat-label">${escapeHtml(b.label)}</div>
-            <div class="stat-value">${pct !== null ? `${pct}%` : info.available === false ? "不可用" : info.available ? "就绪" : "状态未知"}</div>
-            <div class="stat-sub">${escapeHtml([window?.label, info.planLabel, info.statusNote].filter(Boolean).join(" · ") || "暂无额度信息")}</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <div class="stat-label" style="margin-bottom:0;">${escapeHtml(b.label)}</div>
+              ${runningCount > 0 ? `<span class="chip chip-green" style="font-size:10.5px;padding:1px 6px;"><span class="pulse-dot"></span>${runningCount} 运行中</span>` : ""}
+            </div>
+            <div class="stat-value" style="margin-top:4px;">${pct !== null ? `${pct}%` : info.available === false ? "不可用" : info.available ? "就绪" : "状态未知"}</div>
+            <div class="stat-sub">${escapeHtml(subParts.join(" · ") || "暂无额度信息")}</div>
             ${pct !== null ? `<div class="progress-track"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>` : ""}
           </div>
         `;
@@ -48,65 +77,88 @@ function renderQuotaCards(quotas) {
   `;
 }
 
+function filterSessions(allSessions) {
+  return (allSessions || []).filter((s) =>
+    (backendFilter === "all" || s.backend === backendFilter) &&
+    (!workspaceFilter || workspaceFilter === s.workspacePath) &&
+    (!onlyRunningFilter || s.status === "running" || s.status === "waiting_approval")
+  );
+}
+
+function renderSessionRows(sessions) {
+  if (!sessions.length) {
+    return `<div class="empty-state">${onlyRunningFilter ? "当前没有运行中的智能体会话" : "暂无匹配会话"}</div>`;
+  }
+  return sessions
+    .map(
+      (s) => `
+    <div class="list-item selectable" data-ag="open-session" data-backend="${escapeHtml(s.backend)}" data-session-id="${escapeHtml(s.sessionId)}">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <div class="btn-group" style="min-width:0;flex:1;">
+          <span class="chip chip-blue">${escapeHtml(backendShortLabel(s.backend))}</span>
+          ${renderStatusChip(s.status)}
+          ${s.projectDisplayName ? `<span class="chip">${escapeHtml(s.projectDisplayName)}</span>` : ""}
+          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.title || s.sessionId)}</strong>
+        </div>
+        <span class="muted tabular" style="font-size:12px;flex-shrink:0;">${escapeHtml(formatRelativeTime(s.updatedAtMs))}</span>
+      </div>
+      ${s.lastSummary ? `<div class="session-summary-line">${escapeHtml(s.lastSummary)}</div>` : ""}
+      <div class="muted mono" style="font-size:11.5px;margin-top:4px;">${escapeHtml(s.workspacePath || "默认工作区")}</div>
+    </div>`
+    )
+    .join("");
+}
+
 function renderSessionsTab(data) {
   const workspaces = data.workspaces?.projects || [];
   if (!workspaces.some((w) => w.projectPath === workspaceFilter)) workspaceFilter = "";
-  const sessions = (data.sessions || []).filter((s) =>
-    (backendFilter === "all" || s.backend === backendFilter) && (!workspaceFilter || workspaceFilter === s.workspacePath));
+  const allSessions = data.sessions || [];
+  const runningTotal = allSessions.filter((s) => s.status === "running" || s.status === "waiting_approval").length;
+  const sessions = filterSessions(allSessions);
+  const selectedBackend = draftBackend || data.routingPolicy?.defaultBackend || "agy";
 
   return `
     <div class="card">
       <div class="card-header">
         <div>
           <div class="card-title">发起新智能体任务</div>
-          <div class="card-desc">直接向本机 Antigravity / Codex / WorkBuddy / OpenCode 派发任务</div>
+          <div class="card-desc">直接向本机 Antigravity / Codex / WorkBuddy / OpenCode 派发任务（⌘+Enter 快速发送）</div>
         </div>
-        <button class="btn btn-secondary btn-sm" data-ag="reconcile">修复桌面可见性</button>
+        <button class="btn btn-secondary btn-sm" data-ag="reconcile" title="修复 Codex / Antigravity 桌面客户端会话列表的可见性索引">同步桌面会话</button>
       </div>
       <div class="grid-3" style="margin-bottom:8px;">
-        <select class="select" id="agStartBackend">${backendOptions(data.routingPolicy?.defaultBackend || "agy")}</select>
-        <input class="input" id="agStartWorkspace" list="agWorkspaceList" placeholder="工作区路径或项目别名（可选）" />
+        <select class="select" id="agStartBackend">${backendOptions(selectedBackend)}</select>
+        <input class="input" id="agStartWorkspace" list="agWorkspaceList" value="${escapeHtml(draftWorkspace)}" placeholder="工作区路径或项目别名（可选）" />
         <datalist id="agWorkspaceList">${workspaces.map((w) => `<option value="${escapeHtml(w.projectPath)}">${escapeHtml(w.displayName || w.projectPath)}</option>`).join("")}</datalist>
         <button class="btn" data-ag="start-session">发起任务</button>
       </div>
-      <textarea class="textarea" id="agStartPrompt" placeholder="输入给智能体的任务描述…" style="min-height:60px;"></textarea>
+      <textarea class="textarea" id="agStartPrompt" placeholder="输入给智能体的任务描述…" style="min-height:60px;">${escapeHtml(draftPrompt)}</textarea>
     </div>
 
     <div class="card">
-      <div class="card-header">
-        <select class="select" aria-label="筛选工作区" id="agWorkspaceFilter" style="max-width:190px">
-          <option value="">全部工作区</option>
-          ${workspaces.map((w) => `<option value="${escapeHtml(w.projectPath)}" ${workspaceFilter === w.projectPath ? "selected" : ""}>${escapeHtml(w.displayName || w.projectPath)}</option>`).join("")}
-        </select>
-        <div class="card-title">活跃与历史会话（${sessions.length}）</div>
-        <div class="segmented">
-          <button class="seg-btn ${backendFilter === "all" ? "active" : ""}" data-ag="filter" data-backend="all">全部</button>
-          ${BACKENDS.map(
-            (b) => `<button class="seg-btn ${backendFilter === b.id ? "active" : ""}" data-ag="filter" data-backend="${b.id}">${escapeHtml(b.id)}</button>`
-          ).join("")}
+      <div class="card-header" style="flex-wrap:wrap;">
+        <div class="btn-group">
+          <div class="card-title" id="agSessionCount">活跃与历史会话（${sessions.length}）</div>
+          <button class="btn btn-sm ${onlyRunningFilter ? "" : "btn-secondary"}" data-ag="toggle-running" id="agRunningToggle">
+            ${runningTotal > 0 ? `运行中 (${runningTotal})` : "仅看运行中"}
+          </button>
+          <span class="muted" style="font-size:11.5px;">每 5 秒自动更新</span>
+        </div>
+        <div class="btn-group">
+          <select class="select" aria-label="筛选工作区" id="agWorkspaceFilter" style="max-width:170px">
+            <option value="">全部工作区</option>
+            ${workspaces.map((w) => `<option value="${escapeHtml(w.projectPath)}" ${workspaceFilter === w.projectPath ? "selected" : ""}>${escapeHtml(w.displayName || w.projectPath)}</option>`).join("")}
+          </select>
+          <div class="segmented">
+            <button class="seg-btn ${backendFilter === "all" ? "active" : ""}" data-ag="filter" data-backend="all">全部</button>
+            ${BACKENDS.map(
+              (b) => `<button class="seg-btn ${backendFilter === b.id ? "active" : ""}" data-ag="filter" data-backend="${b.id}">${escapeHtml(b.short)}</button>`
+            ).join("")}
+          </div>
         </div>
       </div>
-      <div class="list-stack">
-        ${
-          sessions.length
-            ? sessions
-                .map(
-                  (s) => `
-              <div class="list-item selectable" data-ag="open-session" data-backend="${escapeHtml(s.backend)}" data-session-id="${escapeHtml(s.sessionId)}">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-                  <div class="btn-group">
-                    <span class="chip chip-blue">${escapeHtml(s.backend)}</span>
-                    <span class="chip ${s.status === "running" ? "chip-green" : ""}">${escapeHtml(s.status || "idle")}</span>
-                    <strong>${escapeHtml(s.title || s.sessionId)}</strong>
-                  </div>
-                  <span class="muted tabular" style="font-size:12px;">${escapeHtml(formatRelativeTime(s.updatedAtMs))}</span>
-                </div>
-                <div class="muted mono" style="font-size:11.5px;margin-top:4px;">${escapeHtml(s.workspacePath || "默认工作区")}</div>
-              </div>`
-                )
-                .join("")
-            : `<div class="empty-state">暂无匹配会话</div>`
-        }
+      <div class="list-stack" id="agSessionListWrap">
+        ${renderSessionRows(sessions)}
       </div>
     </div>
   `;
@@ -235,9 +287,110 @@ function renderRoutingTab(policy) {
   `;
 }
 
-export async function renderAgentsView(ctx) {
+export async function renderAgentsView(ctx, params = {}) {
+  if (params.prompt) {
+    subTab = "sessions";
+    draftPrompt = String(params.prompt);
+    delete params.prompt;
+  }
+  if (params.backend) {
+    draftBackend = String(params.backend);
+    delete params.backend;
+  }
   const data = await apiGet("/api/workbench/agents/overview");
-  drawAgents(ctx, data);
+  let latestData = data;
+  drawAgents(ctx, latestData);
+
+  if (typeof setInterval === "function" && ctx.onCleanup) {
+    let polling = false;
+    const pollOnce = async () => {
+      if (polling || !ctx.isCurrent() || (typeof document !== "undefined" && document.hidden)) return;
+      if (subTab !== "sessions") return;
+      polling = true;
+      try {
+        const fresh = await apiGet("/api/workbench/agents/overview?force=1");
+        if (!ctx.isCurrent() || subTab !== "sessions") return;
+        latestData = fresh;
+        const quotaWrap = document.getElementById("agQuotaWrap");
+        if (quotaWrap) quotaWrap.innerHTML = renderQuotaCards(fresh.quotas, fresh.sessions || []);
+        const filtered = filterSessions(fresh.sessions || []);
+        const listWrap = document.getElementById("agSessionListWrap");
+        if (listWrap) listWrap.innerHTML = renderSessionRows(filtered);
+        const countEl = document.getElementById("agSessionCount");
+        if (countEl) countEl.textContent = `活跃与历史会话（${filtered.length}）`;
+        const runningTotal = (fresh.sessions || []).filter((s) => s.status === "running" || s.status === "waiting_approval").length;
+        const toggleEl = document.getElementById("agRunningToggle");
+        if (toggleEl) toggleEl.textContent = runningTotal > 0 ? `运行中 (${runningTotal})` : "仅看运行中";
+        ctx.refreshStatus?.();
+
+        // Also live-refresh open running session drawer without losing continue input
+        if (activeDrawerSession && activeDrawerSession.isActive?.()) {
+          const matched = (fresh.sessions || []).find(
+            (s) => s.backend === activeDrawerSession.backend && s.sessionId === activeDrawerSession.sessionId
+          );
+          if (matched && (matched.status === "running" || activeDrawerSession.lastStatus === "running")) {
+            activeDrawerSession.lastStatus = matched.status;
+            const detailRes = await apiGet(
+              `/api/workbench/agents/session?backend=${encodeURIComponent(activeDrawerSession.backend)}&id=${encodeURIComponent(activeDrawerSession.sessionId)}`
+            ).catch(() => null);
+            if (detailRes?.ok && activeDrawerSession.isActive?.()) {
+              const draftEl = document.getElementById("drawerContinuePrompt");
+              const savedDraft = draftEl ? draftEl.value : "";
+              const hadFocus = typeof document !== "undefined" && document.activeElement === draftEl;
+              const s = detailRes.detail?.session || {};
+              const msgs = detailRes.detail?.steps || [];
+              const liveWrap = document.getElementById("agDrawerLiveWrap");
+              if (liveWrap) {
+                liveWrap.innerHTML = renderSessionDrawerLiveParts(detailRes.gitDiff, msgs);
+              }
+              const statusSlot = document.getElementById("agDrawerStatusSlot");
+              if (statusSlot) statusSlot.innerHTML = renderStatusChip(s.status);
+              if (draftEl && savedDraft && draftEl.value !== savedDraft) draftEl.value = savedDraft;
+              if (hadFocus) draftEl?.focus();
+            }
+          }
+        }
+      } catch {
+        // ignore transient poll failures
+      } finally {
+        polling = false;
+      }
+    };
+    const timer = setInterval(() => { void pollOnce(); }, 5000);
+    const onSse = (e) => {
+      if (e?.detail?.topic === "agents") void pollOnce();
+    };
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("oms:workbench-event", onSse);
+    }
+    ctx.onCleanup(() => {
+      clearInterval(timer);
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("oms:workbench-event", onSse);
+      }
+      activeDrawerSession = null;
+    });
+  }
+}
+
+function renderSessionDrawerLiveParts(gitDiff, msgs) {
+  return `
+    <div>
+      <div class="card-title" style="margin-bottom:8px;">工作区 Git Diff</div>
+      ${renderGitDiff(gitDiff)}
+    </div>
+    <div>
+      <div class="card-title" style="margin-bottom:8px;">近期对话轨迹（${msgs.length}）</div>
+      <div class="list-stack">
+        ${msgs.slice(-12).map((m) => `
+          <div class="list-item" style="padding:10px 12px;">
+            <div class="muted" style="font-size:11px;margin-bottom:4px;">${escapeHtml(m.title || m.kind || "status")}</div>
+            <div style="white-space:pre-wrap;font-size:12.5px;">${escapeHtml(String(m.detail || m.title || "").slice(0, 1200))}</div>
+          </div>
+        `).join("") || `<div class="empty-state">暂无对话记录</div>`}
+      </div>
+    </div>
+  `;
 }
 
 function drawAgents(ctx, data) {
@@ -245,7 +398,7 @@ function drawAgents(ctx, data) {
 
   const html = `
     <div class="view-stack">
-      ${renderQuotaCards(data.quotas)}
+      <div id="agQuotaWrap">${renderQuotaCards(data.quotas, data.sessions || [])}</div>
 
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div class="segmented">
@@ -262,6 +415,24 @@ function drawAgents(ctx, data) {
     workspaceFilter = event.target.value;
     drawAgents(ctx, data);
   });
+  document.getElementById("agStartBackend")?.addEventListener("change", (e) => {
+    draftBackend = e.target.value;
+  });
+  document.getElementById("agStartWorkspace")?.addEventListener("input", (e) => {
+    draftWorkspace = e.target.value;
+  });
+  const promptEl = document.getElementById("agStartPrompt");
+  if (promptEl) {
+    promptEl.addEventListener("input", (e) => {
+      draftPrompt = e.target.value;
+    });
+    promptEl.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        document.querySelector('[data-ag="start-session"]')?.click();
+      }
+    });
+  }
 
   ctx.bindClickHandler(async (el) => {
     const ag = el.dataset.ag;
@@ -273,9 +444,12 @@ function drawAgents(ctx, data) {
       } else if (ag === "filter") {
         backendFilter = el.dataset.backend || "all";
         drawAgents(ctx, data);
+      } else if (ag === "toggle-running") {
+        onlyRunningFilter = !onlyRunningFilter;
+        drawAgents(ctx, data);
       } else if (ag === "reconcile") {
         const r = await apiPost("/api/workbench/agents/action", { action: "reconcile_visibility" });
-        ctx.toast(r.ok ? `已修复桌面可见性（Codex ${r.result?.repairedCodex || 0} / AGY ${r.result?.repairedAgy || 0}）` : r.error || "修复失败", !r.ok);
+        ctx.toast(r.ok ? `已同步桌面会话（Codex ${r.result?.repairedCodex || 0} / AGY ${r.result?.repairedAgy || 0}）` : r.error || "同步失败", !r.ok);
         ctx.refresh();
       } else if (ag === "start-session") {
         const backend = document.getElementById("agStartBackend")?.value || "agy";
@@ -286,12 +460,16 @@ function drawAgents(ctx, data) {
           return true;
         }
         const r = await apiPost("/api/workbench/agents/action", { action: "start", backend, workspace, prompt });
-        ctx.toast(r.ok ? `已派发至 ${backend}` : r.error || "派发失败", !r.ok);
-        if (r.ok) ctx.refresh();
+        ctx.toast(r.ok ? `已派发至 ${backendShortLabel(backend)}` : r.error || "派发失败", !r.ok);
+        if (r.ok) {
+          draftPrompt = "";
+          ctx.refreshStatus?.();
+          ctx.refresh();
+        }
       } else if (ag === "open-session") {
         const backend = el.dataset.backend;
         const sessionId = el.dataset.sessionId;
-        const drawerActive = ctx.openDrawer("会话详情与 Git Diff", `${backend} · ${sessionId}`, `<div class="loading-state">正在加载会话详情…</div>`);
+        const drawerActive = ctx.openDrawer("会话详情与 Git Diff", `${backendShortLabel(backend)} · ${sessionId}`, `<div class="loading-state">正在加载会话详情…</div>`);
         const r = await apiGet(`/api/workbench/agents/session?backend=${encodeURIComponent(backend)}&id=${encodeURIComponent(sessionId)}`);
         if (!drawerActive?.()) return true;
         if (!r.ok) {
@@ -303,32 +481,31 @@ function drawAgents(ctx, data) {
         const drawerHtml = `
           <div class="list-stack">
             <div class="card" style="padding:12px;">
-              <div style="font-weight:600;">${escapeHtml(s.title || sessionId)}</div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="chip chip-blue">${escapeHtml(backendShortLabel(backend))}</span>
+                <span id="agDrawerStatusSlot">${renderStatusChip(s.status)}</span>
+                <span style="font-weight:600;">${escapeHtml(s.title || sessionId)}</span>
+              </div>
               <div class="muted mono" style="font-size:11.5px;margin-top:4px;">${escapeHtml(s.workspacePath || "")}</div>
               <div class="btn-group" style="margin-top:10px;">
-                ${s.canContinue ? `<input class="input" id="drawerContinuePrompt" placeholder="原位续聊指令…" style="flex:1;" />
+                ${s.canContinue ? `<input class="input" id="drawerContinuePrompt" placeholder="原位续聊指令…（回车发送）" style="flex:1;" />
                 <button class="btn btn-sm" data-ag="continue" data-backend="${escapeHtml(backend)}" data-session-id="${escapeHtml(sessionId)}">发送续聊</button>` : ""}
                 ${s.status === "running" ? `<button class="btn btn-danger btn-sm" data-ag="cancel" data-backend="${escapeHtml(backend)}" data-session-id="${escapeHtml(sessionId)}">中止</button>` : ""}
               </div>
             </div>
-            <div>
-              <div class="card-title" style="margin-bottom:8px;">工作区 Git Diff</div>
-              ${renderGitDiff(r.gitDiff)}
-            </div>
-            <div>
-              <div class="card-title" style="margin-bottom:8px;">近期对话轨迹（${msgs.length}）</div>
-              <div class="list-stack">
-                ${msgs.slice(-12).map((m) => `
-                  <div class="list-item" style="padding:10px 12px;">
-                    <div class="muted" style="font-size:11px;margin-bottom:4px;">${escapeHtml(m.kind || "status")}</div>
-                    <div style="white-space:pre-wrap;font-size:12.5px;">${escapeHtml(String(m.detail || m.title || "").slice(0, 1200))}</div>
-                  </div>
-                `).join("") || `<div class="empty-state">暂无对话记录</div>`}
-              </div>
+            <div class="list-stack" id="agDrawerLiveWrap">
+              ${renderSessionDrawerLiveParts(r.gitDiff, msgs)}
             </div>
           </div>
         `;
-        ctx.openDrawer(s.title || "会话详情", `${backend} · ${sessionId}`, drawerHtml);
+        const stillOpen = ctx.openDrawer(s.title || "会话详情", `${backendShortLabel(backend)} · ${sessionId}`, drawerHtml);
+        activeDrawerSession = { backend, sessionId, lastStatus: s.status, isActive: stillOpen };
+        document.getElementById("drawerContinuePrompt")?.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.isComposing) {
+            e.preventDefault();
+            document.querySelector('[data-ag="continue"]')?.click();
+          }
+        });
       } else if (ag === "continue" || ag === "cancel") {
         const { backend, sessionId } = el.dataset;
         const input = document.getElementById("drawerContinuePrompt");
@@ -339,7 +516,9 @@ function drawAgents(ctx, data) {
           action: ag, backend, sessionId, ...(ag === "continue" ? { prompt } : {}),
         });
         ctx.toast(ag === "continue" ? "续聊指令已发送" : "已中止任务");
+        ctx.refreshStatus?.();
         if (el.isConnected) {
+          activeDrawerSession = null;
           ctx.closeDrawer();
           ctx.refresh();
         }

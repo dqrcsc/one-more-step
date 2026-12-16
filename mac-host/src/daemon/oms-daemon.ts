@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import net from "node:net";
+import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { synthesizeNeuralAudio, neuralTtsPython, type TtsFallbackReason } from "./neural-tts.js";
@@ -186,6 +187,8 @@ export class OmsDaemon {
   private readonly identity: Ed25519Identity;
   private ipcServer: net.Server | null = null;
   private hudServer: MacHudServer | null = null;
+  private readonly workbenchEvents = new EventEmitter();
+  private lastAgentSseAtMs = 0;
   private lastStatusRefreshMs = 0;
 
   private readonly pendingApprovals = new Map<
@@ -285,7 +288,10 @@ export class OmsDaemon {
       internalPort: this.config.wechatInternalPort || 19528,
       logFilePath: path.join(this.homeDir, "logs", "wechat.log"),
     });
-    this.wechat.on("statusChanged", () => this.syncMacHudState());
+    this.wechat.on("statusChanged", () => {
+      this.syncMacHudState();
+      this.emitWorkbenchEvent("wechat");
+    });
     this.wechat.on("wechatEvent", (evt: ManagedWeChatEvent) => {
       void this.handleManagedWeChatEvent(evt);
     });
@@ -518,6 +524,7 @@ export class OmsDaemon {
       },
     });
     this.agentHub.on("session_event", (evt: AgentSessionStreamEventParams) => {
+      this.agentHub.invalidateRunningSummaryCache();
       const tier = this.session.getActiveTier();
       if (tier !== "DISCONNECTED") {
         void this.session
@@ -531,6 +538,13 @@ export class OmsDaemon {
         statusUpper === "ERROR" ||
         statusUpper === "FAILED" ||
         statusUpper === "WAITING_APPROVAL";
+      if (isMilestone || statusUpper === "RUNNING") {
+        this.syncMacHudState();
+        this.emitWorkbenchEvent("agents", { status: statusUpper });
+      } else if (Date.now() - this.lastAgentSseAtMs >= 1500) {
+        this.lastAgentSseAtMs = Date.now();
+        this.emitWorkbenchEvent("agents", { status: statusUpper });
+      }
       if (tier === "DISCONNECTED" || (tier === "WAN_WEBRTC" && isMilestone)) {
         this.session.postWanMailboxEnvelope(
           "agent_event",
@@ -793,7 +807,31 @@ export class OmsDaemon {
     return this.setStayAwakePolicy(enabled ? "always" : "off");
   }
 
+  public emitWorkbenchEvent(
+    topic: "inbox" | "agents" | "wechat" | "mail" | "status",
+    data?: Record<string, unknown>
+  ): void {
+    try {
+      this.workbenchEvents.emit("event", { topic, ts: Date.now(), ...(data ? { data } : {}) });
+    } catch {
+      // ignore listener errors
+    }
+  }
+
+  public subscribeWorkbenchEvents(
+    listener: (evt: { topic: string; ts: number; data?: Record<string, unknown> }) => void
+  ): () => void {
+    this.workbenchEvents.setMaxListeners(64);
+    this.workbenchEvents.on("event", listener);
+    return () => {
+      this.workbenchEvents.off("event", listener);
+    };
+  }
+
   public getWorkbenchSummary() {
+    const runningAgents = this.agentHub?.getRunningAgentsSummary?.() ?? { count: 0, sessions: [] };
+    const latest40 = this.inbox.queryLatest({ limit: 40 });
+    const pendingItems = latest40.filter((item) => !item.processed);
     return {
       diagnostics: {
         activeTier: this.session.getActiveTier(),
@@ -803,7 +841,10 @@ export class OmsDaemon {
         macControl: this.macControl.getDashboardStatus(),
       },
       contacts: this.config.contacts || {},
-      unread: this.inbox.queryLatest({ limit: 40 }).filter(item => !item.processed).length,
+      unread: pendingItems.length,
+      recentPendingInbox: pendingItems.slice(0, 5),
+      runningAgentsCount: runningAgents.count,
+      runningAgents: runningAgents.sessions,
     };
   }
 
@@ -1421,6 +1462,38 @@ export class OmsDaemon {
     });
   }
 
+  public async copyImageToMacClipboard(absPath: string): Promise<boolean> {
+    if (!absPath || process.env.OMS_DISABLE_OSASCRIPT === "1" || process.platform !== "darwin") {
+      return false;
+    }
+    if (!fs.existsSync(absPath)) return false;
+    return new Promise((resolve) => {
+      try {
+        const script = [
+          "ObjC.import('AppKit');",
+          "function run(argv) {",
+          "  var p = argv[0];",
+          "  var img = $.NSImage.alloc.initWithContentsOfFile(p);",
+          "  if (!img) return 'ERR';",
+          "  var pb = $.NSPasteboard.generalPasteboard;",
+          "  pb.clearContents;",
+          "  var ok = pb.writeObjects($.NSArray.arrayWithObject(img));",
+          "  return ok ? 'OK' : 'ERR';",
+          "}",
+        ].join("\n");
+        const proc = spawn("osascript", ["-l", "JavaScript", "-e", script, absPath], { timeout: 6000 });
+        let out = "";
+        proc.stdout.on("data", (d) => {
+          out += String(d);
+        });
+        proc.on("error", () => resolve(false));
+        proc.on("close", (code) => resolve(code === 0 && out.trim().includes("OK")));
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
   public openFileOnMac(absPath: string, revealInFinder = false): { args: string[]; downgradedToReveal: boolean } {
     const safeDirect = !revealInFinder && OmsDaemon.isSafeForDirectMacPreview(absPath);
     const effectiveReveal = revealInFinder || !safeDirect;
@@ -1726,6 +1799,7 @@ export class OmsDaemon {
               reply({ result: { ack: true, savedId: stored.itemId, macPath: stored.files[0]?.absPath ?? this.inbox.inboxRootDir } });
               return;
             }
+            this.emitWorkbenchEvent("inbox", { itemId: stored.itemId });
             const textBody = stored.textContent || stored.voiceTranscript || "";
             const imageFile = stored.files.find(
               (f) =>
@@ -2845,6 +2919,14 @@ export class OmsDaemon {
 
   private getHudStatusPayload(): HudStatusPayload {
     const wxSnap = this.wechat.getCachedSnapshot();
+    const runningAgents = this.agentHub?.getRunningAgentsSummary?.() ?? { count: 0, sessions: [] };
+    const runningSummary =
+      runningAgents.count > 0
+        ? runningAgents.sessions
+            .slice(0, 2)
+            .map((s) => `${s.backend}:${s.projectDisplayName || s.title.slice(0, 14)}`)
+            .join(" · ")
+        : undefined;
     return {
       activeTier: this.session.getActiveTier(),
       phoneName: this.session.getPhoneStatus()?.deviceModel,
@@ -2856,6 +2938,8 @@ export class OmsDaemon {
       wechatLastPoll: wxSnap.lastPoll ?? undefined,
       wechatApiBaseUrl: `http://127.0.0.1:${this.config.lanPort}/api/wechat`,
       wechatConfigUrl: `http://127.0.0.1:${this.config.lanPort}/wechat/config`,
+      runningAgentsCount: runningAgents.count,
+      ...(runningSummary ? { runningAgentsSummary: runningSummary } : {}),
     };
   }
 
@@ -3036,6 +3120,7 @@ export class OmsDaemon {
   private async handleManagedWeChatEvent(evt: ManagedWeChatEvent): Promise<void> {
     await this.wechat.refreshHealth(true).catch(() => {});
     this.syncMacHudState();
+    this.emitWorkbenchEvent("wechat", { articleId: evt.articleId });
     void this.syncWeChatCursorCheckpointToPhone();
 
     const toastTitle =
@@ -3089,6 +3174,7 @@ export class OmsDaemon {
   }
 
   public syncMacHudState(): void {
+    this.emitWorkbenchEvent("status");
     if (!this.hudServer?.isConnected()) return;
     this.hudServer.syncState(
       this.inbox.queryLatest({ limit: 25 }),
@@ -3804,6 +3890,12 @@ export class OmsDaemon {
         this.hudServer.on("markProcessed", (id: string) => {
           this.inbox.markProcessed(id, true);
           this.syncMacHudState();
+          this.emitWorkbenchEvent("inbox");
+        });
+        this.hudServer.on("markAllProcessed", (tag?: string) => {
+          this.inbox.markAllProcessed(tag as any);
+          this.syncMacHudState();
+          this.emitWorkbenchEvent("inbox");
         });
         this.hudServer.on("pushWeChatToPhone", (payload: { articleId?: number; title?: string; markdown?: string }) => {
           void this.pushWeChatNoteToPhone({
@@ -4347,6 +4439,25 @@ export class OmsDaemon {
         const ok = this.inbox.markProcessed(itemId, processed);
         this.syncMacHudState();
         return { ok, itemId, processed };
+      }
+
+      case "inbox.mark_all_processed": {
+        const tag = typeof params.tag === "string" && params.tag ? params.tag : undefined;
+        const markedCount = this.inbox.markAllProcessed(tag as any);
+        this.syncMacHudState();
+        return { ok: true, markedCount };
+      }
+
+      case "inbox.update_tag": {
+        const itemId = String(params.itemId || "");
+        const intentTag = String(params.intentTag || "");
+        const allowedTags = new Set(["default_inbox", "pkb_vault", "voice_idea", "ui_bug", "sms_otp", "wechat_context"]);
+        if (!allowedTags.has(intentTag)) {
+          throw new Error(`无效标签: ${intentTag}`);
+        }
+        const updated = this.inbox.updateItemTag(itemId, intentTag as any);
+        this.syncMacHudState();
+        return { ok: Boolean(updated), item: updated };
       }
 
       case "inbox.clear_processed": {
@@ -4918,6 +5029,7 @@ export class OmsDaemon {
               (id) => this.session.getCompletedStream(id)
             );
             inboxItemId = stored.itemId;
+            this.emitWorkbenchEvent("inbox", { itemId: stored.itemId });
             if (stored.files[0]?.absPath) {
               savedAbsPath = stored.files[0].absPath;
             }

@@ -119,6 +119,19 @@ body.embed-hud .sidebar-drag-spacer {
   transition: background 0.12s ease, color 0.12s ease;
 }
 
+.nav-section-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.03em;
+  padding: 8px 10px 3px;
+  user-select: none;
+}
+
+.nav-section-label:first-child {
+  padding-top: 2px;
+}
+
 .nav-item:hover {
   background: var(--bg-surface-hover);
   color: var(--text-primary);
@@ -161,6 +174,11 @@ body.embed-hud .sidebar-drag-spacer {
   align-items: center;
   justify-content: center;
   font-variant-numeric: tabular-nums;
+}
+
+.nav-badge-green {
+  background: var(--green);
+  box-shadow: 0 0 0 2px var(--green-soft);
 }
 
 .sidebar-footer {

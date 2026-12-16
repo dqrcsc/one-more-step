@@ -34,6 +34,8 @@ export interface HudStatusPayload {
   wechatLastPoll?: string;
   wechatApiBaseUrl?: string;
   wechatConfigUrl?: string;
+  runningAgentsCount?: number;
+  runningAgentsSummary?: string;
 }
 
 /**
@@ -156,6 +158,8 @@ export class MacHudServer extends EventEmitter {
   private handleHudMessage(msg: Record<string, any>): void {
     if (msg.type === "mark_processed" && typeof msg.itemId === "string" && msg.itemId) {
       this.emit("markProcessed", msg.itemId);
+    } else if (msg.type === "mark_all_processed") {
+      this.emit("markAllProcessed", typeof msg.tag === "string" && msg.tag ? msg.tag : undefined);
     } else if (msg.type === "request_sync") {
       this.emit("requestSync");
     } else if (msg.type === "push_wechat_to_phone") {
