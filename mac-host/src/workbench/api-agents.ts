@@ -3,7 +3,7 @@ import type { OmsDaemon } from "../daemon/oms-daemon.js";
 import { inspectWorkspaceGitDiffAsync } from "../agent/agent-git-diff.js";
 import { normalizeRoutingBackend, normalizeTaskCategory } from "../agent/routing-policy-store.js";
 
-const AGENTS_OVERVIEW_CACHE_TTL_MS = 4_000;
+const AGENTS_OVERVIEW_CACHE_TTL_MS = 6_000;
 let cachedAgentsOverview: { key: string; atMs: number; body: Record<string, unknown> } | null = null;
 
 function jsonResponse(body: unknown, status = 200): Response {

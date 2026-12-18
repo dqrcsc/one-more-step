@@ -193,6 +193,7 @@ export class OmsDaemon {
   private hudServer: MacHudServer | null = null;
   private readonly workbenchEvents = new EventEmitter();
   private lastAgentSseAtMs = 0;
+  private lastHudStatusDigest = "";
   private lastStatusRefreshMs = 0;
 
   private readonly pendingApprovals = new Map<
@@ -3230,11 +3231,16 @@ export class OmsDaemon {
   }
 
   public syncMacHudState(): void {
-    this.emitWorkbenchEvent("status");
+    const status = this.getHudStatusPayload();
+    const digest = `${status.activeTier}|${status.phoneName || ""}|${status.wechatRunning ? 1 : 0}|${status.runningAgentsCount ?? 0}`;
+    if (digest !== this.lastHudStatusDigest) {
+      this.lastHudStatusDigest = digest;
+      this.emitWorkbenchEvent("status");
+    }
     if (!this.hudServer?.isConnected()) return;
     this.hudServer.syncState(
       this.inbox.queryLatest({ limit: 25 }),
-      this.getHudStatusPayload()
+      status
     );
   }
 

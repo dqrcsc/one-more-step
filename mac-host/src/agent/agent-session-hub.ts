@@ -170,6 +170,55 @@ export class AgentSessionHub extends EventEmitter {
   } | null = null;
   private cachedCodexQuota: { fingerprint: string; status: AgentBackendQuotaStatus } | null = null;
   private cachedAgyQuota: { fetchedAtMs: number; status: AgentBackendQuotaStatus } | null = null;
+  private cachedQuotasSnapshot: { atMs: number; value: AgentQuotasSnapshot } | null = null;
+  private cachedCodexMeta: {
+    fingerprint: string;
+    value: {
+      projectNamesByPath: Map<string, string>;
+      threadsById: Map<
+        string,
+        {
+          name: string;
+          title: string;
+          cwd: string;
+          preview: string;
+          updatedAtMs: number;
+          archived: boolean;
+          agentRole: string;
+        }
+      >;
+    };
+  } | null = null;
+  private cachedAgyMeta: {
+    fingerprint: string;
+    atMs: number;
+    value: Map<
+      string,
+      {
+        title: string;
+        preview: string;
+        workspacePath: string;
+        status: "running" | "idle";
+        nestingDepth: number;
+        killed: boolean;
+        updatedAtMs: number;
+      }
+    >;
+  } | null = null;
+  private cachedWorkBuddyScan: { fingerprint: string; atMs: number; rows: AgentSessionSummary[] } | null = null;
+  private cachedOpenCodeScan: { fingerprint: string; atMs: number; rows: AgentSessionSummary[] } | null = null;
+
+  private sqliteFingerprint(dbPath: string): string {
+    const statSig = (p: string): string => {
+      try {
+        const st = fs.statSync(p);
+        return `${Math.floor(st.mtimeMs)}:${st.size}`;
+      } catch {
+        return "0:0";
+      }
+    };
+    return `${statSig(dbPath)}|${statSig(`${dbPath}-wal`)}`;
+  }
 
   constructor(opts: AgentSessionHubOptions) {
     super();
@@ -381,7 +430,7 @@ export class AgentSessionHub extends EventEmitter {
     }>;
   } {
     const now = Date.now();
-    if (!force && this.runningSummaryCache && now - this.runningSummaryCache.atMs < 4_000) {
+    if (!force && this.runningSummaryCache && now - this.runningSummaryCache.atMs < 10_000) {
       return this.runningSummaryCache.result;
     }
     const active = this.listSessions(60)
@@ -530,14 +579,20 @@ export class AgentSessionHub extends EventEmitter {
     };
   }
 
-  public getQuotasSnapshot(): AgentQuotasSnapshot {
-    return {
+  public getQuotasSnapshot(force = false): AgentQuotasSnapshot {
+    const now = Date.now();
+    if (!force && this.cachedQuotasSnapshot && now - this.cachedQuotasSnapshot.atMs < 20_000) {
+      return this.cachedQuotasSnapshot.value;
+    }
+    const value: AgentQuotasSnapshot = {
       codex: this.collectCodexQuota(),
       agy: this.collectAgyQuota(),
       workbuddy: this.collectWorkBuddyQuota(),
       opencode: this.collectOpenCodeQuota(),
-      fetchedAtMs: Date.now(),
+      fetchedAtMs: now,
     };
+    this.cachedQuotasSnapshot = { atMs: now, value };
+    return value;
   }
 
   private resolveAliasedSessionId(backend: AgentBackendType, sessionId: string): string {
@@ -3514,7 +3569,7 @@ export class AgentSessionHub extends EventEmitter {
       return { projectNamesByPath, threadsById };
     }
 
-    // 1. Read `~/.codex/state_*.sqlite` (authoritative Codex Desktop projects + thread names)
+    let stateDbPath = "";
     try {
       const stateDbs = fs
         .readdirSync(codexRoot)
@@ -3524,9 +3579,21 @@ export class AgentSessionHub extends EventEmitter {
           const nb = Number(b.match(/\d+/)?.[0] || 0);
           return nb - na;
         });
-      if (stateDbs.length > 0) {
-        const dbPath = path.join(codexRoot, stateDbs[0]);
-        const db = this.openSqliteReadonlyWithWal(dbPath);
+      if (stateDbs.length > 0) stateDbPath = path.join(codexRoot, stateDbs[0]);
+    } catch {}
+    const fp = [
+      stateDbPath ? this.sqliteFingerprint(stateDbPath) : "none",
+      this.sqliteFingerprint(path.join(codexRoot, ".codex-global-state.json")),
+      this.sqliteFingerprint(path.join(codexRoot, "config.toml")),
+    ].join("#");
+    if (this.cachedCodexMeta && this.cachedCodexMeta.fingerprint === fp) {
+      return this.cachedCodexMeta.value;
+    }
+
+    // 1. Read `~/.codex/state_*.sqlite` (authoritative Codex Desktop projects + thread names)
+    try {
+      if (stateDbPath) {
+        const db = this.openSqliteReadonlyWithWal(stateDbPath);
         try {
           const pRows = db
             .query(
@@ -3616,7 +3683,9 @@ export class AgentSessionHub extends EventEmitter {
       }
     }
 
-    return { projectNamesByPath, threadsById };
+    const result = { projectNamesByPath, threadsById };
+    this.cachedCodexMeta = { fingerprint: fp, value: result };
+    return result;
   }
 
   private loadAgySummaryMetadata(): Map<
@@ -3648,6 +3717,10 @@ export class AgentSessionHub extends EventEmitter {
       path.join(path.dirname(this.agyBrainDir), "conversation_summaries.db"),
       path.join(this.agyCliDir, "conversation_summaries.db"),
     ]);
+    const agyFp = Array.from(dbCandidates).map((p) => this.sqliteFingerprint(p)).join("#");
+    if (this.cachedAgyMeta && this.cachedAgyMeta.fingerprint === agyFp && Date.now() - this.cachedAgyMeta.atMs < 15_000) {
+      return this.cachedAgyMeta.value;
+    }
     for (const dbPath of dbCandidates) {
       if (!fs.existsSync(dbPath)) continue;
       try {
@@ -3693,6 +3766,7 @@ export class AgentSessionHub extends EventEmitter {
       }
     }
 
+    this.cachedAgyMeta = { fingerprint: agyFp, atMs: Date.now(), value: out };
     return out;
   }
 
@@ -4949,6 +5023,10 @@ export class AgentSessionHub extends EventEmitter {
   private scanWorkBuddySessions(limit: number): AgentSessionSummary[] {
     const dbPath = path.join(this.workbuddyDir, "workbuddy.db");
     if (!fs.existsSync(dbPath)) return [];
+    const fp = `${this.sqliteFingerprint(dbPath)}|${limit}`;
+    if (this.cachedWorkBuddyScan && this.cachedWorkBuddyScan.fingerprint === fp && Date.now() - this.cachedWorkBuddyScan.atMs < 15_000) {
+      return this.cachedWorkBuddyScan.rows;
+    }
     let db: Database | null = null;
     try {
       db = this.openSqliteReadonlyWithWal(dbPath);
@@ -4977,7 +5055,7 @@ export class AgentSessionHub extends EventEmitter {
         transport?: string | null;
       }>;
 
-      return rows
+      const wbMapped = rows
         .filter((r) => r && r.id)
         .map((r) => {
           const tsRaw = Number(r.last_activity_at || r.updated_at || r.created_at || Date.now());
@@ -5017,6 +5095,8 @@ export class AgentSessionHub extends EventEmitter {
             canContinue: !isCloudOnly,
           };
         });
+      this.cachedWorkBuddyScan = { fingerprint: fp, atMs: Date.now(), rows: wbMapped };
+      return wbMapped;
     } catch {
       return [];
     } finally {
@@ -5210,6 +5290,10 @@ export class AgentSessionHub extends EventEmitter {
   private scanOpenCodeSessions(limit: number): AgentSessionSummary[] {
     const dbPath = path.join(this.opencodeDataDir, "opencode.db");
     if (!fs.existsSync(dbPath)) return [];
+    const fp = `${this.sqliteFingerprint(dbPath)}|${limit}`;
+    if (this.cachedOpenCodeScan && this.cachedOpenCodeScan.fingerprint === fp && Date.now() - this.cachedOpenCodeScan.atMs < 15_000) {
+      return this.cachedOpenCodeScan.rows;
+    }
     let db: Database | null = null;
     try {
       db = this.openSqliteReadonlyWithWal(dbPath);
@@ -5264,7 +5348,7 @@ export class AgentSessionHub extends EventEmitter {
       }
 
       const nowMs = Date.now();
-      return rows
+      const ocMapped = rows
         .filter((r) => r && r.id)
         .map((r) => {
           const rawDir = String(r.directory || r.worktree || "").trim();
@@ -5310,6 +5394,8 @@ export class AgentSessionHub extends EventEmitter {
             canContinue: true,
           };
         });
+      this.cachedOpenCodeScan = { fingerprint: fp, atMs: nowMs, rows: ocMapped };
+      return ocMapped;
     } catch {
       return [];
     } finally {

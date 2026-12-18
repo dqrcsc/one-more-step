@@ -12,6 +12,11 @@ test.skipIf(process.platform !== "darwin")("real AppKit detail window constructs
   const fixture = String.raw`
 extension OmsMacHudAppDelegate {
     func verifyWindowConstruction() {
+        setupMainMenu()
+        let editKeys = Set((NSApp.mainMenu?.items.flatMap { $0.submenu?.items ?? [] } ?? []).map { $0.keyEquivalent })
+        for requiredKey in ["c", "v", "x", "a", "z", "w", "r"] {
+            precondition(editKeys.contains(requiredKey), "Missing macOS menu shortcut Cmd+\(requiredKey)")
+        }
         buildDetailPanelWindow()
         guard let panel = detailPanel else { fatalError("No detail panel") }
         precondition(panel.canBecomeKey && panel.canBecomeMain)

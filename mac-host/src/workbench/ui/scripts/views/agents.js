@@ -142,7 +142,7 @@ function renderSessionsTab(data) {
           <button class="btn btn-sm ${onlyRunningFilter ? "" : "btn-secondary"}" data-ag="toggle-running" id="agRunningToggle">
             ${runningTotal > 0 ? `运行中 (${runningTotal})` : "仅看运行中"}
           </button>
-          <span class="muted" style="font-size:11.5px;">每 5 秒自动更新</span>
+          <span class="muted" style="font-size:11.5px;">实时同步</span>
         </div>
         <div class="btn-group">
           <select class="select" aria-label="筛选工作区" id="agWorkspaceFilter" style="max-width:170px">
@@ -303,25 +303,31 @@ export async function renderAgentsView(ctx, params = {}) {
 
   if (typeof setInterval === "function" && ctx.onCleanup) {
     let polling = false;
+    let lastPollDigest = "";
     const pollOnce = async () => {
       if (polling || !ctx.isCurrent() || (typeof document !== "undefined" && document.hidden)) return;
       if (subTab !== "sessions") return;
       polling = true;
       try {
-        const fresh = await apiGet("/api/workbench/agents/overview?force=1");
+        const fresh = await apiGet("/api/workbench/agents/overview");
         if (!ctx.isCurrent() || subTab !== "sessions") return;
         latestData = fresh;
-        const quotaWrap = document.getElementById("agQuotaWrap");
-        if (quotaWrap) quotaWrap.innerHTML = renderQuotaCards(fresh.quotas, fresh.sessions || []);
         const filtered = filterSessions(fresh.sessions || []);
-        const listWrap = document.getElementById("agSessionListWrap");
-        if (listWrap) listWrap.innerHTML = renderSessionRows(filtered);
-        const countEl = document.getElementById("agSessionCount");
-        if (countEl) countEl.textContent = `活跃与历史会话（${filtered.length}）`;
-        const runningTotal = (fresh.sessions || []).filter((s) => s.status === "running" || s.status === "waiting_approval").length;
-        const toggleEl = document.getElementById("agRunningToggle");
-        if (toggleEl) toggleEl.textContent = runningTotal > 0 ? `运行中 (${runningTotal})` : "仅看运行中";
-        ctx.refreshStatus?.();
+        const digest = `${backendFilter}|${workspaceFilter}|${onlyRunningFilter}|` +
+          filtered.map((s) => `${s.backend}:${s.sessionId}:${s.status}:${s.updatedAtMs}`).join(",");
+        if (digest !== lastPollDigest) {
+          lastPollDigest = digest;
+          const quotaWrap = document.getElementById("agQuotaWrap");
+          if (quotaWrap) quotaWrap.innerHTML = renderQuotaCards(fresh.quotas, fresh.sessions || []);
+          const listWrap = document.getElementById("agSessionListWrap");
+          if (listWrap) listWrap.innerHTML = renderSessionRows(filtered);
+          const countEl = document.getElementById("agSessionCount");
+          if (countEl) countEl.textContent = `活跃与历史会话（${filtered.length}）`;
+          const runningTotal = (fresh.sessions || []).filter((s) => s.status === "running" || s.status === "waiting_approval").length;
+          const toggleEl = document.getElementById("agRunningToggle");
+          if (toggleEl) toggleEl.textContent = runningTotal > 0 ? `运行中 (${runningTotal})` : "仅看运行中";
+          ctx.refreshStatus?.();
+        }
 
         // Also live-refresh open running session drawer without losing continue input
         if (activeDrawerSession && activeDrawerSession.isActive?.()) {
@@ -356,7 +362,7 @@ export async function renderAgentsView(ctx, params = {}) {
         polling = false;
       }
     };
-    const timer = setInterval(() => { void pollOnce(); }, 5000);
+    const timer = setInterval(() => { void pollOnce(); }, 10000);
     const onSse = (e) => {
       if (e?.detail?.topic === "agents") void pollOnce();
     };

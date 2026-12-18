@@ -667,6 +667,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
         setupMenuBarStatusItem()
         ipc = HudIpcClient(socketPath: socketPath)
         ipc.onEnvelope = { [weak self] env in
@@ -708,6 +709,62 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         ipc?.stop()
         NSApplication.shared.terminate(nil)
         exit(0)
+    }
+
+    // MARK: - Standard macOS Main Menu (Enables ⌘C/⌘V/⌘X/⌘A/⌘Z/⌘W/⌘R in WKWebView & AppKit)
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "青简·咫尺")
+        appMenu.addItem(withTitle: "隐藏 青简·咫尺", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // Edit menu — routes directly to First Responder (WKWebView / NSTextField / NSTextView)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let pastePlainItem = NSMenuItem(title: "粘贴并匹配样式", action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "v")
+        pastePlainItem.keyEquivalentModifierMask = [.command, .option, .shift]
+        editMenu.addItem(pastePlainItem)
+        editMenu.addItem(withTitle: "删除", action: #selector(NSText.delete(_:)), keyEquivalent: "")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // View menu
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "显示")
+        let reloadItem = NSMenuItem(title: "刷新当前页", action: #selector(reloadWorkbenchFromMenu), keyEquivalent: "r")
+        reloadItem.target = self
+        viewMenu.addItem(reloadItem)
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
+        // Window menu
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func reloadWorkbenchFromMenu() {
+        guard let web = workbenchWebView else { return }
+        web.evaluateJavaScript("window.omsRefreshCurrent ? window.omsRefreshCurrent() : location.reload()", completionHandler: nil)
     }
 
     // MARK: - Menu Bar Icon
@@ -2364,7 +2421,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         buildWorkbenchWindow()
         guard let win = workbenchWindow, let web = workbenchWebView else { return }
         let requested = route ?? web.url?.fragment?.components(separatedBy: "?").first ?? "overview"
-        let validRoutes = ["overview", "mirror", "inbox", "agents", "wechat", "mail", "knowledge", "flow", "settings"]
+        let validRoutes = ["overview", "mirror", "inbox", "agents", "wechat", "mail", "knowledge", "calendar", "secrets", "flow", "settings"]
         let safeRoute = validRoutes.contains(requested) ? requested : "overview"
         let cleanParams = (params ?? [:]).filter { !$0.key.isEmpty && !$0.value.isEmpty }
 
@@ -2397,6 +2454,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         NSApp.activate(ignoringOtherApps: true)
         if win.isMiniaturized { win.deminiaturize(nil) }
         win.makeKeyAndOrderFront(nil)
+        win.makeFirstResponder(web)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

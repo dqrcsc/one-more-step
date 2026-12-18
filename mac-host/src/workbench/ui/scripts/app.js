@@ -348,9 +348,14 @@ function parseInitialRoute() {
   return { route: ROUTES[routePart] ? routePart : "overview", params };
 }
 
-// Expose global deep-link API for native oms-mac-hud WKWebView
+// Expose global deep-link & refresh API for native oms-mac-hud WKWebView
 window.omsNavigate = (route, params = {}) => {
   navigate(route, params);
+};
+window.omsRefreshCurrent = () => {
+  lastSidebarDigest = "";
+  refreshSidebarStatus();
+  void renderCurrentRoute({ preserveScroll: true });
 };
 
 // Global event delegation
@@ -483,8 +488,9 @@ function handleWorkbenchSseEvent(evt) {
   sseRefreshTimer = setTimeout(() => {
     sseRefreshTimer = null;
     if (document.hidden) return;
-    lastSidebarDigest = "";
-    refreshSidebarStatus();
+    if (topic === "inbox" || topic === "agents" || topic === "status") {
+      refreshSidebarStatus();
+    }
     window.dispatchEvent(new CustomEvent("oms:workbench-event", { detail: evt }));
 
     if (isUserTypingInInput()) return;
@@ -495,7 +501,7 @@ function handleWorkbenchSseEvent(evt) {
     } else if (topic === "mail" && currentRoute === "mail") {
       renderCurrentRoute({ preserveScroll: true });
     }
-  }, 280);
+  }, 320);
 }
 
 function connectWorkbenchEvents() {
