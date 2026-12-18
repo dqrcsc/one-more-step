@@ -3853,6 +3853,14 @@ class OmsTransportClient(
                             ?.onIncomingProactiveCard(params) ?: false
                         JSONObject().put("ok", true).put("accepted", accepted)
                     }
+                    "vault.secrets.updated" -> {
+                        com.oms.client.OmsApplication.instance?.cockpitCoordinator?.syncPersonalVault()
+                        JSONObject().put("ok", true)
+                    }
+                    "calendar.journal.updated" -> {
+                        com.oms.client.OmsApplication.instance?.cockpitCoordinator?.syncCalendarJournal()
+                        JSONObject().put("ok", true)
+                    }
                     "notify.send" -> {
                         val res = NotificationExecutor.sendNotification(context, params)
                         val notifyTag = params.optString("intentTag", "default_inbox").ifBlank { "default_inbox" }

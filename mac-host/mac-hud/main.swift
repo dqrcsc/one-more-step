@@ -821,6 +821,14 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         wbKnowledge.target = self
         menu.addItem(wbKnowledge)
 
+        let wbCalendar = NSMenuItem(title: "📅 日历记事…", action: #selector(openWorkbenchCalendarFromMenu), keyEquivalent: "")
+        wbCalendar.target = self
+        menu.addItem(wbCalendar)
+
+        let wbSecrets = NSMenuItem(title: "🔐 密码本…", action: #selector(openWorkbenchSecretsFromMenu), keyEquivalent: "")
+        wbSecrets.target = self
+        menu.addItem(wbSecrets)
+
         let wbSettings = NSMenuItem(title: "⚙️ 系统设置与诊断…", action: #selector(openWorkbenchSettingsFromMenu), keyEquivalent: "")
         wbSettings.target = self
         menu.addItem(wbSettings)
@@ -859,6 +867,8 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     @objc private func openWorkbenchWeChatFromMenu() { openWorkbenchWindow(route: "wechat") }
     @objc private func openWorkbenchMailFromMenu() { openWorkbenchWindow(route: "mail") }
     @objc private func openWorkbenchKnowledgeFromMenu() { openWorkbenchWindow(route: "knowledge") }
+    @objc private func openWorkbenchCalendarFromMenu() { openWorkbenchWindow(route: "calendar") }
+    @objc private func openWorkbenchSecretsFromMenu() { openWorkbenchWindow(route: "secrets") }
     @objc private func openWorkbenchSettingsFromMenu() { openWorkbenchWindow(route: "settings") }
 
     @objc private func openDetailFromMenu() {

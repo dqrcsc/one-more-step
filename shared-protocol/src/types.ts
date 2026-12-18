@@ -1061,3 +1061,77 @@ export interface MacHidTypeTextResult {
   typedChars: number;
   message?: string;
 }
+
+// ===== Personal Password Vault (E2E Encrypted Local-First Sync) =====
+
+export type SecretVaultCategory =
+  | "work"
+  | "finance"
+  | "server"
+  | "social"
+  | "subscription"
+  | "other";
+
+export interface SecretVaultItem {
+  id: string;
+  title: string;
+  category: SecretVaultCategory;
+  username: string;
+  password: string;
+  url?: string;
+  notes?: string;
+  tags: string[];
+  pinned: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+  deletedAtMs?: number;
+}
+
+export interface VaultSecretsSyncParams {
+  items: SecretVaultItem[];
+  clientSyncedAtMs?: number;
+}
+
+export interface VaultSecretsSyncResult {
+  ok: boolean;
+  items: SecretVaultItem[];
+  mergedCount: number;
+  serverTimeMs: number;
+}
+
+// ===== Calendar Journal (Multi-Entry Daily Log + Sync) =====
+
+export type CalendarJournalCategory =
+  | "work"
+  | "life"
+  | "important"
+  | "study"
+  | "health"
+  | "other";
+
+export interface CalendarJournalEntry {
+  id: string;
+  /** Canonical local date YYYY-MM-DD */
+  date: string;
+  /** Optional HH:mm hint for intra-day ordering */
+  timeHint?: string;
+  content: string;
+  category: CalendarJournalCategory;
+  done?: boolean;
+  source: "manual" | "assistant";
+  createdAtMs: number;
+  updatedAtMs: number;
+  deletedAtMs?: number;
+}
+
+export interface CalendarJournalSyncParams {
+  entries: CalendarJournalEntry[];
+  clientSyncedAtMs?: number;
+}
+
+export interface CalendarJournalSyncResult {
+  ok: boolean;
+  entries: CalendarJournalEntry[];
+  mergedCount: number;
+  serverTimeMs: number;
+}

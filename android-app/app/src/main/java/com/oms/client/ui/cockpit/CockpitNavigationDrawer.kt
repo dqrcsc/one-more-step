@@ -210,6 +210,8 @@ internal fun CockpitUnifiedDrawerSheet(
     onSelectTab: (CockpitTab) -> Unit,
     onOpenSpecimenGallery: () -> Unit,
     onOpenMemoryCenter: () -> Unit = {},
+    onOpenCalendarJournal: () -> Unit = {},
+    onOpenPersonalVault: () -> Unit = {},
     onOpenProactiveSecretary: () -> Unit = {},
     onOpenDropzone: () -> Unit,
     onStartIncognitoChat: () -> Unit,
@@ -378,6 +380,22 @@ internal fun CockpitUnifiedDrawerSheet(
                         label = "图鉴册",
                         active = false,
                         onClick = onOpenSpecimenGallery,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+                    DrawerQuickNavPill(
+                        icon = OmsIcons.Calendar,
+                        label = "日历记事",
+                        active = false,
+                        onClick = onOpenCalendarJournal,
+                        modifier = Modifier.weight(1f)
+                    )
+                    DrawerQuickNavPill(
+                        icon = OmsIcons.Shield,
+                        label = "密码本",
+                        active = false,
+                        onClick = onOpenPersonalVault,
                         modifier = Modifier.weight(1f)
                     )
                 }

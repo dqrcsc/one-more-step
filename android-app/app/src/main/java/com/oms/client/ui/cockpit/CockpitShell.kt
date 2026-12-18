@@ -202,7 +202,16 @@ fun OmsCockpitRootScreen() {
     var showQuickThemeSheet by remember { mutableStateOf(false) }
     var showSpecimenGallery by remember { mutableStateOf(false) }
     var showMemoryCenter by remember { mutableStateOf(false) }
+    var showPersonalVault by remember { mutableStateOf(false) }
+    var showCalendarJournal by remember { mutableStateOf(false) }
     var showMacRemoteControl by remember { mutableStateOf(false) }
+
+    val vaultItems by coordinator.personalVaultRepo.itemsFlow.collectAsState()
+    val calendarEntries by coordinator.calendarJournalRepo.entriesFlow.collectAsState()
+    val todayYmd = remember { com.oms.client.data.CalendarJournalEntryModel.todayYmd() }
+    val todayCalendarCount = remember(calendarEntries, todayYmd) {
+        calendarEntries.count { it.date == todayYmd }
+    }
 
     var searchQuery by remember { mutableStateOf("") }
     var drawerFocusSearchNonce by remember { mutableLongStateOf(0L) }
@@ -330,6 +339,14 @@ fun OmsCockpitRootScreen() {
                     onOpenMemoryCenter = {
                         scope.launch { drawerState.close() }
                         showMemoryCenter = true
+                    },
+                    onOpenCalendarJournal = {
+                        scope.launch { drawerState.close() }
+                        showCalendarJournal = true
+                    },
+                    onOpenPersonalVault = {
+                        scope.launch { drawerState.close() }
+                        showPersonalVault = true
                     },
                     onOpenProactiveSecretary = {
                         coordinator.openProactiveSecretaryDesk()
@@ -730,6 +747,10 @@ fun OmsCockpitRootScreen() {
                                             currentTab = CockpitTab.MISSION_HUB
                                         },
                                         onOpenMemoryCenter = { showMemoryCenter = true },
+                                        onOpenPersonalVault = { showPersonalVault = true },
+                                        onOpenCalendarJournal = { showCalendarJournal = true },
+                                        vaultItemsCount = vaultItems.size,
+                                        todayCalendarCount = todayCalendarCount,
                                         onOpenProactiveSecretary = {
                                             coordinator.openProactiveSecretaryDesk()
                                             currentTab = CockpitTab.CHAT
@@ -953,6 +974,22 @@ fun OmsCockpitRootScreen() {
             macConnected = activeTier != "DISCONNECTED",
             onOpenVaultDoc = { relPath -> coordinator.openVaultDoc(relPath) },
             onDismiss = { showMemoryCenter = false }
+        )
+    }
+
+    if (showPersonalVault) {
+        PersonalVaultModal(
+            coordinator = coordinator,
+            macConnected = activeTier != "DISCONNECTED",
+            onDismiss = { showPersonalVault = false }
+        )
+    }
+
+    if (showCalendarJournal) {
+        CalendarJournalModal(
+            coordinator = coordinator,
+            macConnected = activeTier != "DISCONNECTED",
+            onDismiss = { showCalendarJournal = false }
         )
     }
 

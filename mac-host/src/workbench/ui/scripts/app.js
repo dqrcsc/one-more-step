@@ -5,6 +5,8 @@ import { renderAgentsView } from "./views/agents.js";
 import { renderWeChatView } from "./views/wechat.js";
 import { renderMailView } from "./views/mail.js";
 import { renderKnowledgeView } from "./views/knowledge.js";
+import { renderSecretsView } from "./views/secrets.js";
+import { renderCalendarView } from "./views/calendar.js";
 import { renderFlowView } from "./views/flow.js";
 import { renderSettingsView } from "./views/settings.js";
 
@@ -16,6 +18,8 @@ const ROUTES = {
   wechat: { title: "微信尺素", subtitle: "公众号文章伴读、速记对话与定时早报", render: renderWeChatView },
   mail: { title: "邮箱助理", subtitle: "163/126/QQ 智能分诊、早晚简报、通勤播报与审批发信", render: renderMailView },
   knowledge: { title: "记忆与知识", subtitle: "今日简报、待办承诺、活记忆 V2、Vault 与 EPUB", render: renderKnowledgeView },
+  calendar: { title: "日历记事", subtitle: "月历网格、时间线列表与跨月检索 · 支持单日多条与双端同步", render: renderCalendarView },
+  secrets: { title: "密码本", subtitle: "本地 AES-256-GCM 加密存储 · 掩码防窥与手机端离线同步", render: renderSecretsView },
   flow: { title: "Google Flow 创作台", subtitle: "复用 Google 订阅 Flow 额度 · 独立应用窗送镜 · 成片自动回流与 FFmpeg 拼片", render: renderFlowView },
   settings: { title: "设置与诊断", subtitle: "全量系统配置与 LAN / BLE / WAN 三通道诊断", render: renderSettingsView },
 };
@@ -27,6 +31,8 @@ const COMMANDS = [
   { label: "前往：微信尺素", route: "wechat" },
   { label: "前往：邮箱助理", route: "mail" },
   { label: "前往：记忆与知识", route: "knowledge" },
+  { label: "前往：日历记事", route: "calendar" },
+  { label: "前往：密码本（账号密码）", route: "secrets" },
   { label: "前往：Google Flow 创作台", route: "flow" },
   { label: "前往：设置与诊断", route: "settings" },
   { label: "前往：手机镜像 · 实时同屏", route: "mirror" },
@@ -349,7 +355,7 @@ window.omsNavigate = (route, params = {}) => {
 
 // Global event delegation
 document.addEventListener("click", async (e) => {
-  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-mail], [data-kn], [data-flow], [data-st], [data-cmd-idx]");
+  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-mail], [data-kn], [data-sec], [data-cal], [data-flow], [data-st], [data-cmd-idx]");
   if (!target) return;
 
   if (target.dataset.stopProp === "true" || (target.id === "lightboxBackdrop" && e.target !== target)) return;
@@ -433,6 +439,8 @@ const ENTER_SUBMIT_MAP = {
   wxIngestUrl: '[data-wx="ingest"]',
   bindProjectKey: '[data-ag="add-binding"]',
   bindAliases: '[data-ag="add-binding"]',
+  calQuickContent: '[data-cal="quick-add"]',
+  calSearchInput: '[data-cal="do-search"]',
 };
 
 document.addEventListener("keydown", (e) => {

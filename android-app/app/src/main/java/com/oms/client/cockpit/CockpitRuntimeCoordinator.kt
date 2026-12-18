@@ -13,6 +13,10 @@ import android.util.Base64
 import com.oms.client.capability.NotificationExecutor
 import com.oms.client.capability.SpeechAudioPolicy
 import com.oms.client.creative.CreativeStudioRunner
+import com.oms.client.data.CalendarJournalEntryModel
+import com.oms.client.data.CalendarJournalRepository
+import com.oms.client.data.PersonalVaultRepository
+import com.oms.client.data.SecretVaultItemModel
 import com.oms.client.data.StreamRepository
 import com.oms.client.edge.EdgeSecureStore
 import com.oms.client.transport.OmsFrameProtocol
@@ -457,7 +461,15 @@ class CockpitRuntimeCoordinator(
 
     val studioPlanner = CreativeStudioPlanner(llmEngine)
     val studioRunner = CreativeStudioRunner(appContext, scope, chatRepo, creativeEngine, transportClient)
+    val personalVaultRepo = PersonalVaultRepository(appContext)
+    val calendarJournalRepo = CalendarJournalRepository(appContext.filesDir)
     private val chiefOfflineEngine = ChiefOfflineFallbackEngine(appContext.filesDir)
+
+    private val _vaultSyncBusyFlow = MutableStateFlow(false)
+    val vaultSyncBusyFlow: StateFlow<Boolean> = _vaultSyncBusyFlow
+
+    private val _calendarSyncBusyFlow = MutableStateFlow(false)
+    val calendarSyncBusyFlow: StateFlow<Boolean> = _calendarSyncBusyFlow
 
     private var activeTurnJob: Job? = null
     private val completedTurnsSinceDistill = AtomicInteger(0)
@@ -518,8 +530,110 @@ class CockpitRuntimeCoordinator(
                     refreshMacControlStatus()
                     refreshChisuArticles()
                     refreshSecretaryBrief()
+                    syncPersonalVault()
+                    syncCalendarJournal()
                 }
             }
+        }
+    }
+
+    fun syncPersonalVault() {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch {
+            if (_vaultSyncBusyFlow.value) return@launch
+            _vaultSyncBusyFlow.value = true
+            try {
+                val payload = JSONObject().apply {
+                    put("items", personalVaultRepo.exportAllForSync())
+                    put("clientSyncedAtMs", personalVaultRepo.lastSyncedAtFlow.value)
+                }
+                val res = transportClient.callHostRpc("vault.secrets.sync", payload, 12_000L)
+                val items = res?.optJSONArray("items")
+                if (items != null) {
+                    personalVaultRepo.mergeFromRemote(items, res.optLong("serverTimeMs", System.currentTimeMillis()))
+                }
+            } catch (_: Throwable) {
+                // Offline or transient transport disconnect: local encrypted store remains authoritative
+            } finally {
+                _vaultSyncBusyFlow.value = false
+            }
+        }
+    }
+
+    fun upsertSecretItem(
+        id: String? = null,
+        title: String,
+        category: String,
+        username: String,
+        password: String,
+        url: String?,
+        notes: String?,
+        tags: List<String>,
+        pinned: Boolean
+    ): SecretVaultItemModel {
+        val saved = personalVaultRepo.upsert(id, title, category, username, password, url, notes, tags, pinned)
+        syncPersonalVault()
+        return saved
+    }
+
+    fun toggleSecretPin(id: String) {
+        if (personalVaultRepo.togglePin(id) != null) {
+            syncPersonalVault()
+        }
+    }
+
+    fun deleteSecretItem(id: String) {
+        if (personalVaultRepo.delete(id)) {
+            syncPersonalVault()
+        }
+    }
+
+    fun syncCalendarJournal() {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch {
+            if (_calendarSyncBusyFlow.value) return@launch
+            _calendarSyncBusyFlow.value = true
+            try {
+                val payload = JSONObject().apply {
+                    put("entries", calendarJournalRepo.exportAllForSync())
+                    put("clientSyncedAtMs", calendarJournalRepo.lastSyncedAtFlow.value)
+                }
+                val res = transportClient.callHostRpc("calendar.journal.sync", payload, 12_000L)
+                val entries = res?.optJSONArray("entries")
+                if (entries != null) {
+                    calendarJournalRepo.mergeFromRemote(entries, res.optLong("serverTimeMs", System.currentTimeMillis()))
+                }
+            } catch (_: Throwable) {
+                // Local atomic file remains usable offline; will merge automatically on reconnect
+            } finally {
+                _calendarSyncBusyFlow.value = false
+            }
+        }
+    }
+
+    fun upsertCalendarEntry(
+        id: String? = null,
+        date: String,
+        timeHint: String? = null,
+        content: String,
+        category: String = "life",
+        done: Boolean? = null,
+        source: String = "manual"
+    ): CalendarJournalEntryModel {
+        val saved = calendarJournalRepo.upsert(id, date, timeHint, content, category, done, source)
+        syncCalendarJournal()
+        return saved
+    }
+
+    fun toggleCalendarEntryDone(id: String) {
+        if (calendarJournalRepo.toggleDone(id) != null) {
+            syncCalendarJournal()
+        }
+    }
+
+    fun deleteCalendarEntry(id: String) {
+        if (calendarJournalRepo.delete(id)) {
+            syncCalendarJournal()
         }
     }
 
@@ -1118,6 +1232,80 @@ class CockpitRuntimeCoordinator(
                     name = inv.name,
                     outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "time" to "%02d:%02d".format(h, m))),
                     stepBadge = "已设定 %02d:%02d 闹钟".format(h, m)
+                )
+            }
+
+            "calendar_journal_add" -> {
+                val content = str("content")
+                val date = CalendarJournalEntryModel.normalizeDateYmd(str("date"))
+                val timeHint = str("timeHint").ifBlank { null }
+                val category = CalendarJournalEntryModel.normalizeCategory(str("category", "life"))
+                if (content.isNotBlank()) {
+                    val saved = upsertCalendarEntry(
+                        date = date,
+                        timeHint = timeHint,
+                        content = content,
+                        category = category,
+                        source = "assistant"
+                    )
+                    AssistantToolExecutionResult(
+                        callId = inv.callId,
+                        name = inv.name,
+                        outputJson = MiniJson.stringify(
+                            linkedMapOf(
+                                "ok" to true,
+                                "id" to saved.id,
+                                "date" to saved.date,
+                                "timeHint" to saved.timeHint.orEmpty(),
+                                "category" to saved.category,
+                                "content" to saved.content
+                            )
+                        ),
+                        stepBadge = "已记入日历 ${saved.date}：${saved.content.take(14)}"
+                    )
+                } else {
+                    AssistantToolExecutionResult(
+                        callId = inv.callId,
+                        name = inv.name,
+                        outputJson = MiniJson.stringify(linkedMapOf("ok" to false, "error" to "记录内容不能为空")),
+                        stepBadge = "日历记事内容为空"
+                    )
+                }
+            }
+
+            "calendar_journal_list" -> {
+                val dateRaw = str("date")
+                val monthRaw = str("month")
+                val category = str("category", "all")
+                val query = str("query")
+                val entries = if (dateRaw.isNotBlank()) {
+                    val ymd = CalendarJournalEntryModel.normalizeDateYmd(dateRaw)
+                    calendarJournalRepo.entriesForDate(ymd).filter {
+                        (category == "all" || it.category == category) &&
+                            (query.isBlank() || it.content.contains(query, ignoreCase = true))
+                    }
+                } else {
+                    calendarJournalRepo.searchEntries(
+                        query = query,
+                        category = category,
+                        month = monthRaw.ifBlank { null }
+                    ).take(40)
+                }
+                val rows = entries.map { e ->
+                    linkedMapOf(
+                        "id" to e.id,
+                        "date" to e.date,
+                        "timeHint" to e.timeHint.orEmpty(),
+                        "category" to e.category,
+                        "content" to e.content,
+                        "done" to (e.done == true)
+                    )
+                }
+                AssistantToolExecutionResult(
+                    callId = inv.callId,
+                    name = inv.name,
+                    outputJson = MiniJson.stringify(linkedMapOf("ok" to true, "count" to rows.size, "entries" to rows)),
+                    stepBadge = "查到 ${rows.size} 条日历记录"
                 )
             }
 

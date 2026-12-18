@@ -70,6 +70,31 @@ object AssistantToolCatalog {
             )
         ),
         AssistantToolSpec(
+            name = "calendar_journal_add",
+            description = "在用户的「日历记事」中为某一天添加一条手账/事件记录（同一天可添加多条，支持离线本地保存并自动双向同步到 Mac 日历）。当用户说「帮我记在今天日历上…」「在12月20号记一下…」「日历上标记一下…」时调用。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "content" to stringProp("记录正文内容（必填）"),
+                    "date" to stringProp("日期，格式 YYYY-MM-DD，或自然语言如 今天/明天/昨天/12月20日（省略默认今天）"),
+                    "timeHint" to stringProp("可选时间点，如 14:30"),
+                    "category" to stringProp("分类色签：work(工作) | life(生活) | important(重要) | study(学习) | health(健康) | other(其他)，默认 life")
+                ),
+                required = listOf("content")
+            )
+        ),
+        AssistantToolSpec(
+            name = "calendar_journal_list",
+            description = "查询用户「日历记事」中某个月、某一天或包含关键词的记录列表。当用户问「我这个月日历上记了什么」「昨天/某天记了哪些事」时调用。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "month" to stringProp("按月查询 YYYY-MM（可选，如 2026-12）"),
+                    "date" to stringProp("按单日查询 YYYY-MM-DD 或 今天/昨天（可选）"),
+                    "category" to stringProp("按分类筛选：all | work | life | important | study | health | other"),
+                    "query" to stringProp("关键词过滤（可选）")
+                )
+            )
+        ),
+        AssistantToolSpec(
             name = "vault_and_chisu_search",
             description = "按关键词联合检索用户的个人知识库(Vault)、微信尺素归档文章与历史工作记忆。",
             parametersSchema = objSchema(

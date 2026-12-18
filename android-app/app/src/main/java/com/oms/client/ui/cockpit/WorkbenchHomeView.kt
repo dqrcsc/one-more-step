@@ -117,6 +117,10 @@ internal fun WorkbenchHomeView(
     onOpenOmniSearch: () -> Unit,
     onOpenMacDispatch: () -> Unit,
     onOpenMemoryCenter: () -> Unit = {},
+    onOpenPersonalVault: () -> Unit = {},
+    onOpenCalendarJournal: () -> Unit = {},
+    vaultItemsCount: Int = 0,
+    todayCalendarCount: Int = 0,
     onOpenProactiveSecretary: () -> Unit = {},
     onOpenMacRemoteControl: () -> Unit = {},
     onOpenApprovals: () -> Unit,
@@ -299,6 +303,90 @@ internal fun WorkbenchHomeView(
                             }
                         }
                         Icon(OmsIcons.ChevronRight, null, tint = palette.success, modifier = Modifier.size(15.dp))
+                    }
+                }
+            }
+        }
+
+        // 2.5 High-Frequency Personal Tools Strip (日历记事 + 密码本)
+        Row(
+            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OmsSurfaceCard(
+                cornerRadius = 16.dp,
+                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .omsBounceClick(scaleDown = 0.97f, shape = RoundedCornerShape(16.dp), onClick = onOpenCalendarJournal)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.accentSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(OmsIcons.Calendar, null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "日历记事",
+                            color = palette.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = if (todayCalendarCount > 0) "今日已记 $todayCalendarCount 条" else "月历 / 列表手账",
+                            color = palette.textTertiary,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            OmsSurfaceCard(
+                cornerRadius = 16.dp,
+                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .omsBounceClick(scaleDown = 0.97f, shape = RoundedCornerShape(16.dp), onClick = onOpenPersonalVault)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.subtleSurface),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(OmsIcons.Shield, null, tint = palette.success, modifier = Modifier.size(18.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "密码本",
+                            color = palette.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = if (vaultItemsCount > 0) "已加密 $vaultItemsCount 条" else "账号密码安全库",
+                            color = palette.textTertiary,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

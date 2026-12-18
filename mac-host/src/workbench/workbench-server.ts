@@ -7,6 +7,8 @@ import { handleWorkbenchFlowRequest } from "./api-flow.js";
 import { handleWorkbenchKnowledgeRequest } from "./api-knowledge.js";
 import { handleWorkbenchMailRequest } from "./api-mail.js";
 import { handleWorkbenchSettingsRequest } from "./api-settings.js";
+import { handleWorkbenchSecretsRequest } from "./api-secrets.js";
+import { handleWorkbenchCalendarRequest } from "./api-calendar.js";
 
 const UI_ROOT = path.resolve(import.meta.dir, "ui");
 let cachedUiRootReal: string | null = null;
@@ -194,6 +196,12 @@ export async function handleWorkbenchHttpRequest(
   }
   if (url.pathname.startsWith("/api/workbench/mail")) {
     return handleWorkbenchMailRequest(daemon, req, url);
+  }
+  if (url.pathname.startsWith("/api/workbench/secrets")) {
+    return handleWorkbenchSecretsRequest(daemon, req, url);
+  }
+  if (url.pathname.startsWith("/api/workbench/calendar")) {
+    return handleWorkbenchCalendarRequest(daemon, req, url);
   }
   if (url.pathname.startsWith("/api/workbench/settings") || url.pathname.startsWith("/api/workbench/diagnostics")) {
     return handleWorkbenchSettingsRequest(daemon, req, url);

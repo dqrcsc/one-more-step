@@ -65,6 +65,8 @@ import { MobileMemoryMirror } from "../memory/mobile-memory-mirror.js";
 import { SecretaryCore } from "../memory/secretary-core.js";
 import { MailSecretaryService } from "../mail/mail-service.js";
 import { ChiefAgentHub } from "../chief/chief-agent-hub.js";
+import { PersonalVaultStore } from "../vault/personal-vault-store.js";
+import { CalendarJournalStore } from "../calendar/calendar-journal-store.js";
 import {
   MacChromeHandoffController,
   validateHttpUrl,
@@ -177,6 +179,8 @@ export class OmsDaemon {
   public readonly macControl: MacOsController;
   public readonly chromeHandoff: MacChromeHandoffController;
   public readonly flowBridge: GoogleFlowBridge;
+  public readonly personalVault: PersonalVaultStore;
+  public readonly calendarJournal: CalendarJournalStore;
 
   private readonly configPath: string;
   private readonly wechatPendingPhoneQueuePath: string;
@@ -301,6 +305,8 @@ export class OmsDaemon {
       wechatEnvPath: path.join(this.wechat.wechatHomeDir, ".env"),
     });
     this.secretary = new SecretaryCore(this.homeDir);
+    this.personalVault = new PersonalVaultStore(this.homeDir);
+    this.calendarJournal = new CalendarJournalStore(this.homeDir);
     this.mail = new MailSecretaryService({
       homeDir: this.homeDir,
       hooks: {
@@ -808,7 +814,7 @@ export class OmsDaemon {
   }
 
   public emitWorkbenchEvent(
-    topic: "inbox" | "agents" | "wechat" | "mail" | "status",
+    topic: "inbox" | "agents" | "wechat" | "mail" | "status" | "secrets" | "calendar",
     data?: Record<string, unknown>
   ): void {
     try {
@@ -1460,6 +1466,40 @@ export class OmsDaemon {
         resolve(false);
       }
     });
+  }
+
+  public async copySecretToMacClipboard(text: string, autoClearSec = 30): Promise<boolean> {
+    const ok = await this.copyTextToMacClipboard(text);
+    if (!ok || autoClearSec <= 0 || process.env.OMS_DISABLE_OSASCRIPT === "1" || process.platform !== "darwin") {
+      return ok;
+    }
+    const timer = setTimeout(() => {
+      try {
+        const current = execFileSync("pbpaste", [], { encoding: "utf8", timeout: 2000 });
+        if (current === text) {
+          const proc = spawn("pbcopy", [], { timeout: 3000 });
+          proc.on("error", () => {});
+          proc.stdin.on("error", () => {});
+          proc.stdin.end("", "utf8");
+        }
+      } catch {}
+    }, Math.min(180, Math.max(5, Math.floor(autoClearSec))) * 1000);
+    (timer as any).unref?.();
+    return true;
+  }
+
+  public notifyPhoneSecretsUpdated(): void {
+    if (this.session.getActiveTier() === "DISCONNECTED") return;
+    void this.session
+      .callPhone("vault.secrets.updated", { serverTimeMs: Date.now() }, 4000)
+      .catch(() => {});
+  }
+
+  public notifyPhoneCalendarUpdated(): void {
+    if (this.session.getActiveTier() === "DISCONNECTED") return;
+    void this.session
+      .callPhone("calendar.journal.updated", { serverTimeMs: Date.now() }, 4000)
+      .catch(() => {});
   }
 
   public async copyImageToMacClipboard(absPath: string): Promise<boolean> {
@@ -2607,6 +2647,22 @@ export class OmsDaemon {
               .catch((err: any) =>
                 reply({ error: { code: -32000, message: err?.message || "Chief tool failed" } })
               );
+          } else if (req.method === "vault.secrets.sync") {
+            const p = (req.params || {}) as Record<string, any>;
+            const incoming = Array.isArray(p.items) ? p.items : [];
+            const result = this.personalVault.syncMerge(incoming);
+            if (result.mergedCount > 0) {
+              this.emitWorkbenchEvent("secrets", { mergedCount: result.mergedCount });
+            }
+            reply({ result: result as unknown as Record<string, unknown> });
+          } else if (req.method === "calendar.journal.sync") {
+            const p = (req.params || {}) as Record<string, any>;
+            const incoming = Array.isArray(p.entries) ? p.entries : [];
+            const result = this.calendarJournal.syncMerge(incoming);
+            if (result.mergedCount > 0) {
+              this.emitWorkbenchEvent("calendar", { mergedCount: result.mergedCount });
+            }
+            reply({ result: result as unknown as Record<string, unknown> });
           } else if (req.method === "chief.proactive.get_config") {
             reply({
               result: {
@@ -5802,6 +5858,7 @@ export class OmsDaemon {
     }
     this.stopStayAwakeProcess();
     this.flowBridge.dispose();
+    this.calendarJournal.close();
     this.agentHub.stopAll();
     this.chief.dispose();
     this.mail.dispose();
