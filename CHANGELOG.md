@@ -1,5 +1,21 @@
 # Changelog · 更新日志
 
+## 4.8.1 - 2026-12-18 · Mac 工作台原生快捷键修复与大库卡顿根治
+
+### 修复
+- **Mac HUD 原生主菜单与标准快捷键路由（`oms-mac-hud`）**：
+  - 修复 `.accessory` 菜单栏模式下缺少 `NSApp.mainMenu` 导致 `⌘C / ⌘V / ⌘X / ⌘A / ⌘Z / ⇧⌘Z / ⌘W / ⌘R` 等系统快捷键在 `WKWebView` 与输入框中全部无响应的问题；窗口打开时主动聚焦 `WKWebView` 作为 First Responder。
+  - 补全菜单栏打开工作台的路由白名单，支持直达 `calendar`（日历记事）与 `secrets`（密码本）。
+  - 在 `hud-window-construction.test.ts` 中新增真实 AppKit 主菜单快捷键断言测试。
+
+### 性能优化
+- **消除大尺寸外部 Agent SQLite 与配额查询的主线程同步阻塞（`AgentSessionHub`）**：
+  - 为 Codex（`state_5.sqlite`）、Antigravity（`conversation_summaries.db`）、WorkBuddy（`workbuddy.db`）与 OpenCode（`opencode.db`）的只读 SQLite 扫描增加 `.db + -wal`（`mtimeMs:size`）文件指纹与 TTL 缓存。
+  - 为 `getQuotasSnapshot()` 增加 20s TTL 缓存（热态耗时由 ~97ms 降至 0.06ms），并将运行态摘要缓存提升至 10s（任务启动/继续/取消与状态变更时即时失效）。
+- **降低 SSE 冗余广播与任务中心重复重绘（`oms-daemon` / `app.js` / `agents.js`）**：
+  - `syncMacHudState` 改为仅在通道、设备名、微信运行态或运行中任务数发生实质变更时广播 SSE `status`。
+  - 前端仅对 `inbox / agents / status` 话题局部刷新侧边栏；任务中心改为 10s 命中缓存轮询并增加 `lastPollDigest` 对比，无变化时零 DOM 重绘，工作台热态接口稳定在 ~2ms。
+
 ## 4.7.0 - 2026-12-10 · 移动端 3 Tab 瘦身、轻量免 VPN 伴读浏览器与「随行助理」统一命名
 
 ### 优化与重构
