@@ -58,7 +58,7 @@ import {
   type BrowserDownloadPushPayload,
 } from "../inbox/browser-download-receiver.js";
 import { DingTalkConfig, DingTalkPlugin } from "../plugins/dingtalk.js";
-import { HudStatusPayload, MacHudServer } from "../hud/mac-hud-server.js";
+import { HudStatusPayload, MacHudServer, resolveMacDesktopAppBundlePath } from "../hud/mac-hud-server.js";
 import { ManagedWeChatEvent, WeChatBridgeSupervisor } from "../wechat/wechat-supervisor.js";
 import { buildEdgeSyncPayloadFromHost } from "../wechat/edge-proxy-bootstrap.js";
 import { MobileMemoryMirror } from "../memory/mobile-memory-mirror.js";
@@ -3914,36 +3914,40 @@ export class OmsDaemon {
       if (process.platform === "darwin" && process.env.OMS_DISABLE_OSASCRIPT !== "1") {
         const hudBin = path.join(macHostRoot, "bin", "oms-mac-hud");
         const hudSrc = path.join(macHostRoot, "mac-hud", "main.swift");
-        const hudBinStat = fs.existsSync(hudBin) ? fs.statSync(hudBin) : null;
-        const hudSrcStat = fs.existsSync(hudSrc) ? fs.statSync(hudSrc) : null;
-        if (hudSrcStat && (!hudBinStat || hudSrcStat.mtimeMs > hudBinStat.mtimeMs)) {
-          try {
-            fs.mkdirSync(path.dirname(hudBin), { recursive: true });
-            execFileSync(
-              "swiftc",
-              [
-                hudSrc,
-                "-framework",
-                "Cocoa",
-                "-framework",
-                "PDFKit",
-                "-framework",
-                "Quartz",
-                "-framework",
-                "AVFoundation",
-                "-framework",
-                "WebKit",
-                "-o",
-                hudBin,
-              ],
-              { timeout: 35000, stdio: "ignore" }
-            );
-          } catch {
-            // ignore if swiftc / Xcode CLT is unavailable
+        const appBundlePath = resolveMacDesktopAppBundlePath(macHostRoot);
+        if (!appBundlePath) {
+          const hudBinStat = fs.existsSync(hudBin) ? fs.statSync(hudBin) : null;
+          const hudSrcStat = fs.existsSync(hudSrc) ? fs.statSync(hudSrc) : null;
+          if (hudSrcStat && (!hudBinStat || hudSrcStat.mtimeMs > hudBinStat.mtimeMs)) {
+            try {
+              fs.mkdirSync(path.dirname(hudBin), { recursive: true });
+              execFileSync(
+                "swiftc",
+                [
+                  hudSrc,
+                  "-framework",
+                  "Cocoa",
+                  "-framework",
+                  "PDFKit",
+                  "-framework",
+                  "Quartz",
+                  "-framework",
+                  "AVFoundation",
+                  "-framework",
+                  "WebKit",
+                  "-o",
+                  hudBin,
+                ],
+                { timeout: 35000, stdio: "ignore" }
+              );
+            } catch {
+              // ignore if swiftc / Xcode CLT is unavailable
+            }
           }
         }
         this.hudServer = new MacHudServer({
           socketPath: this.hudSocketPath,
+          appBundlePath,
           binaryPath: fs.existsSync(hudBin) ? hudBin : undefined,
           autoSpawnBinary: true,
         });

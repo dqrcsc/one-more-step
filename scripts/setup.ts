@@ -32,10 +32,16 @@ if (process.platform === "darwin") {
     console.warn(`⚠️ Skipping Bluetooth binary compilation (${err?.message || err})`);
   }
   try {
-    execFileSync("swiftc", [hudSrc, "-framework", "Cocoa", "-framework", "PDFKit", "-framework", "Quartz", "-framework", "AVFoundation", "-framework", "WebKit", "-o", hudBin], { stdio: "inherit" });
-    console.log(`✅ Compiled macOS Native HUD helper: ${hudBin}`);
+    execFileSync(process.execPath, [path.join(repoRoot, "scripts/build-mac-app.ts"), "--install"], { stdio: "inherit" });
+    console.log("✅ Built & installed macOS Dock app: /Applications/青简.app");
   } catch (err: any) {
-    console.warn(`⚠️ Skipping Mac HUD binary compilation (${err?.message || err})`);
+    console.warn(`⚠️ Falling back to standalone HUD binary (${err?.message || err})`);
+    try {
+      execFileSync("swiftc", [hudSrc, "-framework", "Cocoa", "-framework", "PDFKit", "-framework", "Quartz", "-framework", "AVFoundation", "-framework", "WebKit", "-o", hudBin], { stdio: "inherit" });
+      console.log(`✅ Compiled macOS Native HUD helper: ${hudBin}`);
+    } catch (innerErr: any) {
+      console.warn(`⚠️ Skipping Mac HUD binary compilation (${innerErr?.message || innerErr})`);
+    }
   }
   try {
     execFileSync(

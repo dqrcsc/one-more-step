@@ -602,8 +602,15 @@ final class HudIpcClient {
 final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, AVAudioPlayerDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private let socketPath: String
     private let initialParentPid: pid_t
+    private let launchInBackground: Bool
+    private let watchParentProcess: Bool
     private var ipc: HudIpcClient!
     private var watchdogTimer: Timer?
+    private var pendingOpenWorkbenchOnSync = false
+    private var wasIpcConnectedOnce = false
+    private var didDisconnectAfterConnect = false
+    private var lastDaemonKickstartAt: Date?
+    private var reopenObserver: NSObjectProtocol?
 
     private var statusItem: NSStatusItem!
     private var items: [HudInboxItem] = []
@@ -657,18 +664,34 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     private var workbenchWebView: WKWebView?
     private var workbenchLoadedBaseURL: URL?
     private var workbenchStatusBanner: NSTextField?
+    private var workbenchMouseMonitor: Any?
+    private var lastWorkbenchMouseDownEvent: NSEvent?
+    private var lastWorkbenchMouseDownAt: Date?
     private var selectedDetailTab = 0
     private var sleepObserver: NSObjectProtocol?
 
-    init(socketPath: String, parentPid: pid_t) {
+    init(socketPath: String, parentPid: pid_t, launchInBackground: Bool = true, watchParentProcess: Bool = false) {
         self.socketPath = socketPath
         self.initialParentPid = parentPid
+        self.launchInBackground = launchInBackground
+        self.watchParentProcess = watchParentProcess
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
         setupMenuBarStatusItem()
+        updateDockBadge()
+        if !launchInBackground {
+            pendingOpenWorkbenchOnSync = true
+        }
+        reopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.oms.desktop.reopen"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleExternalReopenRequest()
+        }
         ipc = HudIpcClient(socketPath: socketPath)
         ipc.onEnvelope = { [weak self] env in
             self?.handleEnvelope(env)
@@ -676,50 +699,156 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         ipc.onConnectionChanged = { [weak self] connected in
             guard let self = self else { return }
             if !connected {
+                if self.wasIpcConnectedOnce {
+                    self.didDisconnectAfterConnect = true
+                }
                 self.statusSnapshot.mirrorUrl = nil
                 self.destroyMirrorView()
                 self.mirrorMessage?.stringValue = "Mac 服务已断开，等待重新连接"
                 self.workbenchStatusBanner?.stringValue = "Mac 服务已断开，等待自动重连…"
                 self.workbenchStatusBanner?.isHidden = false
             } else {
+                self.wasIpcConnectedOnce = true
                 self.workbenchStatusBanner?.isHidden = true
+                self.ipc?.sendJson(["type": "request_sync"])
             }
         }
         ipc.start()
+        if !launchInBackground {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self = self, !self.wasIpcConnectedOnce else { return }
+                self.ensureDaemonRunningIfNeeded()
+            }
+        }
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.destroyMirrorView()
             self?.mirrorMessage?.stringValue = "镜像已随 Mac 休眠结束，重新加载后可手动开始"
         }
 
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            let currentPpid = getppid()
-            if currentPpid <= 1 || currentPpid != self.initialParentPid {
-                self.cleanupAndExit()
+        if watchParentProcess {
+            watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                guard let self = self else { return }
+                let currentPpid = getppid()
+                if currentPpid <= 1 || currentPpid != self.initialParentPid {
+                    self.cleanupAndExit()
+                }
             }
         }
     }
 
-    private func cleanupAndExit() {
+    func applicationWillTerminate(_ notification: Notification) {
+        cleanupResources()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        handleExternalReopenRequest()
+        return true
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        return buildNavigationMenu(includeMoreTools: false, includeQuitItem: false)
+    }
+
+    private func handleExternalReopenRequest() {
+        if validatedDashboardURL() != nil {
+            if let win = workbenchWindow, win.isVisible && !win.isMiniaturized {
+                NSApp.activate(ignoringOtherApps: true)
+                win.makeKeyAndOrderFront(nil)
+                if let web = workbenchWebView { win.makeFirstResponder(web) }
+            } else {
+                openWorkbenchWindow()
+            }
+        } else {
+            pendingOpenWorkbenchOnSync = true
+            ipc?.sendJson(["type": "request_sync"])
+            ensureDaemonRunningIfNeeded()
+            if let win = workbenchWindow {
+                NSApp.activate(ignoringOtherApps: true)
+                if win.isMiniaturized { win.deminiaturize(nil) }
+                win.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    private func ensureDaemonRunningIfNeeded() {
+        if let last = lastDaemonKickstartAt, Date().timeIntervalSince(last) < 10.0 { return }
+        lastDaemonKickstartAt = Date()
+        DispatchQueue.global(qos: .utility).async {
+            let uid = getuid()
+            let domain = "gui/\(uid)"
+            let label = "com.oms.daemon"
+            let plistPath = NSHomeDirectory() + "/Library/LaunchAgents/\(label).plist"
+            guard FileManager.default.fileExists(atPath: plistPath) else { return }
+
+            let kickstart = Process()
+            kickstart.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            kickstart.arguments = ["kickstart", "\(domain)/\(label)"]
+            kickstart.standardOutput = Pipe()
+            kickstart.standardError = Pipe()
+            try? kickstart.run()
+            kickstart.waitUntilExit()
+
+            if kickstart.terminationStatus != 0 {
+                let bootstrap = Process()
+                bootstrap.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                bootstrap.arguments = ["bootstrap", domain, plistPath]
+                bootstrap.standardOutput = Pipe()
+                bootstrap.standardError = Pipe()
+                try? bootstrap.run()
+                bootstrap.waitUntilExit()
+            }
+        }
+    }
+
+    private func cleanupResources() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
         destroyMirrorView()
         destroyWxReaderView()
-        if let token = sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(token) }
+        if let token = sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+            sleepObserver = nil
+        }
+        if let token = reopenObserver {
+            DistributedNotificationCenter.default().removeObserver(token)
+            reopenObserver = nil
+        }
+        if let monitor = workbenchMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            workbenchMouseMonitor = nil
+        }
         closeActiveQLPreview()
         audioPlayer?.stop()
         ipc?.stop()
+    }
+
+    private func cleanupAndExit() {
+        cleanupResources()
         NSApplication.shared.terminate(nil)
         exit(0)
     }
 
-    // MARK: - Standard macOS Main Menu (Enables ⌘C/⌘V/⌘X/⌘A/⌘Z/⌘W/⌘R in WKWebView & AppKit)
+    // MARK: - Standard macOS Main Menu (Enables ⌘C/⌘V/⌘X/⌘A/⌘Z/⌘W/⌘R/⌘Q/⌘,/⌘1..6 in WKWebView & AppKit)
 
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
         // App menu
         let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu(title: "青简·咫尺")
-        appMenu.addItem(withTitle: "隐藏 青简·咫尺", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let appMenu = NSMenu(title: "青简")
+        appMenu.addItem(withTitle: "关于 青简", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        let prefsItem = NSMenuItem(title: "设置…", action: #selector(openWorkbenchSettingsFromMenu), keyEquivalent: ",")
+        prefsItem.target = self
+        appMenu.addItem(prefsItem)
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "隐藏 青简", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthersItem = NSMenuItem(title: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(hideOthersItem)
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "退出 青简", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -742,12 +871,26 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        // View menu
+        // View & Quick Navigation menu
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "显示")
         let reloadItem = NSMenuItem(title: "刷新当前页", action: #selector(reloadWorkbenchFromMenu), keyEquivalent: "r")
         reloadItem.target = self
         viewMenu.addItem(reloadItem)
+        viewMenu.addItem(NSMenuItem.separator())
+        let navShortcuts: [(String, Selector, String)] = [
+            ("总览工作台", #selector(openWorkbenchOverviewFromMenu), "1"),
+            ("收件箱", #selector(openWorkbenchInboxFromMenu), "2"),
+            ("智能体与任务", #selector(openWorkbenchAgentsFromMenu), "3"),
+            ("日历记事", #selector(openWorkbenchCalendarFromMenu), "4"),
+            ("密码本", #selector(openWorkbenchSecretsFromMenu), "5"),
+            ("记忆与知识台", #selector(openWorkbenchKnowledgeFromMenu), "6"),
+        ]
+        for (title, sel, key) in navShortcuts {
+            let item = NSMenuItem(title: title, action: sel, keyEquivalent: key)
+            item.target = self
+            viewMenu.addItem(item)
+        }
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
@@ -756,6 +899,8 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         let windowMenu = NSMenu(title: "窗口")
         windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(NSMenuItem.separator())
+        windowMenu.addItem(withTitle: "前置全部窗口", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
 
@@ -767,7 +912,11 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         web.evaluateJavaScript("window.omsRefreshCurrent ? window.omsRefreshCurrent() : location.reload()", completionHandler: nil)
     }
 
-    // MARK: - Menu Bar Icon
+    @objc private func quitApplicationFromMenu() {
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Menu Bar Icon & Dock Badge
 
     private func setupMenuBarStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -778,7 +927,16 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         updateStatusBarAppearance()
     }
 
+    private func updateDockBadge() {
+        if unreadItemIds.isEmpty {
+            NSApp.dockTile.badgeLabel = nil
+        } else {
+            NSApp.dockTile.badgeLabel = unreadItemIds.count > 99 ? "99+" : "\(unreadItemIds.count)"
+        }
+    }
+
     private func updateStatusBarAppearance() {
+        updateDockBadge()
         guard let btn = statusItem?.button else { return }
         if let sym = NSImage(systemSymbolName: "iphone.radiowaves.left.and.right", accessibilityDescription: "青简·咫尺") {
             sym.isTemplate = true
@@ -816,7 +974,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
-    private func showStatusContextMenu() {
+    private func buildNavigationMenu(includeMoreTools: Bool, includeQuitItem: Bool) -> NSMenu {
         let menu = NSMenu()
         let tier = statusSnapshot.activeTier ?? "DISCONNECTED"
         let tierDesc = tier == "DISCONNECTED" ? "⚪ 手机当前未连接" : "🟢 手机已连 (\(tier))"
@@ -849,7 +1007,7 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         menu.addItem(agentEntry)
         menu.addItem(NSMenuItem.separator())
 
-        let wbOverview = NSMenuItem(title: "🖥️ 打开 OMS 工作台", action: #selector(openWorkbenchOverviewFromMenu), keyEquivalent: "")
+        let wbOverview = NSMenuItem(title: "🖥️ 打开青简工作台", action: #selector(openWorkbenchOverviewFromMenu), keyEquivalent: "")
         wbOverview.target = self
         menu.addItem(wbOverview)
 
@@ -900,19 +1058,33 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         markAllItem.target = self
         menu.addItem(markAllItem)
 
-        let moreItem = NSMenuItem(title: "更多工具", action: nil, keyEquivalent: "")
-        let moreSubmenu = NSMenu()
-        let quickHudItem = NSMenuItem(title: "⚡ 轻量悬浮收件箱（旧版）…", action: #selector(openDetailFromMenu), keyEquivalent: "")
-        quickHudItem.target = self
-        moreSubmenu.addItem(quickHudItem)
-        if let dir = statusSnapshot.inboxDir, !dir.isEmpty {
-            let finderItem = NSMenuItem(title: "📂 在 Finder 中打开 Inbox 文件夹", action: #selector(openInboxFolderInFinder), keyEquivalent: "")
-            finderItem.target = self
-            moreSubmenu.addItem(finderItem)
+        if includeMoreTools {
+            let moreItem = NSMenuItem(title: "更多工具", action: nil, keyEquivalent: "")
+            let moreSubmenu = NSMenu()
+            let quickHudItem = NSMenuItem(title: "⚡ 轻量悬浮收件箱（旧版）…", action: #selector(openDetailFromMenu), keyEquivalent: "")
+            quickHudItem.target = self
+            moreSubmenu.addItem(quickHudItem)
+            if let dir = statusSnapshot.inboxDir, !dir.isEmpty {
+                let finderItem = NSMenuItem(title: "📂 在 Finder 中打开 Inbox 文件夹", action: #selector(openInboxFolderInFinder), keyEquivalent: "")
+                finderItem.target = self
+                moreSubmenu.addItem(finderItem)
+            }
+            moreItem.submenu = moreSubmenu
+            menu.addItem(moreItem)
         }
-        moreItem.submenu = moreSubmenu
-        menu.addItem(moreItem)
 
+        if includeQuitItem {
+            menu.addItem(NSMenuItem.separator())
+            let quitItem = NSMenuItem(title: "退出青简界面（后台服务保持运行）", action: #selector(quitApplicationFromMenu), keyEquivalent: "q")
+            quitItem.target = self
+            menu.addItem(quitItem)
+        }
+
+        return menu
+    }
+
+    private func showStatusContextMenu() {
+        let menu = buildNavigationMenu(includeMoreTools: true, includeQuitItem: true)
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
@@ -960,13 +1132,28 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func handleEnvelope(_ env: HudIncomingEnvelope) {
         if let st = env.status {
-            let changed = statusSnapshot.mirrorUrl != st.mirrorUrl
+            let mirrorChanged = statusSnapshot.mirrorUrl != st.mirrorUrl
+            let dashboardChanged = statusSnapshot.dashboardUrl != st.dashboardUrl
             statusSnapshot = st
-            if changed {
+            if mirrorChanged {
                 destroyMirrorView()
                 if selectedDetailTab == 1 && detailPanel?.isVisible == true { loadMirrorView() }
             }
             updateStatusBarAppearance()
+            if pendingOpenWorkbenchOnSync, validatedDashboardURL() != nil {
+                pendingOpenWorkbenchOnSync = false
+                openWorkbenchWindow()
+            } else if didDisconnectAfterConnect, validatedDashboardURL() != nil {
+                didDisconnectAfterConnect = false
+                if workbenchWindow?.isVisible == true {
+                    if dashboardChanged {
+                        workbenchLoadedBaseURL = nil
+                        openWorkbenchWindow()
+                    } else {
+                        reloadWorkbenchFromMenu()
+                    }
+                }
+            }
         }
         switch env.type {
         case "sync_items":
@@ -2064,6 +2251,23 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "omsWindowDrag" {
+            guard message.webView === workbenchWebView, message.frameInfo.isMainFrame,
+                  let win = workbenchWindow,
+                  let ev = lastWorkbenchMouseDownEvent,
+                  let ts = lastWorkbenchMouseDownAt,
+                  Date().timeIntervalSince(ts) < 0.4,
+                  ev.window === win,
+                  (NSEvent.pressedMouseButtons & 1) != 0 else { return }
+            win.performDrag(with: ev)
+            return
+        }
+        if message.name == "omsWindowZoom" {
+            guard message.webView === workbenchWebView, message.frameInfo.isMainFrame,
+                  let win = workbenchWindow else { return }
+            win.performZoom(nil)
+            return
+        }
         if message.name == "omsReadItem" {
             guard message.webView === workbenchWebView, message.frameInfo.isMainFrame,
                   workbenchWindow?.isVisible == true, workbenchWindow?.isMiniaturized == false,
@@ -2347,6 +2551,14 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         return c.url
     }
 
+    func isNativeWorkbenchTitlebarDragPoint(_ pointInWindow: NSPoint, windowSize: NSSize) -> Bool {
+        let yFromTop = windowSize.height - pointInWindow.y
+        guard yFromTop >= 0, pointInWindow.x >= 78 else { return false }
+        let inSidebarTitleStrip = pointInWindow.x < 224 && yFromTop <= 36
+        let inTopEdgeStrip = yFromTop <= 10
+        return inSidebarTitleStrip || inTopEdgeStrip
+    }
+
     private func buildWorkbenchWindow() {
         if workbenchWindow != nil { return }
         let frame = NSRect(x: 0, y: 0, width: 1180, height: 780)
@@ -2367,12 +2579,33 @@ final class OmsMacHudAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         let config = WKWebViewConfiguration()
         config.userContentController.add(WeakScriptMessageHandler(self), name: "omsReadItem")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "omsWindowDrag")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "omsWindowZoom")
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(web)
+
+        if workbenchMouseMonitor == nil {
+            workbenchMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self = self, let wbWin = self.workbenchWindow, event.window === wbWin else {
+                    return event
+                }
+                self.lastWorkbenchMouseDownEvent = event
+                self.lastWorkbenchMouseDownAt = Date()
+                if self.isNativeWorkbenchTitlebarDragPoint(event.locationInWindow, windowSize: wbWin.frame.size) {
+                    if event.clickCount == 2 {
+                        wbWin.performZoom(nil)
+                    } else {
+                        wbWin.performDrag(with: event)
+                    }
+                    return nil
+                }
+                return event
+            }
+        }
 
         let banner = NSTextField(labelWithString: "")
         banner.isHidden = true
@@ -3315,25 +3548,63 @@ final class FlippedContainerView: NSView {
 // MARK: - Entry Point
 
 var parsedSocketPath = ""
+var launchInBackground = false
+var useAccessoryPolicy = false
+var watchParentProcess = false
 let args = CommandLine.arguments
 var idx = 1
 while idx < args.count {
-    if args[idx] == "--socket" && idx + 1 < args.count {
+    let arg = args[idx]
+    if arg == "--socket" && idx + 1 < args.count {
         parsedSocketPath = args[idx + 1]
         idx += 2
+    } else if arg == "--background" {
+        launchInBackground = true
+        idx += 1
+    } else if arg == "--accessory" {
+        useAccessoryPolicy = true
+        idx += 1
+    } else if arg == "--watch-parent" {
+        watchParentProcess = true
+        idx += 1
     } else {
+        // Ignore LaunchServices flags like -psn_0_...
         idx += 1
     }
 }
 
 if parsedSocketPath.isEmpty {
-    fputs("Usage: oms-mac-hud --socket <unix_socket_path>\n", stderr)
-    exit(2)
+    let omsHome = ProcessInfo.processInfo.environment["OMS_HOME"] ?? (NSHomeDirectory() + "/.one_more_step")
+    parsedSocketPath = (omsHome as NSString).appendingPathComponent("run/hud.sock")
+}
+
+// Single-instance enforcement for the .app bundle (Dock / Spotlight / `open -a 青简`)
+if let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty {
+    let peers = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).filter {
+        $0.processIdentifier != getpid()
+    }
+    if let existing = peers.first {
+        if !launchInBackground {
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name("com.oms.desktop.reopen"),
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            existing.activate()
+        }
+        exit(0)
+    }
 }
 
 let parentPid = getppid()
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let delegate = OmsMacHudAppDelegate(socketPath: parsedSocketPath, parentPid: parentPid)
+app.setActivationPolicy(useAccessoryPolicy ? .accessory : .regular)
+let delegate = OmsMacHudAppDelegate(
+    socketPath: parsedSocketPath,
+    parentPid: parentPid,
+    launchInBackground: launchInBackground,
+    watchParentProcess: watchParentProcess
+)
 app.delegate = delegate
 app.run()

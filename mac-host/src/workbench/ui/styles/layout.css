@@ -26,6 +26,14 @@ body.embed-hud .sidebar-drag-spacer {
   height: 24px;
 }
 
+body.embed-hud .topbar,
+body.embed-hud .brand-header,
+body.embed-hud .sidebar-drag-spacer {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
 .brand-header {
   display: flex;
   align-items: center;

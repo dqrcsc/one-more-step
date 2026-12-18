@@ -550,12 +550,34 @@ window.addEventListener("hashchange", () => {
   renderCurrentRoute();
 });
 
+function setupNativeWindowDrag() {
+  const dragBridge = window.webkit?.messageHandlers?.omsWindowDrag;
+  const zoomBridge = window.webkit?.messageHandlers?.omsWindowZoom;
+  if (!dragBridge) return;
+  document.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    if (!target.closest(".topbar, .sidebar-drag-spacer, .brand-header")) return;
+    if (target.closest("button, a, input, select, textarea, label, [data-action], [contenteditable='true'], .drawer, .modal-backdrop")) {
+      return;
+    }
+    e.preventDefault();
+    if (e.detail === 2) {
+      zoomBridge?.postMessage("toggle");
+    } else if (e.detail === 1) {
+      dragBridge.postMessage("start");
+    }
+  });
+}
+
 // Boot
 try {
   const savedTheme = localStorage.getItem("oms_workbench_theme");
   if (savedTheme === "light" || savedTheme === "dark") applyTheme(savedTheme);
 } catch {}
 
+setupNativeWindowDrag();
 const init = parseInitialRoute();
 currentRoute = init.route;
 currentParams = init.params;

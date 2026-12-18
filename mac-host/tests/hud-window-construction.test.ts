@@ -14,9 +14,26 @@ extension OmsMacHudAppDelegate {
     func verifyWindowConstruction() {
         setupMainMenu()
         let editKeys = Set((NSApp.mainMenu?.items.flatMap { $0.submenu?.items ?? [] } ?? []).map { $0.keyEquivalent })
-        for requiredKey in ["c", "v", "x", "a", "z", "w", "r"] {
+        for requiredKey in ["c", "v", "x", "a", "z", "w", "r", "q", ",", "h", "1", "2", "3", "4", "5", "6"] {
             precondition(editKeys.contains(requiredKey), "Missing macOS menu shortcut Cmd+\(requiredKey)")
         }
+        guard let dockMenu = applicationDockMenu(NSApp) else { fatalError("Missing Dock menu") }
+        let dockActions = Set(dockMenu.items.compactMap { $0.action })
+        precondition(dockActions.contains(#selector(openWorkbenchOverviewFromMenu)), "Missing workbench entry in Dock menu")
+        precondition(dockActions.contains(#selector(openWorkbenchCalendarFromMenu)), "Missing calendar entry in Dock menu")
+        precondition(dockActions.contains(#selector(openWorkbenchSecretsFromMenu)), "Missing secrets entry in Dock menu")
+        precondition(dockActions.contains(#selector(openWorkbenchInboxFromMenu)), "Missing inbox entry in Dock menu")
+        precondition(!dockActions.contains(#selector(quitApplicationFromMenu)), "Dock menu should rely on native macOS Quit item")
+        unreadItemIds = ["u1", "u2"]
+        updateDockBadge()
+        precondition(NSApp.dockTile.badgeLabel == "2", "Dock badge did not reflect unread count")
+        unreadItemIds = Set((0..<120).map { "u-\($0)" })
+        updateDockBadge()
+        precondition(NSApp.dockTile.badgeLabel == "99+", "Dock badge did not cap at 99+")
+        unreadItemIds.removeAll()
+        updateDockBadge()
+        precondition(NSApp.dockTile.badgeLabel == nil || NSApp.dockTile.badgeLabel == "", "Dock badge did not clear")
+        precondition(applicationShouldHandleReopen(NSApp, hasVisibleWindows: false) == true)
         buildDetailPanelWindow()
         guard let panel = detailPanel else { fatalError("No detail panel") }
         precondition(panel.canBecomeKey && panel.canBecomeMain)
@@ -42,6 +59,11 @@ extension OmsMacHudAppDelegate {
         guard let wbWin = workbenchWindow else { fatalError("No workbench window") }
         precondition(wbWin.titlebarAppearsTransparent && wbWin.minSize.width == 920 && wbWin.minSize.height == 620)
         precondition(windowShouldClose(wbWin) == false)
+        let wbSize = NSSize(width: 1180, height: 780)
+        precondition(!isNativeWorkbenchTitlebarDragPoint(NSPoint(x: 24, y: 762), windowSize: wbSize), "Traffic lights must not be intercepted")
+        precondition(isNativeWorkbenchTitlebarDragPoint(NSPoint(x: 140, y: 762), windowSize: wbSize), "Sidebar titlebar strip must be draggable")
+        precondition(isNativeWorkbenchTitlebarDragPoint(NSPoint(x: 600, y: 774), windowSize: wbSize), "Top window edge strip must be draggable")
+        precondition(!isNativeWorkbenchTitlebarDragPoint(NSPoint(x: 1100, y: 752), windowSize: wbSize), "Topbar right buttons must remain clickable")
         statusSnapshot.dashboardUrl = nil
         selectDetailTab(0)
         precondition(inboxContent?.isHidden == false)

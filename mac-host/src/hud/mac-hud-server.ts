@@ -1,13 +1,32 @@
 import net from "node:net";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
-import { spawn, ChildProcess } from "node:child_process";
+import { spawn, spawnSync, ChildProcess } from "node:child_process";
 import { StoredInboxItem } from "../inbox/inbox-manager.js";
+
+export const MAC_DESKTOP_APP_NAME = "青简.app";
+export const MAC_DESKTOP_BUNDLE_ID = "com.oms.desktop";
+
+export function resolveMacDesktopAppBundlePath(macHostRoot?: string): string | undefined {
+  const candidates = [
+    path.join("/Applications", MAC_DESKTOP_APP_NAME),
+    path.join(os.homedir(), "Applications", MAC_DESKTOP_APP_NAME),
+    ...(macHostRoot ? [path.join(macHostRoot, "dist", MAC_DESKTOP_APP_NAME)] : []),
+  ];
+  for (const appPath of candidates) {
+    if (fs.existsSync(path.join(appPath, "Contents", "MacOS", "oms-mac-hud"))) {
+      return appPath;
+    }
+  }
+  return undefined;
+}
 
 export interface MacHudServerOptions {
   socketPath: string;
   binaryPath?: string;
+  appBundlePath?: string;
   autoSpawnBinary?: boolean;
 }
 
@@ -47,6 +66,7 @@ export class MacHudServer extends EventEmitter {
   private activeClient: net.Socket | null = null;
   private childProc: ChildProcess | null = null;
   private respawnTimer: ReturnType<typeof setTimeout> | null = null;
+  private appLaunchTimer: ReturnType<typeof setTimeout> | null = null;
   private respawnAttempt = 0;
   private stopped = false;
   private readonly opts: MacHudServerOptions;
@@ -114,19 +134,58 @@ export class MacHudServer extends EventEmitter {
 
     if (
       this.opts.autoSpawnBinary !== false &&
-      this.opts.binaryPath &&
-      fs.existsSync(this.opts.binaryPath) &&
       process.platform === "darwin" &&
       process.env.OMS_DISABLE_OSASCRIPT !== "1"
     ) {
-      this.spawnBinary(this.opts.binaryPath);
+      const appBundle = this.opts.appBundlePath;
+      if (appBundle && fs.existsSync(path.join(appBundle, "Contents", "MacOS", "oms-mac-hud"))) {
+        this.scheduleDesktopAppLaunch(appBundle);
+      } else if (this.opts.binaryPath && fs.existsSync(this.opts.binaryPath)) {
+        this.spawnBinary(this.opts.binaryPath);
+      }
     }
+  }
+
+  private isDesktopAppRunning(): boolean {
+    try {
+      const check = spawnSync("pgrep", ["-f", `${MAC_DESKTOP_APP_NAME}/Contents/MacOS/oms-mac-hud`], {
+        stdio: "ignore",
+        timeout: 1500,
+      });
+      return check.status === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private scheduleDesktopAppLaunch(appBundlePath: string): void {
+    if (this.stopped) return;
+    if (this.appLaunchTimer) clearTimeout(this.appLaunchTimer);
+    // Give an already-running 青简.app a brief moment to reconnect after daemon restart
+    // so we never invoke `open -a` redundantly or steal focus.
+    this.appLaunchTimer = setTimeout(() => {
+      this.appLaunchTimer = null;
+      if (this.stopped || this.isConnected() || this.isDesktopAppRunning()) return;
+      try {
+        const launcher = spawn(
+          "open",
+          ["-g", "-a", appBundlePath, "--args", "--socket", this.opts.socketPath, "--background"],
+          {
+            stdio: "ignore",
+            detached: true,
+          }
+        );
+        launcher.on("error", () => {});
+        launcher.unref();
+      } catch {}
+    }, 650);
+    (this.appLaunchTimer as any).unref?.();
   }
 
   private spawnBinary(binPath: string): void {
     if (this.stopped || this.childProc) return;
     try {
-      const proc = spawn(binPath, ["--socket", this.opts.socketPath], {
+      const proc = spawn(binPath, ["--socket", this.opts.socketPath, "--background", "--watch-parent"], {
         stdio: ["ignore", "ignore", "ignore"],
       });
       this.childProc = proc;
@@ -236,6 +295,10 @@ export class MacHudServer extends EventEmitter {
 
   public async stop(): Promise<void> {
     this.stopped = true;
+    if (this.appLaunchTimer) {
+      clearTimeout(this.appLaunchTimer);
+      this.appLaunchTimer = null;
+    }
     if (this.respawnTimer) {
       clearTimeout(this.respawnTimer);
       this.respawnTimer = null;
