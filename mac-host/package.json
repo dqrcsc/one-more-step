@@ -1,6 +1,6 @@
 {
   "name": "@oms/mac-host",
-  "version": "4.8.1",
+  "version": "4.9.0",
   "type": "module",
   "bin": {
     "oms": "./src/cli/index.ts",

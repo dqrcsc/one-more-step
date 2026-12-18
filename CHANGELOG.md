@@ -1,5 +1,23 @@
 # Changelog · 更新日志
 
+## 4.9.0 - 2026-12-18 · Mac 端升级原生 Dock + 菜单栏双驻留应用「青简.app」与原生窗口拖拽
+
+### 新功能
+- **正式 macOS 原生应用包 `/Applications/青简.app`（`build-mac-app.ts` / `render-icon.swift`）**：
+  - 基于青简·咫尺双竹简矢量视觉，按 macOS HIG 圆角超椭圆规范渲染 1024×1024 高清图标并生成全尺寸 `AppIcon.icns`。
+  - 新增 `bun run build:app` / `bun run install:app`（并集成至 `bun run setup`），自动编译原生 Swift 壳、生成 `Info.plist`（`CFBundleIdentifier = com.oms.desktop`、`LSUIElement = false`、中英文 Spotlight 检索关键词 `青简 / OneMoreStep / OMS`）、执行 ad-hoc 签名并注册 LaunchServices。
+- **Dock + 菜单栏双驻留交互与单实例管理（`main.swift`）**：
+  - 默认以 `.regular` 前台应用运行，支持 `⌘Tab` 切回、Spotlight 启动、点击 Dock 图标唤醒主工作台（`applicationShouldHandleReopen`）；关闭窗口（红叉 / `⌘W`）仅隐藏不退出，`⌘Q` 仅退出界面壳并保持后台 `omsd` 持续同步。
+  - 新增原生 Dock 右键直达菜单（工作台、收件箱、智能体、日历记事、密码本、微信尺素、邮箱、知识台、镜像、设置）与同步未读角标（`dockTile.badgeLabel`，上限 `99+`）；顶栏补齐 `⌘,` 设置、`⌘Q` 退出与 `⌘1~⌘6` 快速切页快捷键。
+  - 增加单实例防多开校验；直接打开 `青简.app` 若检测到 `omsd` 未运行将自动通过 `launchctl` 拉起后台 `com.oms.daemon`。
+- **后台 `omsd` 无感协作（`MacHudServer` / `OmsDaemon`）**：
+  - `omsd` 启动时优先静默拉起 `/Applications/青简.app`（`open -g -a --args --background`），且重启 `omsd` 时不再强杀已运行的 `青简.app`，保持 Dock 图标稳定并在 ~1 秒内自动重连 `hud.sock`。
+
+### 修复
+- **工作台无边框窗口原生拖拽与双击缩放（`main.swift` / `app.js` / `layout.css`）**：
+  - 修复 `.fullSizeContentView` + `titlebarAppearsTransparent` 模式下 `WKWebView` 吞掉标题栏鼠标事件导致窗口无法拖动的问题。
+  - 新增原生 AppKit 标题栏热区与前端 `.topbar` / `.brand-header` 拖拽桥接（`omsWindowDrag` / `omsWindowZoom`），支持全顶栏任意空白/标题区流畅拖拽与双击放大/还原，同时精准避开红黄绿按钮与右侧操作按钮。
+
 ## 4.8.1 - 2026-12-18 · Mac 工作台原生快捷键修复与大库卡顿根治
 
 ### 修复
