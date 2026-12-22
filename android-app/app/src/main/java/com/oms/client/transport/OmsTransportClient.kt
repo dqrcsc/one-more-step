@@ -4033,6 +4033,42 @@ class OmsTransportClient(
         }
     }
 
+    suspend fun callHostRpcOrThrow(
+        method: String,
+        params: JSONObject,
+        timeoutMs: Long = 20_000L,
+        expectedMacId: String? = null
+    ): JSONObject {
+        val activeSrc = runCatching { activeSource() }.getOrNull()
+            ?: throw IllegalStateException("Mac 当前未连接，请确认链路在线后重试")
+        if (expectedMacId != null && secureLinks[activeSrc]?.config?.macId != expectedMacId) {
+            throw IllegalStateException("目标 Mac 已切换或连接已变更，请重新操作")
+        }
+        val rpcReq = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", "edge_${UUID.randomUUID()}")
+            .put("method", method)
+            .put("params", params)
+        val effectiveTimeout = if (activeSrc.tier == "BT_RFCOMM") maxOf(timeoutMs, 20_000L) else timeoutMs
+        val resp = try {
+            requestHost(rpcReq, activeSrc, effectiveTimeout, expectedMacId)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            val raw = e.message?.trim().orEmpty()
+            val friendly = when {
+                raw.contains("timed out", ignoreCase = true) ->
+                    "Mac 响应超时（${effectiveTimeout / 1000}秒），请稍后刷新查看原会话状态"
+                raw.contains("Connection unavailable", ignoreCase = true) ->
+                    "与 Mac 的通信链路已断开，请确认连接恢复后重试"
+                raw.isNotBlank() -> raw
+                else -> "请求 Mac 失败，请稍后重试"
+            }
+            throw IllegalStateException(friendly, e)
+        }
+        return resp.optJSONObject("result") ?: resp
+    }
+
     suspend fun callHostRpc(
         method: String,
         params: JSONObject,
@@ -4118,7 +4154,13 @@ class OmsTransportClient(
 
     private suspend fun handleSysControlRpc(params: JSONObject, source: FrameSource, sessionStillValid: () -> Boolean): JSONObject {
         val subAction = params.optString("action", "status").lowercase()
-        if (requiresInteractiveScreen(subAction, params.optString("target", "home").lowercase())) {
+        val hasInlineUnlockCreds =
+            params.optString("pattern", "").isNotBlank() || params.optString("pin", "").isNotBlank()
+        val handledByGuardedCallUnlock =
+            subAction in setOf("call_phone", "call", "dial") &&
+                OmsAccessibilityService.instance != null &&
+                hasInlineUnlockCreds
+        if (!handledByGuardedCallUnlock && requiresInteractiveScreen(subAction, params.optString("target", "home").lowercase())) {
             requireInteractiveScreen()
         }
         return when (subAction) {

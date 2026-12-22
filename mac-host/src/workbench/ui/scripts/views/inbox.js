@@ -1,4 +1,16 @@
 import { apiGet, callInboxAction, escapeHtml, formatBytes, formatRelativeTime } from "../api.js";
+import { renderMarkdown } from "../components/markdown.js";
+
+function looksLikeMarkdown(text) {
+  const s = String(text || "");
+  if (!s.trim()) return false;
+  return (
+    /^[ \t]{0,3}(?:#{1,6}[ \t]+|```|~~~|>[ \t]+|[-*+][ \t]+\[[ xX]\][ \t]+)/m.test(s) ||
+    (/\|.+\|\n[ \t]*\|?[ \t]*:?-{1,}:?[ \t]*\|/m.test(s)) ||
+    /\*\*[^*\n]{2,}\*\*/.test(s) ||
+    /\[[^\]\n]+\]\(https?:\/\/[^)\s]+\)/.test(s)
+  );
+}
 
 const state = {
   tag: "all",
@@ -137,7 +149,13 @@ function renderItemCard(item) {
       }
 
       ${item.voiceTranscript && item.voiceTranscript !== item.textContent ? `<div style="white-space:pre-wrap">语音转写 · ${escapeHtml(item.voiceTranscript)}</div>` : ""}
-      ${item.textContent ? `<div style="white-space:pre-wrap;color:var(--text-secondary);font-size:13px;">${escapeHtml(item.textContent)}</div>` : ""}
+      ${
+        item.textContent
+          ? !isOtp && (item.intentTag === "pkb_vault" || item.intentTag === "wechat_context" || looksLikeMarkdown(item.textContent))
+            ? `<div class="md-compact" style="margin-top:4px;">${renderMarkdown(item.textContent)}</div>`
+            : `<div style="white-space:pre-wrap;color:var(--text-secondary);font-size:13px;">${escapeHtml(item.textContent)}</div>`
+          : ""
+      }
 
       ${
         images.length

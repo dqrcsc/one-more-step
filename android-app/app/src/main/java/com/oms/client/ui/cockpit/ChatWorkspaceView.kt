@@ -88,6 +88,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -206,6 +207,7 @@ fun ChatWorkspaceView(
     var fullScreenPreviewPath by remember { mutableStateOf<String?>(null) }
     var highlightedMessageId by remember { mutableStateOf("") }
     var highlightedKeyword by remember { mutableStateOf("") }
+    var isComposerFocused by remember { mutableStateOf(false) }
 
     LaunchedEffect(prefillDraft) {
         if (prefillDraft.isNotBlank()) {
@@ -263,6 +265,7 @@ fun ChatWorkspaceView(
     }
 
     val listState = rememberLazyListState()
+    val visibleItemCount = messages.size + (if (streaming.isStreaming && streaming.threadId == activeThreadId) 1 else 0)
     val isAtBottom by remember {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
@@ -279,25 +282,28 @@ fun ChatWorkspaceView(
             }
         }
     }
-    var autoFollowPinned by remember { mutableStateOf(true) }
+    val autoFollowPinnedState = rememberChatAutoFollowPinned(
+        listState = listState,
+        isAtBottom = isAtBottom,
+        resetKey = activeThreadId
+    )
+    var autoFollowPinned by autoFollowPinnedState
 
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress && !isAtBottom) {
-            autoFollowPinned = false
-        } else if (isAtBottom) {
-            autoFollowPinned = true
+    // Smooth scroll on thread switch / new turn; keeps true bottom visible above keyboard!
+    LaunchedEffect(activeThreadId, messages.size, streaming.isStreaming) {
+        if (autoFollowPinned && searchJumpRequest == null && highlightedMessageId.isEmpty() && visibleItemCount > 0) {
+            scrollLazyListToBottom(listState, visibleItemCount, animate = true)
         }
     }
 
-    // Smooth scroll on new turn; gentle throttled follow during streaming without overriding active search jump!
-    LaunchedEffect(messages.size, streaming.isStreaming) {
-        if (autoFollowPinned && searchJumpRequest == null && highlightedMessageId.isEmpty()) {
-            val count = messages.size + (if (streaming.isStreaming && streaming.threadId == activeThreadId) 1 else 0)
-            if (count > 0) {
-                runCatching { listState.animateScrollToItem(count - 1) }
-            }
-        }
-    }
+    // Keep latest messages sliding upward cleanly when cursor enters composer / virtual keyboard rises.
+    ChatImeAutoScrollEffect(
+        listState = listState,
+        itemCount = visibleItemCount,
+        isComposerFocused = isComposerFocused,
+        autoFollowPinned = autoFollowPinned && searchJumpRequest == null && highlightedMessageId.isEmpty(),
+        enabled = !isWorkbenchHome
+    )
 
     // Exact Message Auto-Scroll & Highlight on FTS Search Hit Selection
     LaunchedEffect(searchJumpRequest?.nonce, activeThreadId, messages) {
@@ -713,8 +719,7 @@ fun ChatWorkspaceView(
                             .omsBounceClick(scaleDown = 0.88f, shape = CircleShape) {
                                 autoFollowPinned = true
                                 scope.launch {
-                                    val total = listState.layoutInfo.totalItemsCount
-                                    if (total > 0) listState.animateScrollToItem(total - 1)
+                                    scrollLazyListToBottom(listState, visibleItemCount, animate = true)
                                 }
                             }
                             .background(palette.composer, CircleShape)
@@ -855,6 +860,9 @@ fun ChatWorkspaceView(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 24.dp)
+                                .onFocusChanged { focusState ->
+                                    isComposerFocused = focusState.isFocused
+                                }
                         )
                     }
                     Spacer(modifier = Modifier.height(6.dp))

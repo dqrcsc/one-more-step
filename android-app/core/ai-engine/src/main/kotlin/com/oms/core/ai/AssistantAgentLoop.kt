@@ -163,6 +163,13 @@ class AssistantAgentLoop(
         "phone_navigate_map" -> "正在发起地图导航…"
         "studio_plan_video" -> "🎬 AI 导演正在拆解多镜头分镜与角色定妆…"
         "studio_plan_song" -> "🎵 AI 制作人正在编排分段歌词与曲风配器…"
+        "chief_schedule_manage" -> "正在同步 Mac 个人定时与盯办计划…"
+        "chief_heartbeat_run" -> "正在执行跨通道主动参谋巡检…"
+        "chief_commitment_action" -> "正在更新个人未闭环承诺状态…"
+        "chief_journal_done" -> "正在同步日历手账闭环状态…"
+        "mac_skill_search" -> "正在按需检索 Mac Skills 与 MCP 能力目录…"
+        "mac_skill_invoke" -> "正在通过 Mac 网关调用目标能力…"
+        "chief_workflow_manage" -> "正在推进 Mac 持久化多步工作流…"
         else -> "正在执行助理工具 $toolName…"
     }
 

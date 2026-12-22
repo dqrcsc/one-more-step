@@ -100,10 +100,10 @@ export async function renderMailView(ctx) {
             <button class="btn btn-sm" data-mail="brief-tts">通勤语音播报</button>
           </div>
         </div>
-        <div class="markdown-body">${renderMarkdown(b.markdown || "")}</div>
+        ${renderMarkdown(b.markdown || "")}
         ${
           b.ttsScript
-            ? `<div style="margin-top:16px;padding:12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-subtle);">
+            ? `<div style="margin-top:16px;padding:12px;border-radius:10px;background:var(--bg-surface-2);border:1px solid var(--border-subtle);">
                  <div class="muted" style="font-size:11.5px;margin-bottom:4px;">🎙️ 语音播报稿</div>
                  <div style="font-size:13px;line-height:1.6;">${escapeHtml(b.ttsScript)}</div>
                </div>`
@@ -194,14 +194,14 @@ export async function renderMailView(ctx) {
           </div>
         </div>
 
-        <div style="padding:12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-subtle);">
+        <div style="padding:12px;border-radius:10px;background:var(--bg-surface-2);border:1px solid var(--border-subtle);">
           <div class="muted" style="font-size:11.5px;margin-bottom:4px;">✨ 助理一句话结论</div>
           <div style="font-size:13.5px;font-weight:600;line-height:1.55;">${escapeHtml(mail.oneLineSummary)}</div>
           ${actionsHtml}
           ${attachmentsHtml}
         </div>
 
-        <div style="padding:12px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-1);">
+        <div style="padding:12px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--bg-surface);">
           <div class="muted" style="font-size:11.5px;margin-bottom:6px;">起草回复（仅存草稿，确认后才外发）</div>
           <div style="display:flex;gap:8px;">
             <input id="mailDraftIntent" class="input" type="text" placeholder="可选：输入回复要点（如：周三上午10点可以，准时参加）" style="flex:1;" />
@@ -209,7 +209,7 @@ export async function renderMailView(ctx) {
           </div>
         </div>
 
-        <div style="padding:14px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--surface-1);white-space:pre-wrap;font-size:13px;line-height:1.65;max-height:420px;overflow:auto;">${escapeHtml(
+        <div style="padding:14px;border-radius:10px;border:1px solid var(--border-subtle);background:var(--bg-surface);white-space:pre-wrap;font-size:13px;line-height:1.65;max-height:420px;overflow:auto;">${escapeHtml(
           detail?.textBody || mail.snippet || "（正在加载正文…）"
         )}</div>
       </div>`;

@@ -60,6 +60,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -1198,7 +1200,7 @@ fun MissionHubWorkspaceView(
     }
     val showAllProjectSessions = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
     var showDispatchSheet by remember(activeMacId) { mutableStateOf(false) }
-    var showAgyHistory by remember(activeMacId) { mutableStateOf(false) }
+    var historyDialogBackend by remember(activeMacId) { mutableStateOf<String?>(null) }
     var showMacDropSheet by remember { mutableStateOf(false) }
     var dispatchInitialPrompt by remember { mutableStateOf("") }
     var dispatchInitialProjectPath by remember(activeMacId) { mutableStateOf("") }
@@ -1532,9 +1534,14 @@ fun MissionHubWorkspaceView(
                     }
                 }
 
-                if (backendFilter == "agy") {
-                    item(key = "agy_history") {
-                        OmsTogglePill("查找全部历史会话 · 跨项目", false, { showAgyHistory = true }, icon = OmsIcons.Clock)
+                if (backendFilter == "agy" || backendFilter == "codex") {
+                    item(key = "agent_history_$backendFilter") {
+                        OmsTogglePill(
+                            "查找全部历史会话 · 跨项目",
+                            false,
+                            { historyDialogBackend = backendFilter },
+                            icon = OmsIcons.Clock
+                        )
                     }
                 }
                 if (filteredSessions.isEmpty()) {
@@ -1597,9 +1604,13 @@ fun MissionHubWorkspaceView(
         }
     }
 
-    if (showAgyHistory) {
-        AgyHistoryDialog(coordinator, onClose = { showAgyHistory = false }) { session ->
-            showAgyHistory = false
+    historyDialogBackend?.let { histBackend ->
+        AgentHistoryDialog(
+            coordinator = coordinator,
+            backend = histBackend,
+            onClose = { historyDialogBackend = null }
+        ) { session ->
+            historyDialogBackend = null
             coordinator.selectAndLoadAgentSession(session)
         }
     }
@@ -2386,12 +2397,43 @@ private fun AgentSessionDetailScreen(
     }
     val groupedItems = remember(steps) { groupAgentTrajectorySteps(steps) }
     val listState = rememberLazyListState()
-
-    LaunchedEffect(session.sessionId, groupedItems.size) {
-        if (groupedItems.isNotEmpty()) {
-            runCatching { listState.scrollToItem(groupedItems.lastIndex) }
+    var isComposerFocused by remember(session.sessionId) { mutableStateOf(false) }
+    val isAtBottom by remember {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val total = layoutInfo.totalItemsCount
+            if (total == 0) true
+            else {
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
+                if (lastVisible == null) true
+                else {
+                    val viewportEnd = layoutInfo.viewportEndOffset
+                    lastVisible.index >= total - 1 &&
+                        (lastVisible.offset + lastVisible.size - viewportEnd) <= 140
+                }
+            }
         }
     }
+    val autoFollowPinnedState = rememberChatAutoFollowPinned(
+        listState = listState,
+        isAtBottom = isAtBottom,
+        resetKey = session.sessionId
+    )
+    var autoFollowPinned by autoFollowPinnedState
+    val lastStepTailLen = steps.lastOrNull()?.detail?.length ?: 0
+
+    LaunchedEffect(session.sessionId, groupedItems.size, lastStepTailLen) {
+        if (groupedItems.isNotEmpty() && autoFollowPinned) {
+            scrollLazyListToBottom(listState, groupedItems.size, animate = false)
+        }
+    }
+
+    ChatImeAutoScrollEffect(
+        listState = listState,
+        itemCount = groupedItems.size,
+        isComposerFocused = isComposerFocused,
+        autoFollowPinned = autoFollowPinned
+    )
 
     Column(modifier = Modifier.fillMaxSize().background(palette.canvas)) {
         // Minimalist Header
@@ -2514,66 +2556,100 @@ private fun AgentSessionDetailScreen(
             }
         } else {
             // Grouped Trajectory Stream (User Bubble + Collapsible Tool Accordion + Editorial Summary)
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                items(
-                    items = groupedItems,
-                    key = {
-                        when (it) {
-                            is TrajectoryDisplayItem.SingleTurn -> "turn_${it.step.stepIndex}_${it.step.timestampMs}"
-                            is TrajectoryDisplayItem.ToolAccordionGroup -> it.groupKey
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(
+                        items = groupedItems,
+                        key = {
+                            when (it) {
+                                is TrajectoryDisplayItem.SingleTurn -> "turn_${it.step.stepIndex}_${it.step.timestampMs}"
+                                is TrajectoryDisplayItem.ToolAccordionGroup -> it.groupKey
+                            }
                         }
-                    }
-                ) { item ->
-                    when (item) {
-                        is TrajectoryDisplayItem.SingleTurn -> {
-                            val st = item.step
-                            when (st.kind) {
-                                "user" -> {
-                                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                                        Box(
+                    ) { item ->
+                        when (item) {
+                            is TrajectoryDisplayItem.SingleTurn -> {
+                                val st = item.step
+                                when (st.kind) {
+                                    "user" -> {
+                                        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .widthIn(max = 306.dp)
+                                                    .clip(RoundedCornerShape(20.dp, 20.dp, 5.dp, 20.dp))
+                                                    .background(palette.userBubble)
+                                                    .padding(horizontal = 15.dp, vertical = 10.dp)
+                                            ) {
+                                                Text(st.detail.ifBlank { st.title }, color = palette.userBubbleText, fontSize = 15.sp, lineHeight = 22.sp)
+                                            }
+                                        }
+                                    }
+                                    "status" -> {
+                                        Row(
                                             modifier = Modifier
-                                                .widthIn(max = 306.dp)
-                                                .clip(RoundedCornerShape(20.dp, 20.dp, 5.dp, 20.dp))
-                                                .background(palette.userBubble)
-                                                .padding(horizontal = 15.dp, vertical = 10.dp)
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(palette.subtleSurface)
+                                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Text(st.detail.ifBlank { st.title }, color = palette.userBubbleText, fontSize = 15.sp, lineHeight = 22.sp)
+                                            Icon(OmsIcons.Sparkles, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
+                                            Text("${st.title} · ${st.detail}", color = palette.textSecondary, fontSize = 12.sp)
                                         }
                                     }
-                                }
-                                "status" -> {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(palette.subtleSurface)
-                                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Icon(OmsIcons.Sparkles, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
-                                        Text("${st.title} · ${st.detail}", color = palette.textSecondary, fontSize = 12.sp)
-                                    }
-                                }
-                                else -> {
-                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        if (st.title.isNotBlank()) {
-                                            Text(st.title, color = palette.textTertiary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                    else -> {
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (st.title.isNotBlank()) {
+                                                Text(st.title, color = palette.textTertiary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                            IncrementalMarkdownView(markdown = st.detail)
                                         }
-                                        IncrementalMarkdownView(markdown = st.detail)
                                     }
                                 }
                             }
-                        }
 
-                        is TrajectoryDisplayItem.ToolAccordionGroup -> {
-                            ToolStepAccordionView(steps = item.steps)
+                            is TrajectoryDisplayItem.ToolAccordionGroup -> {
+                                ToolStepAccordionView(steps = item.steps)
+                            }
                         }
+                    }
+                }
+
+                // Floating Jump-to-Bottom Button when scrolled up in trajectory
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !isAtBottom && groupedItems.isNotEmpty(),
+                    enter = fadeIn(tween(140)),
+                    exit = fadeOut(tween(120)),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 12.dp)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .shadow(elevation = 6.dp, shape = CircleShape, clip = false)
+                            .omsBounceClick(scaleDown = 0.88f, shape = CircleShape) {
+                                autoFollowPinned = true
+                                scope.launch {
+                                    scrollLazyListToBottom(listState, groupedItems.size, animate = true)
+                                }
+                            }
+                            .background(palette.composer, CircleShape)
+                            .border(0.7.dp, palette.strongBorder, CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = OmsIcons.ArrowDown,
+                            contentDescription = "回到最新消息",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(17.dp)
+                        )
                     }
                 }
             }
@@ -2657,7 +2733,11 @@ private fun AgentSessionDetailScreen(
                         textStyle = TextStyle(color = palette.textPrimary, fontSize = 15.sp, lineHeight = 21.sp),
                         cursorBrush = SolidColor(palette.accent),
                         maxLines = 4,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { focusState ->
+                                isComposerFocused = focusState.isFocused
+                            }
                     )
                 }
 
@@ -2673,8 +2753,12 @@ private fun AgentSessionDetailScreen(
                     onClick = {
                         val prompt = followUpText.trim()
                         followUpText = ""
+                        autoFollowPinned = true
                         OmsApplication.instance?.edgeStore?.saveAgentDraft(draftKey, "")
                         onContinuePrompt(prompt)
+                        scope.launch {
+                            scrollLazyListToBottom(listState, groupedItems.size, animate = true)
+                        }
                     }
                 )
             }
@@ -2749,8 +2833,9 @@ private fun ToolStepAccordionView(steps: List<RemoteAgentStepUi>) {
 }
 
 @Composable
-private fun AgyHistoryDialog(
+private fun AgentHistoryDialog(
     coordinator: CockpitRuntimeCoordinator,
+    backend: String = "agy",
     onClose: () -> Unit,
     dispatch: Boolean = false,
     projectOnly: Boolean = false,
@@ -2758,15 +2843,16 @@ private fun AgyHistoryDialog(
     onSelect: (RemoteAgentSessionUi) -> Unit
 ) {
     val palette = OmsTheme.colors
-    var query by remember { mutableStateOf(initialQuery) }
-    var offset by remember(query) { mutableStateOf(0) }
-    var retry by remember { mutableStateOf(0) }
-    var page by remember(query, offset, retry) { mutableStateOf<Pair<List<RemoteAgentSessionUi>, Int>?>(null) }
-    var failure by remember(query, offset, retry) { mutableStateOf<String?>(null) }
-    LaunchedEffect(query, offset, retry) {
+    val normBackend = if (backend == "codex") "codex" else "agy"
+    var query by remember(normBackend) { mutableStateOf(initialQuery) }
+    var offset by remember(normBackend, query) { mutableStateOf(0) }
+    var retry by remember(normBackend) { mutableStateOf(0) }
+    var page by remember(normBackend, query, offset, retry) { mutableStateOf<Pair<List<RemoteAgentSessionUi>, Int>?>(null) }
+    var failure by remember(normBackend, query, offset, retry) { mutableStateOf<String?>(null) }
+    LaunchedEffect(normBackend, query, offset, retry) {
         try {
             if (query.isNotBlank()) delay(300)
-            page = coordinator.loadAgyHistory(query.trim(), offset)
+            page = coordinator.loadAgentHistory(normBackend, query.trim(), offset)
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (e: Exception) {
@@ -2776,7 +2862,7 @@ private fun AgyHistoryDialog(
     Dialog(onDismissRequest = onClose) {
         OmsSurfaceCard(containerColor = palette.composer, modifier = Modifier.fillMaxWidth().heightIn(max = 540.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Antigravity 历史会话", color = palette.textPrimary, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Text("${agentDisplayName(normBackend)} 历史会话", color = palette.textPrimary, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 OmsCircleIconButton(OmsIcons.Close, "关闭", size = 32.dp, iconSize = 16.dp, onClick = onClose)
             }
             BasicTextField(
@@ -2890,9 +2976,14 @@ private fun AgentDispatchSheetContent(
         else sessions.filter { it.workspacePath.trim().trimEnd('/') == norm }
     }
     if (showHistory) {
-        AgyHistoryDialog(
-            coordinator, onClose = { showHistory = false }, dispatch = true,
-            projectOnly = historyProjectOnly, initialQuery = if (historyProjectOnly) projectSearchText else ""
+        val histBackend = if (newBackend == "codex") "codex" else "agy"
+        AgentHistoryDialog(
+            coordinator,
+            backend = histBackend,
+            onClose = { showHistory = false },
+            dispatch = true,
+            projectOnly = historyProjectOnly,
+            initialQuery = if (historyProjectOnly) projectSearchText else ""
         ) { session ->
             selectedWorkspacePath = session.workspacePath
             chosenResumeSession = if (historyProjectOnly) null else session
@@ -2911,7 +3002,7 @@ private fun AgentDispatchSheetContent(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Text("远程派单", color = palette.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            if (newBackend == "agy") {
+            if (newBackend == "agy" || newBackend == "codex") {
                 OmsTogglePill("跨项目查找历史", false, {
                     historyProjectOnly = false
                     showHistory = true
@@ -2994,14 +3085,16 @@ private fun AgentDispatchSheetContent(
                         showSessionDropdown = false
                     }
                 )
-                DropdownMenuItem(
-                    text = { Text("搜索 Antigravity 全部历史会话", color = palette.accent) },
-                    onClick = {
-                        showSessionDropdown = false
-                        historyProjectOnly = false
-                        showHistory = true
-                    }
-                )
+                if (newBackend == "agy" || newBackend == "codex") {
+                    DropdownMenuItem(
+                        text = { Text("搜索 ${agentDisplayName(newBackend)} 全部历史会话", color = palette.accent) },
+                        onClick = {
+                            showSessionDropdown = false
+                            historyProjectOnly = false
+                            showHistory = true
+                        }
+                    )
+                }
                 projectSessions.forEach { sess ->
                     DropdownMenuItem(
                         enabled = sess.canContinue && sess.status != "running",
@@ -3155,7 +3248,7 @@ private fun AgentDispatchSheetContent(
                     )
                 }
                 Spacer(modifier = Modifier.height(10.dp))
-                if (newBackend == "agy") {
+                if (newBackend == "agy" || newBackend == "codex") {
                     OmsTogglePill("从历史会话查找项目", false, {
                         showProjectPickerDialog = false
                         historyProjectOnly = true

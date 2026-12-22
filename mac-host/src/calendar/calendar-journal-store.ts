@@ -161,6 +161,8 @@ export class CalendarJournalStore {
   public listEntries(opts: {
     month?: string;
     date?: string;
+    startDate?: string;
+    endDate?: string;
     category?: string;
     query?: string;
     status?: "all" | "open" | "done";
@@ -177,6 +179,10 @@ export class CalendarJournalStore {
     if (opts.date && DATE_PATTERN.test(opts.date.trim())) {
       where.push("date = $date");
       params.$date = opts.date.trim();
+    } else if (opts.startDate && opts.endDate && DATE_PATTERN.test(opts.startDate.trim()) && DATE_PATTERN.test(opts.endDate.trim())) {
+      where.push("date >= $startDate AND date <= $endDate");
+      params.$startDate = opts.startDate.trim();
+      params.$endDate = opts.endDate.trim();
     } else if (opts.month && MONTH_PATTERN.test(opts.month.trim())) {
       where.push("date LIKE $monthLike");
       params.$monthLike = `${opts.month.trim()}-%`;
@@ -218,9 +224,13 @@ export class CalendarJournalStore {
     return rows.map(rowToEntry);
   }
 
-  public getMonthOverview(month: string): {
+  public getMonthOverview(
+    month: string,
+    opts?: { includeAdjacent?: boolean }
+  ): {
     month: string;
     entries: CalendarJournalEntry[];
+    adjacentEntries?: CalendarJournalEntry[];
     summaryByDate: Record<string, { total: number; done: number; categories: CalendarJournalCategory[] }>;
   } {
     const normMonth = MONTH_PATTERN.test(month.trim()) ? month.trim() : formatLocalDateYmd().slice(0, 7);
@@ -233,7 +243,25 @@ export class CalendarJournalStore {
       if (!slot.categories.includes(e.category)) slot.categories.push(e.category);
       summaryByDate[e.date] = slot;
     }
-    return { month: normMonth, entries, summaryByDate };
+    if (!opts?.includeAdjacent) {
+      return { month: normMonth, entries, summaryByDate };
+    }
+    const [yStr, mStr] = normMonth.split("-");
+    const y = Number(yStr);
+    const m = Number(mStr);
+    const first = new Date(y, m - 1, 1);
+    const startOffset = (first.getDay() + 6) % 7;
+    const gridStart = new Date(y, m - 1, 1 - startOffset);
+    const gridEnd = new Date(y, m - 1, 1 - startOffset + 41);
+    const allGridEntries = this.listEntries({
+      startDate: formatLocalDateYmd(gridStart),
+      endDate: formatLocalDateYmd(gridEnd),
+      order: "asc",
+      limit: 1200,
+    });
+    const monthPrefix = `${normMonth}-`;
+    const adjacentEntries = allGridEntries.filter((e) => !e.date.startsWith(monthPrefix));
+    return { month: normMonth, entries, adjacentEntries, summaryByDate };
   }
 
   public getEntry(id: string): CalendarJournalEntry | undefined {
@@ -329,6 +357,20 @@ export class CalendarJournalStore {
       .query(`UPDATE calendar_entries SET done = $done, updated_at_ms = $updatedAtMs WHERE id = $id`)
       .run({ $id: id, $done: nextDone ? 1 : 0, $updatedAtMs: updatedAtMs });
     return { ...existing, done: nextDone, updatedAtMs };
+  }
+
+  public snoozeEntryToDate(id: string, nextDate: string): CalendarJournalEntry | undefined {
+    const cleanDate = String(nextDate || "").trim();
+    if (!DATE_PATTERN.test(cleanDate)) {
+      throw new Error("顺延日期格式须为 YYYY-MM-DD");
+    }
+    const existing = this.getEntry(id);
+    if (!existing) return undefined;
+    const updatedAtMs = Math.max(Date.now(), existing.updatedAtMs + 1);
+    this.db
+      .query(`UPDATE calendar_entries SET date = $date, done = 0, updated_at_ms = $updatedAtMs WHERE id = $id`)
+      .run({ $id: id, $date: cleanDate, $updatedAtMs: updatedAtMs });
+    return { ...existing, date: cleanDate, done: false, updatedAtMs };
   }
 
   public deleteEntry(id: string): boolean {

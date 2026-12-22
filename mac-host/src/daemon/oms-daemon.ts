@@ -407,6 +407,22 @@ export class OmsDaemon {
             dueHint: c.dueHint,
             source: c.source,
           })),
+        listCommitments: (includeDone = true, nowMs = Date.now()) =>
+          this.secretary.listCommitments(includeDone, nowMs),
+        updateCommitmentStatus: (id, status, opts) =>
+          this.secretary.setCommitmentStatus(id, status, opts),
+        deleteCommitment: (id) => this.secretary.deleteCommitment(id),
+        listCalendarEntries: (opts) => this.calendarJournal.listEntries(opts),
+        toggleCalendarEntryDone: (id, explicitDone) => {
+          const updated = this.calendarJournal.toggleDone(id, explicitDone);
+          if (updated) this.emitWorkbenchEvent("calendar", { id: updated.id, done: updated.done });
+          return updated;
+        },
+        snoozeCalendarEntry: (id, nextDate) => {
+          const updated = this.calendarJournal.snoozeEntryToDate(id, nextDate);
+          if (updated) this.emitWorkbenchEvent("calendar", { id: updated.id, date: updated.date });
+          return updated;
+        },
         searchVaultNotes: (query, limit = 5) => {
           try {
             const keywords = query
@@ -428,6 +444,47 @@ export class OmsDaemon {
             return [];
           }
         },
+        getAgentSessions: () => {
+          try {
+            return this.agentHub.listSessions(24);
+          } catch {
+            return [];
+          }
+        },
+        getAgentProjects: () => {
+          try {
+            const seen = new Map<string, { projectPath?: string; displayName: string; lastActiveAtMs?: number }>();
+            for (const s of this.agentHub.listSessions(48)) {
+              const name = (s.projectDisplayName || (s.workspacePath ? path.basename(s.workspacePath) : "") || "").trim();
+              if (!name) continue;
+              const prev = seen.get(name);
+              if (!prev || s.updatedAtMs > (prev.lastActiveAtMs || 0)) {
+                seen.set(name, {
+                  projectPath: s.workspacePath || prev?.projectPath,
+                  displayName: name,
+                  lastActiveAtMs: s.updatedAtMs,
+                });
+              }
+            }
+            return Array.from(seen.values());
+          } catch {
+            return [];
+          }
+        },
+        getProfileMemories: () =>
+          this.secretary.getProfileEntries().map((e) => ({ text: e.text, dimension: e.dimension })),
+        learnHabitMemory: (text, originDetail) => {
+          try {
+            this.secretary.addOrUpdateMemoryEntry({
+              text,
+              dimension: "habits",
+              source: "behavior",
+              originDetail,
+              confidence: 0.85,
+            });
+          } catch {}
+        },
+        getPhoneStatus: () => this.session.getPhoneStatus(),
         dispatchMacAgent: async ({ prompt, titleHint, backend, workspacePath }) => {
           try {
             const started = this.agentHub.startSession({
@@ -2254,11 +2311,52 @@ export class OmsDaemon {
             this.secretary.dismissNudge(String(p.id || ""));
             reply({ result: { ok: true } });
           } else if (req.method === "memory.center.get") {
-            const snapshot = this.secretary.buildMemoryCenterSnapshot({
-              workingMemoryItems: this.memoryMirror.loadWorkingMemory(),
-              vaultRoot: this.memoryMirror.resolveVaultRoot(),
-            });
-            reply({ result: { ok: true, snapshot } });
+            void this.chief
+              .syncEntityMemoryNow()
+              .catch(() => {})
+              .finally(() => {
+                const snapshot = this.secretary.buildMemoryCenterSnapshot({
+                  workingMemoryItems: this.memoryMirror.loadWorkingMemory(),
+                  vaultRoot: this.memoryMirror.resolveVaultRoot(),
+                });
+                const proactiveCfg = this.chief.proactive.getConfig();
+                snapshot.entities = this.chief.entityMemory.listEntities({ limit: 30 });
+                snapshot.attentionSnapshot = this.chief.attention.getSnapshot(proactiveCfg.dailyNonUrgentBudget);
+                reply({ result: { ok: true, snapshot } });
+              });
+          } else if (req.method === "memory.hybrid_search") {
+            const p = (req.params || {}) as { query?: string; limit?: number };
+            const query = String(p.query || "").trim();
+            const limit = typeof p.limit === "number" ? Math.min(12, Math.max(1, p.limit)) : 6;
+            void this.chief
+              .hybridRecall(query, limit)
+              .then((res) => {
+                const vaultSearch = this.memoryMirror.searchContext(query, limit);
+                reply({
+                  result: {
+                    ok: true,
+                    query,
+                    entityHits: res.entityHits,
+                    vaultHits: vaultSearch.hits,
+                    formattedSummary: res.formattedSummary,
+                  } as unknown as Record<string, unknown>,
+                });
+              })
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Hybrid search failed" } })
+              );
+          } else if (req.method === "memory.entity.upsert_alias") {
+            const p = (req.params || {}) as { entityId?: string; alias?: string };
+            const updated = this.chief.entityMemory.addEntityAlias(String(p.entityId || ""), String(p.alias || ""));
+            reply({ result: { ok: Boolean(updated), entity: updated } as unknown as Record<string, unknown> });
+          } else if (req.method === "memory.entity.merge") {
+            const p = (req.params || {}) as { sourceId?: string; targetId?: string };
+            const merged = this.chief.entityMemory.mergeEntities(String(p.sourceId || ""), String(p.targetId || ""));
+            reply({ result: { ok: Boolean(merged), entity: merged } as unknown as Record<string, unknown> });
+          } else if (req.method === "memory.entity.delete") {
+            const p = (req.params || {}) as { entityId?: string };
+            const deleted = this.chief.entityMemory.deleteEntity(String(p.entityId || ""));
+            reply({ result: { ok: deleted } });
           } else if (req.method === "memory.entry.upsert") {
             const p = (req.params || {}) as {
               id?: string;
@@ -2400,6 +2498,9 @@ export class OmsDaemon {
           } else if (req.method === "agent.agy.history") {
             const p = (req.params || {}) as { query?: string; offset?: number };
             reply({ result: this.agentHub.listAgyHistory(p.query, p.offset) });
+          } else if (req.method === "agent.codex.history") {
+            const p = (req.params || {}) as { query?: string; offset?: number };
+            reply({ result: this.agentHub.listCodexHistory(p.query, p.offset) });
           } else if (req.method === "agent.sessions.list") {
             const p = (req.params || {}) as { limit?: number };
             reply({ result: { sessions: this.agentHub.listSessions(p.limit ?? 96) } });
@@ -2425,6 +2526,7 @@ export class OmsDaemon {
             const p = (req.params || {}) as AgentSessionStartParams;
             const started = this.agentHub.startSession({
               ...p,
+              backend: normalizeAgentBackend(p.backend),
               prompt: this.enrichAgentPromptWithRecentCurated(p.prompt),
             });
             reply({ result: { ok: true, session: started } });
@@ -2432,6 +2534,7 @@ export class OmsDaemon {
             const p = (req.params || {}) as AgentSessionContinueParams;
             const resumed = this.agentHub.continueSession({
               ...p,
+              backend: normalizeAgentBackend(p.backend),
               prompt: this.enrichAgentPromptWithRecentCurated(p.prompt),
             });
             reply({ result: { ok: true, session: resumed } });
@@ -2686,10 +2789,28 @@ export class OmsDaemon {
           } else if (req.method === "chief.proactive.test") {
             const p = (req.params || {}) as Record<string, any>;
             const rawKind = String(p.kind || "drive").toLowerCase();
-            const kind: "mail" | "meeting" | "drive" =
-              rawKind === "mail" || rawKind === "meeting" ? rawKind : "drive";
-            void this.chief.proactive
-              .buildTestCard(kind, Date.now(), true)
+            const kind: "mail" | "meeting" | "drive" | "heartbeat" | "open_loop" | "workflow" =
+              rawKind === "mail" ||
+              rawKind === "meeting" ||
+              rawKind === "heartbeat" ||
+              rawKind === "open_loop" ||
+              rawKind === "workflow"
+                ? rawKind
+                : "drive";
+            const buildPromise =
+              kind === "workflow"
+                ? Promise.resolve(this.chief.buildWorkflowTestCard(Date.now()))
+                : kind === "open_loop"
+                  ? Promise.resolve(this.chief.buildOpenLoopTestCard(Date.now()))
+                  : kind === "heartbeat"
+                    ? this.chief
+                        .runHeartbeatNow({ emitCard: false })
+                        .then(
+                          async (res) =>
+                            res.card || (await this.chief.proactive.buildTestCard("heartbeat", Date.now(), true))
+                        )
+                    : this.chief.proactive.buildTestCard(kind, Date.now(), true);
+            void buildPromise
               .then(async (card) => {
                 let deliveredVia: "direct" | "mailbox" | "none" = "none";
                 if (this.session.getActiveTier() !== "DISCONNECTED") {
@@ -2716,10 +2837,174 @@ export class OmsDaemon {
               .catch((err: any) =>
                 reply({ error: { code: -32000, message: err?.message || "Proactive test failed" } })
               );
+          } else if (req.method === "chief.schedules.list") {
+            const p = (req.params || {}) as Record<string, any>;
+            const items = this.chief.listSchedulesForUi(Boolean(p.includeCompleted));
+            reply({ result: { ok: true, items } as unknown as Record<string, unknown> });
+          } else if (req.method === "chief.schedules.upsert") {
+            const p = (req.params || {}) as Record<string, any>;
+            const id = typeof p.id === "string" ? p.id.trim() : "";
+            const item = id
+              ? this.chief.scheduler.update(id, p as any)
+              : this.chief.scheduler.create(p as any);
+            if (!item) {
+              reply({ error: { code: -32004, message: `Schedule not found: ${id}` } });
+            } else {
+              reply({
+                result: {
+                  ok: true,
+                  item,
+                  items: this.chief.listSchedulesForUi(false),
+                } as unknown as Record<string, unknown>,
+              });
+            }
+          } else if (req.method === "chief.schedules.delete") {
+            const p = (req.params || {}) as Record<string, any>;
+            const id = String(p.id || "").trim();
+            const deleted = this.chief.scheduler.delete(id);
+            reply({
+              result: {
+                ok: deleted,
+                id,
+                items: this.chief.listSchedulesForUi(false),
+              } as unknown as Record<string, unknown>,
+            });
+          } else if (req.method === "chief.schedules.run_now") {
+            const p = (req.params || {}) as Record<string, any>;
+            const id = String(p.id || "").trim();
+            void this.chief.scheduler
+              .runTaskNow(id)
+              .then((res) =>
+                reply({
+                  result: {
+                    ...res,
+                    items: this.chief.listSchedulesForUi(false),
+                  } as unknown as Record<string, unknown>,
+                })
+              )
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Schedule run failed" } })
+              );
+          } else if (req.method === "chief.heartbeat.run") {
+            const p = (req.params || {}) as Record<string, any>;
+            void this.chief
+              .runHeartbeatNow({ emitCard: p.emitCard !== false })
+              .then((res) => reply({ result: { ok: true, ...res } as unknown as Record<string, unknown> }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Heartbeat patrol failed" } })
+              );
+          } else if (req.method === "chief.proactive.feedback") {
+            const p = (req.params || {}) as Record<string, any>;
+            const rawOutcome = String(p.outcome || "").trim().toLowerCase();
+            const outcome: "acted" | "opened" | "dismissed" | "ignored" =
+              rawOutcome === "acted" || rawOutcome === "opened" || rawOutcome === "dismissed" || rawOutcome === "ignored"
+                ? rawOutcome
+                : "acted";
+            const res = this.chief.attention.recordFeedback({
+              cardId: typeof p.cardId === "string" ? p.cardId : undefined,
+              kind: typeof p.kind === "string" ? p.kind : undefined,
+              title: typeof p.title === "string" ? p.title : undefined,
+              meetingPattern: typeof p.meetingPattern === "string" ? p.meetingPattern : undefined,
+              outcome,
+            });
+            const cfg = this.chief.proactive.getConfig();
+            reply({
+              result: {
+                ok: true,
+                ...res,
+                attentionSnapshot: this.chief.attention.getSnapshot(cfg.dailyNonUrgentBudget),
+              } as unknown as Record<string, unknown>,
+            });
+          } else if (req.method === "chief.attention.status") {
+            const cfg = this.chief.proactive.getConfig();
+            reply({
+              result: {
+                ok: true,
+                attentionSnapshot: this.chief.attention.getSnapshot(cfg.dailyNonUrgentBudget),
+              } as unknown as Record<string, unknown>,
+            });
+          } else if (req.method === "chief.attention.unmute") {
+            const p = (req.params || {}) as Record<string, any>;
+            let changed = false;
+            if (typeof p.meetingPattern === "string" && p.meetingPattern.trim()) {
+              changed = this.chief.attention.unmuteMeetingPattern(p.meetingPattern) || changed;
+            }
+            if (typeof p.kind === "string" && p.kind.trim()) {
+              changed = this.chief.attention.unthrottleKind(p.kind) || changed;
+            }
+            const cfg = this.chief.proactive.getConfig();
+            reply({
+              result: {
+                ok: true,
+                changed,
+                attentionSnapshot: this.chief.attention.getSnapshot(cfg.dailyNonUrgentBudget),
+              } as unknown as Record<string, unknown>,
+            });
+          } else if (req.method === "chief.tools.search") {
+            const p = (req.params || {}) as Record<string, any>;
+            const tools = this.chief.gateway.search(String(p.query || ""), Number(p.limit) || 5);
+            reply({ result: { ok: true, tools } as unknown as Record<string, unknown> });
+          } else if (req.method === "chief.tools.invoke") {
+            const p = (req.params || {}) as Record<string, any>;
+            void this.chief.gateway
+              .invoke(
+                String(p.toolId || p.name || ""),
+                p.args && typeof p.args === "object" ? p.args : {},
+                { confirmed: p.confirmed === true }
+              )
+              .then((res) => reply({ result: res as unknown as Record<string, unknown> }))
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Gateway tool invoke failed" } })
+              );
+          } else if (req.method === "chief.workflow.list") {
+            const p = (req.params || {}) as Record<string, any>;
+            const limit = typeof p.limit === "number" ? p.limit : 15;
+            reply({
+              result: {
+                ok: true,
+                workflows: this.chief.workflows.listWorkflows(limit),
+                routines: this.chief.workflows.listRoutines(limit),
+              } as unknown as Record<string, unknown>,
+            });
+          } else if (req.method === "chief.workflow.create") {
+            const p = (req.params || {}) as Record<string, any>;
+            void this.chief
+              .executeTool("chief_workflow_manage", { ...p, action: "create" })
+              .then((res) =>
+                reply({
+                  result: {
+                    ...res,
+                    workflows: this.chief.workflows.listWorkflows(15),
+                    routines: this.chief.workflows.listRoutines(15),
+                  } as unknown as Record<string, unknown>,
+                })
+              )
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Workflow create failed" } })
+              );
+          } else if (req.method === "chief.workflow.action") {
+            const p = (req.params || {}) as Record<string, any>;
+            void this.chief
+              .executeTool("chief_workflow_manage", p)
+              .then((res) =>
+                reply({
+                  result: {
+                    ...res,
+                    workflows: this.chief.workflows.listWorkflows(15),
+                    routines: this.chief.workflows.listRoutines(15),
+                  } as unknown as Record<string, unknown>,
+                })
+              )
+              .catch((err: any) =>
+                reply({ error: { code: -32000, message: err?.message || "Workflow action failed" } })
+              );
           } else {
             reply({ result: { ack: true } });
           }
         } catch (err: any) {
+          if (req.method.startsWith("agent.")) {
+            console.error(`[omsd][agent-rpc] ${req.method} failed:`, err?.message || err);
+          }
           reply({
             error: {
               code: typeof err?.code === "number" ? err.code : -32000,
@@ -4055,6 +4340,133 @@ export class OmsDaemon {
     );
   }
 
+  private static isPhoneLockedError(err: unknown): boolean {
+    const msg = String((err as any)?.message || err || "");
+    return msg.includes("PHONE_LOCKED");
+  }
+
+  private formatUnlockFailureReason(res: any): string {
+    if (res && typeof res === "object") {
+      if (typeof res.error === "string" && res.error.trim()) return res.error.trim();
+      const hasCreds = Boolean(this.config?.unlockPattern || this.config?.unlockPin);
+      if (res.method === "swipe_bouncer" && !hasCreds) {
+        return "手机已点亮但尚未配置远程解锁图案或 PIN（可在「设置与诊断 → 手机辅助」中配置）";
+      }
+      if (res.method === "pin") {
+        return "已尝试 PIN 解锁但手机仍处于锁屏状态，请检查设置的解锁 PIN";
+      }
+      if (typeof res.hint === "string" && res.hint.trim()) return res.hint.trim();
+    }
+    return "手机自动亮屏解锁未完成，请核对解锁方式或手动解锁后重试";
+  }
+
+  private async performAutoUnlockOnce(
+    callPhone: (<R = any>(method: string, params: Record<string, any>, timeoutMs?: number) => Promise<R>) & {
+      assertCurrent?: () => void;
+    },
+    opts?: { pattern?: string; pin?: string; bounds?: string; deadlineMs?: number; stopEpoch?: number }
+  ): Promise<any> {
+    const deadlineMs = boundedControlDeadline(opts?.deadlineMs, 25000);
+    const stopEpoch = opts?.stopEpoch ?? (this.phoneEmergencyStopEpoch ?? 0);
+    callPhone.assertCurrent?.();
+    if ((this.phoneEmergencyStopEpoch ?? 0) !== stopEpoch) {
+      throw new Error("ERR_USER_INTERRUPTED: Phone emergency stop");
+    }
+    const rawPattern = typeof opts?.pattern === "string" && opts.pattern.trim() ? opts.pattern.trim() : undefined;
+    const rawPin = typeof opts?.pin === "string" && opts.pin.trim() ? opts.pin.trim() : undefined;
+    const rawBounds = typeof opts?.bounds === "string" && opts.bounds.trim() ? opts.bounds.trim() : undefined;
+    const unlockRes = await callPhone<any>(
+      "sys.control",
+      {
+        action: "unlock_screen",
+        pattern: rawPattern || this.config?.unlockPattern || "",
+        pin: rawPin || this.config?.unlockPin || "",
+        bounds: rawBounds || this.config?.unlockBounds || "175,1516,1045,2386",
+        deadlineMs,
+      },
+      Math.max(1, Math.min(25000, deadlineMs - Date.now()))
+    );
+    if (unlockRes?.status) this.session?.setPhoneStatus?.(unlockRes.status);
+    callPhone.assertCurrent?.();
+    if ((this.phoneEmergencyStopEpoch ?? 0) !== stopEpoch) {
+      throw new Error("ERR_USER_INTERRUPTED: Phone emergency stop");
+    }
+    if (
+      !unlockRes ||
+      typeof unlockRes !== "object" ||
+      unlockRes.ok === false ||
+      unlockRes.unlocked !== true ||
+      unlockRes.screenLocked === true ||
+      unlockRes.screenInteractive === false
+    ) {
+      throw new Error(`ERR_UNLOCK_FAILED: ${this.formatUnlockFailureReason(unlockRes)}`);
+    }
+    return unlockRes;
+  }
+
+  private async callPhoneWithAutoUnlock<T>(
+    fn: (
+      callPhone: (<R = any>(method: string, params: Record<string, any>, timeoutMs?: number) => Promise<R>) & {
+        assertCurrent?: () => void;
+      },
+      remainingTimeoutMs: (capMs: number) => number
+    ) => Promise<T>,
+    opts?: {
+      existingCall?: (<R = any>(method: string, params: Record<string, any>, timeoutMs?: number) => Promise<R>) & {
+        assertCurrent?: () => void;
+      };
+      deadlineMs?: number;
+      maxBudgetMs?: number;
+      pattern?: string;
+      pin?: string;
+      bounds?: string;
+      stopEpoch?: number;
+    }
+  ): Promise<T> {
+    const maxBudgetMs = opts?.maxBudgetMs ?? 25000;
+    const deadlineMs = boundedControlDeadline(opts?.deadlineMs, maxBudgetMs);
+    const stopEpoch = opts?.stopEpoch ?? (this.phoneEmergencyStopEpoch ?? 0);
+    const hasOverriddenCallPhone =
+      Boolean(this.session) &&
+      Object.prototype.hasOwnProperty.call(this.session, "callPhone") &&
+      !Object.prototype.hasOwnProperty.call(this.session, "bindPhoneSession");
+    const callPhone: (<R = any>(method: string, p: Record<string, any>, timeoutMs?: number) => Promise<R>) & {
+      assertCurrent?: () => void;
+    } =
+      opts?.existingCall ??
+      (!hasOverriddenCallPhone && typeof this.session?.bindPhoneSession === "function"
+        ? this.session.bindPhoneSession()
+        : (method, p, timeoutMs) => this.session.callPhone(method, p, timeoutMs));
+    const remaining = (capMs: number): number => Math.max(1, Math.min(capMs, deadlineMs - Date.now()));
+    try {
+      return await fn(callPhone, remaining);
+    } catch (err: any) {
+      if (!OmsDaemon.isPhoneLockedError(err)) throw err;
+      callPhone.assertCurrent?.();
+      if ((this.phoneEmergencyStopEpoch ?? 0) !== stopEpoch) {
+        throw new Error("ERR_USER_INTERRUPTED: Phone emergency stop");
+      }
+      if (Date.now() >= deadlineMs) {
+        throw new Error("ERR_GUI_DEADLINE: Operation deadline expired before auto-unlock");
+      }
+      await this.performAutoUnlockOnce(callPhone, {
+        pattern: opts?.pattern,
+        pin: opts?.pin,
+        bounds: opts?.bounds,
+        deadlineMs,
+        stopEpoch,
+      });
+      callPhone.assertCurrent?.();
+      if ((this.phoneEmergencyStopEpoch ?? 0) !== stopEpoch) {
+        throw new Error("ERR_USER_INTERRUPTED: Phone emergency stop");
+      }
+      if (Date.now() >= deadlineMs) {
+        throw new Error("ERR_GUI_DEADLINE: Operation deadline expired after auto-unlock");
+      }
+      return await fn(callPhone, remaining);
+    }
+  }
+
   /**
    * Handle all 12 MCP Tools & CLI commands over local Unix Socket IPC
    */
@@ -4252,6 +4664,20 @@ export class OmsDaemon {
           typeof params.strictPin === "boolean" ? params.strictPin : undefined
         );
         return { ok: true, policy: saved };
+      }
+
+      case "agent.agy.history": {
+        return this.agentHub.listAgyHistory(
+          typeof params.query === "string" ? params.query : "",
+          typeof params.offset === "number" ? params.offset : 0
+        );
+      }
+
+      case "agent.codex.history": {
+        return this.agentHub.listCodexHistory(
+          typeof params.query === "string" ? params.query : "",
+          typeof params.offset === "number" ? params.offset : 0
+        );
       }
 
       case "agent.session.detail": {
@@ -4788,14 +5214,22 @@ export class OmsDaemon {
       // Tool 5: phone_clipboard_sync
       case "phone_clipboard_sync": {
         if (params.action === "set_phone_clipboard") {
-          return await this.session.callPhone("clipboard.set", {
-            text: params.textToSet ?? "",
-            showToast: true,
-          });
+          return await this.callPhoneWithAutoUnlock(
+            (callPhone, remaining) =>
+              callPhone("clipboard.set", {
+                text: params.textToSet ?? "",
+                showToast: true,
+              }, remaining(15000)),
+            { deadlineMs: params.deadlineMs, maxBudgetMs: 25000 }
+          );
         } else {
-          const clipRes = await this.session.callPhone<Record<string, any>>("clipboard.get", {
-            includeRecentOtp: Boolean(params.includeRecentOtp),
-          });
+          const clipRes = await this.callPhoneWithAutoUnlock<Record<string, any>>(
+            (callPhone, remaining) =>
+              callPhone<Record<string, any>>("clipboard.get", {
+                includeRecentOtp: Boolean(params.includeRecentOtp),
+              }, remaining(15000)),
+            { deadlineMs: params.deadlineMs, maxBudgetMs: 25000 }
+          );
           if (params.includeRecentOtp && !clipRes?.recentOtp) {
             const latestOtp = this.inbox.queryLatest({ tag: "sms_otp", limit: 1 })[0];
             if (
@@ -5008,12 +5442,16 @@ export class OmsDaemon {
         const ips = PhoneSessionManager.getLocalLanIps();
         const meta = this.session.getApkMetadata();
         const lanUrl = `http://${ips[0]}:${this.config.lanPort}/OneMoreStep.apk?t=${Date.now()}`;
-        return await this.session.callPhone("sys.otaUpdate", {
-          ip: ips[0],
-          port: this.config.lanPort,
-          url: lanUrl,
-          githubDownloadUrl: meta.githubDownloadUrl,
-        }, 150000);
+        return await this.callPhoneWithAutoUnlock(
+          (callPhone, remaining) =>
+            callPhone("sys.otaUpdate", {
+              ip: ips[0],
+              port: this.config.lanPort,
+              url: lanUrl,
+              githubDownloadUrl: meta.githubDownloadUrl,
+            }, remaining(150000)),
+          { deadlineMs: params.deadlineMs, maxBudgetMs: 150000 }
+        );
       }
 
       // Real-Time Screen Mirroring Actions
@@ -5046,9 +5484,13 @@ export class OmsDaemon {
           let sha256 = "";
 
           try {
-            const res = await this.session.callPhone<any>("sys.control", {
-              action: "take_screenshot",
-            });
+            const res = await this.callPhoneWithAutoUnlock<any>(
+              (callPhone, remaining) =>
+                callPhone<any>("sys.control", {
+                  action: "take_screenshot",
+                }, remaining(15000)),
+              { deadlineMs: params.deadlineMs, maxBudgetMs: 25000 }
+            );
             streamId = res?.streamId;
             fileName = res?.fileName || fileName;
             mimeType = res?.mimeType || mimeType;
@@ -5132,8 +5574,13 @@ export class OmsDaemon {
               deadlineMs,
             }, Math.max(1, deadlineMs - Date.now()));
             if (res?.status) this.session.setPhoneStatus(res.status);
+            const normalizedError =
+              res && typeof res === "object" && res.ok === false && !res.error
+                ? this.formatUnlockFailureReason(res)
+                : undefined;
             return {
               ...res,
+              ...(normalizedError ? { error: normalizedError } : {}),
               savedPatternToMacConfig: Boolean(params.savePattern && rawPattern),
               savedBoundsToMacConfig: Boolean((params.saveBounds || params.savePattern) && rawBounds),
             };
@@ -5258,7 +5705,9 @@ export class OmsDaemon {
           try {
             // A single session-bound request lets Android abort before dialing when
             // unlock fails, the emergency stop is pressed, or authorization expires.
-            const res = await callPhone<any>("sys.control", {
+            // If an existing APK enforces PHONE_LOCKED before performPhoneCall runs,
+            // auto-unlock once on the same bound session and deadline, then dial once.
+            const callPayload = {
               action: "call_phone", number: cleanNumber,
               dialOnly,
               simSlot,
@@ -5292,7 +5741,20 @@ export class OmsDaemon {
                       : {}),
                   }
                 : {}),
-            }, Math.max(1, deadlineMs - Date.now()));
+            };
+            const res = await this.callPhoneWithAutoUnlock<any>(
+              (boundCall, remaining) =>
+                boundCall<any>("sys.control", callPayload, remaining(maxBudgetMs)),
+              {
+                existingCall: callPhone,
+                deadlineMs,
+                maxBudgetMs,
+                stopEpoch,
+                pattern: typeof params.pattern === "string" ? params.pattern : undefined,
+                pin: typeof params.pin === "string" ? params.pin : undefined,
+                bounds: typeof params.bounds === "string" ? params.bounds : undefined,
+              }
+            );
             if (res?.status) this.session.setPhoneStatus(res.status);
             if (macSayText && res && typeof res === "object" && res.callAnswered) {
               const postDelay =
@@ -5464,13 +5926,40 @@ export class OmsDaemon {
         }
 
         try {
-          const res = await this.session.callPhone<any>(
-            "sys.control",
-            subAction === "system_action"
-              ? { ...enrichedParams, deadlineMs: Date.now() + 60000 }
-              : enrichedParams,
-            subAction === "system_action" ? 65000 : 15000
-          );
+          const needsAutoUnlock =
+            subAction === "launch_app" ||
+            subAction === "open_url" ||
+            (subAction === "system_action" && String(params.target || "home").toLowerCase() !== "lock_screen");
+          const sysBudgetMs = subAction === "system_action" ? 65000 : 25000;
+          const res = needsAutoUnlock
+            ? await this.callPhoneWithAutoUnlock<any>(
+                (callPhone, remaining) =>
+                  callPhone<any>(
+                    "sys.control",
+                    subAction === "system_action"
+                      ? {
+                          ...enrichedParams,
+                          deadlineMs:
+                            params.deadlineMs !== undefined
+                              ? Date.now() + remaining(60000)
+                              : Date.now() + 60000,
+                        }
+                      : enrichedParams,
+                    subAction === "system_action"
+                      ? params.deadlineMs !== undefined
+                        ? remaining(65000)
+                        : 65000
+                      : remaining(15000)
+                  ),
+                { deadlineMs: params.deadlineMs, maxBudgetMs: sysBudgetMs }
+              )
+            : await this.session.callPhone<any>(
+                "sys.control",
+                subAction === "system_action"
+                  ? { ...enrichedParams, deadlineMs: Date.now() + 60000 }
+                  : enrichedParams,
+                subAction === "system_action" ? 65000 : 15000
+              );
           if (res?.status) {
             this.session.setPhoneStatus(res.status);
           } else {
@@ -5744,10 +6233,24 @@ export class OmsDaemon {
       }
       case "chief.proactive.test": {
         const rawKind = String(params.kind || "drive").toLowerCase();
-        const kind: "mail" | "meeting" | "drive" =
-          rawKind === "mail" || rawKind === "meeting" ? rawKind : "drive";
+        const kind: "mail" | "meeting" | "drive" | "heartbeat" | "open_loop" | "workflow" =
+          rawKind === "mail" ||
+          rawKind === "meeting" ||
+          rawKind === "heartbeat" ||
+          rawKind === "open_loop" ||
+          rawKind === "workflow"
+            ? rawKind
+            : "drive";
         const dryRun = Boolean(params.dryRun);
-        const card = await this.chief.proactive.buildTestCard(kind, Date.now(), true);
+        const card =
+          kind === "workflow"
+            ? this.chief.buildWorkflowTestCard(Date.now())
+            : kind === "open_loop"
+              ? this.chief.buildOpenLoopTestCard(Date.now())
+              : kind === "heartbeat"
+                ? (await this.chief.runHeartbeatNow({ emitCard: false })).card ||
+                  (await this.chief.proactive.buildTestCard("heartbeat", Date.now(), true))
+                : await this.chief.proactive.buildTestCard(kind, Date.now(), true);
         if (dryRun) {
           return { ok: true, dryRun: true, card };
         }
@@ -5769,6 +6272,56 @@ export class OmsDaemon {
           if (queued) deliveredVia = "mailbox";
         }
         return { ok: true, deliveredVia, card };
+      }
+      case "chief.schedules.list": {
+        return { ok: true, items: this.chief.listSchedulesForUi(Boolean(params.includeCompleted)) };
+      }
+      case "chief.schedules.upsert": {
+        const id = typeof params.id === "string" ? params.id.trim() : "";
+        const item = id
+          ? this.chief.scheduler.update(id, params as any)
+          : this.chief.scheduler.create(params as any);
+        return { ok: Boolean(item), item, items: this.chief.listSchedulesForUi(false) };
+      }
+      case "chief.schedules.delete": {
+        const id = String(params.id || "").trim();
+        const deleted = this.chief.scheduler.delete(id);
+        return { ok: deleted, id, items: this.chief.listSchedulesForUi(false) };
+      }
+      case "chief.heartbeat.run": {
+        const res = await this.chief.runHeartbeatNow({ emitCard: params.emitCard !== false });
+        return { ok: true, ...res };
+      }
+      case "chief.attention.status": {
+        const cfg = this.chief.proactive.getConfig();
+        return { ok: true, attentionSnapshot: this.chief.attention.getSnapshot(cfg.dailyNonUrgentBudget) };
+      }
+      case "memory.hybrid_search": {
+        const query = String(params.query || "").trim();
+        const limit = typeof params.limit === "number" ? params.limit : 6;
+        const res = await this.chief.hybridRecall(query, limit);
+        return { ok: true, query, ...res };
+      }
+      case "chief.tools.search": {
+        const tools = this.chief.gateway.search(String(params.query || ""), Number(params.limit) || 5);
+        return { ok: true, tools };
+      }
+      case "chief.tools.invoke": {
+        return await this.chief.gateway.invoke(
+          String(params.toolId || params.name || ""),
+          params.args && typeof params.args === "object" ? (params.args as Record<string, unknown>) : {},
+          { confirmed: params.confirmed === true }
+        );
+      }
+      case "chief.workflow.list": {
+        return {
+          ok: true,
+          workflows: this.chief.workflows.listWorkflows(15),
+          routines: this.chief.workflows.listRoutines(15),
+        };
+      }
+      case "chief.workflow.action": {
+        return await this.chief.executeTool("chief_workflow_manage", params);
       }
 
       default:

@@ -888,11 +888,11 @@ class OmsAccessibilityService : AccessibilityService() {
                 val gestureDispatched = steps.effect { injectPatternGesture(pathPoints) }
 
                 var waitUnlockMs = 0
-                while (km.isKeyguardLocked && waitUnlockMs < 1200) {
+                while ((km.isKeyguardLocked || km.isDeviceLocked) && waitUnlockMs < 1500) {
                     steps.pause(100)
                     waitUnlockMs += 100
                 }
-                val unlocked = !km.isKeyguardLocked
+                val unlocked = !km.isKeyguardLocked && !km.isDeviceLocked && pm.isInteractive
                 return JSONObject().apply {
                     put("ok", unlocked)
                     put("action", "unlock_screen")
@@ -907,7 +907,7 @@ class OmsAccessibilityService : AccessibilityService() {
                         put("right", grid.bounds.right)
                         put("bottom", grid.bounds.bottom)
                     })
-                    put("screenLocked", km.isKeyguardLocked)
+                    put("screenLocked", km.isKeyguardLocked || km.isDeviceLocked)
                     put("screenInteractive", pm.isInteractive)
                     if (!unlocked) {
                         put("error", "已尝试图案解锁但手机仍处于锁屏状态，请在手机上确认解锁方式或九宫格坐标区域")
@@ -929,18 +929,21 @@ class OmsAccessibilityService : AccessibilityService() {
                     steps.pause(110)
                 }
                 var waitUnlockMs = 0
-                while (km.isKeyguardLocked && waitUnlockMs < 1100) {
+                while ((km.isKeyguardLocked || km.isDeviceLocked) && waitUnlockMs < 1400) {
                     steps.pause(100)
                     waitUnlockMs += 100
                 }
-                val unlocked = !km.isKeyguardLocked
+                val unlocked = !km.isKeyguardLocked && !km.isDeviceLocked && pm.isInteractive
                 return JSONObject().apply {
                     put("ok", unlocked)
                     put("action", "unlock_screen")
                     put("unlocked", unlocked)
                     put("method", "pin")
-                    put("screenLocked", km.isKeyguardLocked)
+                    put("screenLocked", km.isKeyguardLocked || km.isDeviceLocked)
                     put("screenInteractive", pm.isInteractive)
+                    if (!unlocked) {
+                        put("error", "已尝试 PIN 解锁但手机仍处于锁屏状态，请检查 PIN 设置")
+                    }
                 }
             }
 
@@ -1200,9 +1203,11 @@ class OmsAccessibilityService : AccessibilityService() {
                 put("reason", reason)
             }
 
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             steps.requireUnlocked {
-                if (!km.isKeyguardLocked) true
-                else performScreenUnlockLocked(params, steps).optBoolean("unlocked", false) && !km.isKeyguardLocked
+                if (pm.isInteractive && !km.isKeyguardLocked && !km.isDeviceLocked) true
+                else performScreenUnlockLocked(params, steps).optBoolean("unlocked", false) &&
+                    pm.isInteractive && !km.isKeyguardLocked && !km.isDeviceLocked
             }
             if (!dialOnly && isInCall() != false) {
                 return@withGuardedPhoneAction failed("call_state_unavailable_or_already_active")

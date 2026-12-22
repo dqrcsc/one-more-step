@@ -222,6 +222,21 @@ describe("Personal Password Vault & Calendar Journal (Mac Host)", () => {
       const monthJson = await monthRes.json();
       expect(monthJson.ok).toBe(true);
       expect(monthJson.entries.length).toBe(1);
+
+      // Adjacent-month entries inside the 6-week grid (2026-11-30 and 2027-01-05) are returned when includeAdjacent=1
+      calendarJournal.upsertEntry({ date: "2026-11-30", content: "月末结账", category: "work" });
+      calendarJournal.upsertEntry({ date: "2027-01-05", content: "新年例会", category: "important" });
+      calendarJournal.upsertEntry({ date: "2027-01-20", content: "月末复盘（不在12月网格）", category: "other" });
+
+      const adjUrl = new URL("http://127.0.0.1:19527/api/workbench/calendar/month?month=2026-12&includeAdjacent=1");
+      const adjRes = (await handleDashboardHttpRequest(daemon, new Request(adjUrl), adjUrl, "127.0.0.1"))!;
+      const adjJson = await adjRes.json();
+      expect(adjJson.ok).toBe(true);
+      expect(adjJson.entries.length).toBe(1);
+      expect(adjJson.adjacentEntries.map((x: { date: string }) => x.date).sort()).toEqual([
+        "2026-11-30",
+        "2027-01-05",
+      ]);
     } finally {
       calendarJournal.close();
       fs.rmSync(tmpHome, { recursive: true, force: true });

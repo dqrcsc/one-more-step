@@ -1,6 +1,24 @@
 import { apiGet, apiPost, escapeHtml } from "../api.js";
 import { renderMarkdown } from "../components/markdown.js";
 
+function resolveRelativeVaultPath(docPath, rawTarget) {
+  const cleaned = String(rawTarget || "").split("#")[0].trim().replace(/\\/g, "/");
+  if (!cleaned || cleaned.startsWith("/") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) return null;
+  const baseParts = String(docPath || "").replace(/\\/g, "/").split("/").slice(0, -1);
+  const segs = [...baseParts, ...cleaned.split("/")];
+  const out = [];
+  for (const s of segs) {
+    if (!s || s === ".") continue;
+    if (s === "..") {
+      if (!out.length) return null;
+      out.pop();
+    } else {
+      out.push(s);
+    }
+  }
+  return out.length ? out.join("/") : null;
+}
+
 let knTab = "brief";
 let vaultHits = [];
 let vaultQuery = "";
@@ -302,7 +320,35 @@ export async function renderKnowledgeView(ctx, params = {}) {
           ctx.openDrawer("知识库文档", docPath, `<div class="empty-state">${escapeHtml(r.error || "读取失败")}</div>`);
           return true;
         }
-        ctx.openDrawer(docPath.split("/").pop() || docPath, docPath, renderMarkdown(r.doc?.markdown || "此文档为空"));
+        const rendered = renderMarkdown(r.doc?.markdown || "此文档为空", {
+          resolveImageUrl: (rawSrc) => {
+            const s = String(rawSrc || "").trim();
+            if (/^(https?:\/\/|\/|data:)/i.test(s)) return s;
+            if (!s || s.includes("..")) return null;
+            return `/api/workbench/knowledge/vault/asset?doc=${encodeURIComponent(docPath)}&path=${encodeURIComponent(s)}`;
+          },
+          resolveLink: (rawHref) => {
+            const s = String(rawHref || "").trim();
+            if (/^(https?:\/\/|mailto:|\/|#)/i.test(s)) return null;
+            const resolved = resolveRelativeVaultPath(docPath, s);
+            if (resolved && /\.(md|markdown)$/i.test(resolved)) {
+              return { attrs: `data-kn="open-vault-doc" data-path="${escapeHtml(resolved)}"` };
+            }
+            return null;
+          },
+          resolveWikiLink: (target, alias) => {
+            const clean = String(target || "").split("#")[0].trim();
+            if (!clean) return null;
+            const withExt = /\.(md|markdown)$/i.test(clean) ? clean : `${clean}.md`;
+            const resolved = resolveRelativeVaultPath(docPath, withExt);
+            if (!resolved) return null;
+            return {
+              label: alias || clean,
+              attrs: `data-kn="open-vault-doc" data-path="${escapeHtml(resolved)}"`,
+            };
+          },
+        });
+        ctx.openDrawer(docPath.split("/").pop() || docPath, docPath, rendered);
       } else if (kn === "import-epub") {
         const epubPath = document.getElementById("knEpubPath")?.value?.trim();
         if (!epubPath) {

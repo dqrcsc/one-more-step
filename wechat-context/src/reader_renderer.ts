@@ -268,7 +268,7 @@ export function renderWeChatMarkdownReaderHtml(opts: ReaderRenderOptions): Reade
       params.set("path", resolved.normalizedRelPath);
       const assetHref = `${assetPrefix}?${params.toString()}`;
 
-      const imgHtml = `<img class="wx-inline-img" src="${escapeReaderHtml(assetHref)}" data-rel-path="${escapeReaderHtml(resolved.normalizedRelPath)}" data-img-key="${escapeReaderHtml(imgKey)}" alt="${escapeReaderHtml(cleanAlt || "文章配图")}" loading="lazy" title="点击放大查看高清原图" />`;
+      const imgHtml = `<img class="wx-inline-img" src="${escapeReaderHtml(assetHref)}" data-action="lightbox" data-src="${escapeReaderHtml(assetHref)}" data-rel-path="${escapeReaderHtml(resolved.normalizedRelPath)}" data-img-key="${escapeReaderHtml(imgKey)}" alt="${escapeReaderHtml(cleanAlt || "文章配图")}" loading="lazy" decoding="async" title="点击放大查看高清原图" />`;
       if (!isBlockFigure) return imgHtml;
       return `<figure class="wx-figure">${imgHtml}${
         meaningfulCaption ? `<figcaption class="wx-figcaption">${escapeReaderHtml(meaningfulCaption)}</figcaption>` : ""
@@ -284,18 +284,123 @@ export function renderWeChatMarkdownReaderHtml(opts: ReaderRenderOptions): Reade
     return `<span class="wx-missing-img">🖼️ 本地配图未找到 (${escapeReaderHtml(srcRaw.slice(0, 80))})</span>`;
   };
 
-  const renderInline = (rawLine: string): string => {
-    const tokens: string[] = [];
+  const splitTableRow = (rowStr: string): string[] => {
+    let s = String(rowStr || "").trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+    const cells: string[] = [];
+    let cur = "";
+    let inCodeTicks = 0;
+    for (let k = 0; k < s.length; k++) {
+      const ch = s[k];
+      if (ch === "\\" && k + 1 < s.length && s[k + 1] === "|" && inCodeTicks === 0) {
+        cur += "|";
+        k++;
+        continue;
+      }
+      if (ch === "`") {
+        let ticks = 0;
+        while (k + ticks < s.length && s[k + ticks] === "`") ticks++;
+        if (inCodeTicks === 0) inCodeTicks = ticks;
+        else if (inCodeTicks === ticks) inCodeTicks = 0;
+        cur += "`".repeat(ticks);
+        k += ticks - 1;
+        continue;
+      }
+      if (ch === "|" && inCodeTicks === 0) {
+        cells.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  };
+
+  const parseTableDelimiter = (line: string): string[] | null => {
+    const t = String(line || "").trim();
+    if (!t || !t.includes("-") || !/^[|:\-\s]+$/.test(t)) return null;
+    if (!t.includes("|") && !/^:?-{3,}:?$/.test(t)) return null;
+    const cells = splitTableRow(t);
+    if (cells.length === 0) return null;
+    const aligns: string[] = [];
+    for (const c of cells) {
+      if (!/^:?-{1,}:?$/.test(c)) return null;
+      const left = c.startsWith(":");
+      const right = c.endsWith(":");
+      aligns.push(left && right ? "center" : right ? "right" : left ? "left" : "");
+    }
+    return aligns;
+  };
+
+  const isTableStartAt = (allLines: string[], idx: number): boolean => {
+    if (idx + 1 >= allLines.length) return false;
+    const head = allLines[idx].trim();
+    if (!head || !head.includes("|")) return false;
+    const aligns = parseTableDelimiter(allLines[idx + 1]);
+    if (!aligns) return false;
+    const headCells = splitTableRow(head);
+    return headCells.length > 0 && (headCells.length > 1 || head.startsWith("|") || head.endsWith("|"));
+  };
+
+  const parseListMarker = (line: string): { indent: number; type: "ul" | "ol"; start: number; content: string } | null => {
+    const expanded = line.replace(/\t/g, "  ");
+    const ul = expanded.match(/^( *)([-*+])[ \t]+(.*)$/);
+    if (ul) return { indent: ul[1].length, type: "ul", start: 1, content: ul[3] };
+    const ol = expanded.match(/^( *)(\d{1,9})[.)][ \t]+(.*)$/);
+    if (ol) return { indent: ol[1].length, type: "ol", start: Number(ol[2]), content: ol[3] };
+    return null;
+  };
+
+  const renderInline = (rawLine: string, nested = false, sharedTokens?: string[]): string => {
+    const tokens: string[] = sharedTokens || [];
     const stash = (htmlFrag: string): string => {
       const id = `\u0000TK${tokens.length}\u0000`;
       tokens.push(htmlFrag);
       return id;
     };
 
-    // 1. Inline code `...`
-    let work = rawLine.replace(/`([^`\n]+)`/g, (_, code: string) =>
-      stash(`<code class="wx-inline-code">${escapeReaderHtml(code)}</code>`)
-    );
+    // 1. Inline code (`...` and multi-backtick ``...``)
+    let work = "";
+    for (let k = 0; k < rawLine.length; ) {
+      if (rawLine[k] === "\\" && k + 1 < rawLine.length && (rawLine[k + 1] === "`" || rawLine[k + 1] === "\\")) {
+        work += rawLine.slice(k, k + 2);
+        k += 2;
+        continue;
+      }
+      if (rawLine[k] !== "`") {
+        work += rawLine[k++];
+        continue;
+      }
+      let ticks = 0;
+      while (k + ticks < rawLine.length && rawLine[k + ticks] === "`") ticks++;
+      const fence = "`".repeat(ticks);
+      let search = k + ticks;
+      let closePos = -1;
+      while (search < rawLine.length) {
+        const idx = rawLine.indexOf(fence, search);
+        if (idx === -1) break;
+        const beforeOk = idx === 0 || rawLine[idx - 1] !== "`";
+        const afterOk = idx + ticks >= rawLine.length || rawLine[idx + ticks] !== "`";
+        if (beforeOk && afterOk) {
+          closePos = idx;
+          break;
+        }
+        search = idx + 1;
+      }
+      if (closePos !== -1) {
+        let code = rawLine.slice(k + ticks, closePos);
+        if (code.length >= 2 && code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code)) {
+          code = code.slice(1, -1);
+        }
+        work += stash(`<code class="wx-inline-code">${escapeReaderHtml(code)}</code>`);
+        k = closePos + ticks;
+      } else {
+        work += fence;
+        k += ticks;
+      }
+    }
 
     // 2. Inline image ![alt](src)
     work = work.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (_, alt: string, src: string) =>
@@ -307,192 +412,277 @@ export function renderWeChatMarkdownReaderHtml(opts: ReaderRenderOptions): Reade
       stash(`<span class="wx-wikilink">🔗 ${escapeReaderHtml((alias || target).trim())}</span>`)
     );
 
-    // 4. Markdown links [label](url)
+    // 4. Markdown links [label](url) (renders inline formatting inside label)
     work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label: string, rawHref: string) => {
       const safeHref = sanitizeSafeHttpUrl(rawHref);
-      if (!safeHref) return escapeReaderHtml(label);
+      const renderedLabel = renderInline(label, true, tokens);
+      if (!safeHref) return renderedLabel;
       return stash(
-        `<a class="wx-link" href="${escapeReaderHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${escapeReaderHtml(label)}</a>`
+        `<a class="wx-link" href="${escapeReaderHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`
       );
     });
+
+    // 5. Backslash escapes
+    work = work.replace(/\\([\\`*_{}[\]()#+\-.!|~<>])/g, (_, ch: string) => stash(escapeReaderHtml(ch)));
+
+    // 6. Bare URL autolinks
+    if (!nested) {
+      work = work.replace(/(^|[\s(（【「『《>：，、；])((?:https?:\/\/)[^\s<>"'\u0000]+)/g, (full, prefix: string, rawUrl: string) => {
+        let url = rawUrl;
+        let trailing = "";
+        while (url.length > 0 && /[.,;:!?'"）\]】」』》、。，；：！？]/.test(url[url.length - 1])) {
+          trailing = url[url.length - 1] + trailing;
+          url = url.slice(0, -1);
+        }
+        const safeHref = sanitizeSafeHttpUrl(url);
+        if (!safeHref) return full;
+        return (
+          prefix +
+          stash(`<a class="wx-link" href="${escapeReaderHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${escapeReaderHtml(url)}</a>`) +
+          trailing
+        );
+      });
+    }
 
     // Escape all remaining text before applying bold/italic/strikethrough
     let escaped = escapeReaderHtml(work);
 
-    // Bold **...** (tolerant of CJK inner trailing/leading spaces)
-    escaped = escaped.replace(/\*\*([^*\n]+?)\*\*/g, (_, inner: string) => {
+    // ***bold italic***
+    escaped = escaped.replace(/\*\*\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*\*\*/g, "<strong><em>$1</em></strong>");
+
+    // Bold **...** (tolerant of CJK inner spaces and nested *italic*)
+    escaped = escaped.replace(/\*\*((?:[^*\n]|(?<!\*)\*(?!\*))+?)\*\*/g, (_, inner: string) => {
       const trimmed = inner.trim();
       return trimmed ? `<strong>${trimmed}</strong>` : `**${inner}**`;
     });
 
+    // Bold __...__
+    escaped = escaped.replace(/(^|[^\w])__([^\s_\n](?:[^_\n]*?[^\s_\n])?)__(?![\w])/g, "$1<strong>$2</strong>");
+
     // Strikethrough ~~...~~
-    escaped = escaped.replace(/~~([^~\n]+?)~~/g, "<del>$1</del>");
+    escaped = escaped.replace(/~~([^\s~\n](?:[^~\n]*?[^\s~\n])?)~~/g, "<del>$1</del>");
 
-    // Italic *...*
-    escaped = escaped.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
+    // Highlight ==...==
+    escaped = escaped.replace(/==([^\s=\n](?:[^=\n]*?[^\s=\n])?)==/g, "<mark>$1</mark>");
 
-    // Restore stashed HTML tokens
-    return escaped.replace(/\u0000TK(\d+)\u0000/g, (_, idxStr: string) => tokens[Number(idxStr)] || "");
+    // Italic *...* (forbids inner adjacent space so `2 * 3 * 4` is never mangled)
+    escaped = escaped.replace(/(^|[^*])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?!\*)/g, "$1<em>$2</em>");
+
+    // Italic _..._ (word-boundary safe)
+    escaped = escaped.replace(/(^|[^\w])_([^\s_\n](?:[^_\n]*?[^\s_\n])?)_(?![\w])/g, "$1<em>$2</em>");
+
+    // Restore stashed HTML tokens at top level only (nested calls share the outer token table)
+    if (!nested) {
+      for (let pass = 0; pass < 6 && escaped.includes("\u0000TK"); pass++) {
+        escaped = escaped.replace(/\u0000TK(\d+)\u0000/g, (_, idxStr: string) => tokens[Number(idxStr)] || "");
+      }
+    }
+    return escaped;
+  };
+
+  const renderBlocks = (allLines: string[], depth = 0): string[] => {
+    if (depth > 8) {
+      return allLines.filter((l) => l.trim()).map((l) => `<p class="wx-p">${renderInline(l.trim())}</p>`);
+    }
+    const outBlocks: string[] = [];
+    let i = 0;
+    while (i < allLines.length) {
+      const rawLine = allLines[i];
+      const trimmed = rawLine.trim();
+
+      if (!trimmed) {
+        i++;
+        continue;
+      }
+
+      // Fenced code block
+      const fenceMatch = rawLine.match(/^[ \t]{0,3}(`{3,}|~{3,})([^\s`~]*)/);
+      if (fenceMatch) {
+        const fence = fenceMatch[1];
+        const fenceChar = fence[0];
+        const lang = fenceMatch[2] || "";
+        const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fence.length},}[ \\t]*$`);
+        const codeLines: string[] = [];
+        i++;
+        while (i < allLines.length && !closeRe.test(allLines[i])) {
+          codeLines.push(allLines[i]);
+          i++;
+        }
+        if (i < allLines.length) i++; // skip closing fence
+        outBlocks.push(
+          `<div class="wx-code-wrap">${
+            lang ? `<div class="wx-code-lang">${escapeReaderHtml(lang)}</div>` : ""
+          }<pre class="wx-code"><code>${escapeReaderHtml(codeLines.join("\n"))}</code></pre></div>`
+        );
+        continue;
+      }
+
+      // Standalone image line ![alt](src)
+      const soloImgMatch = trimmed.match(/^!\[([^\]]*)\]\(([^)\n]+)\)$/);
+      if (soloImgMatch) {
+        outBlocks.push(buildImageTag(soloImgMatch[1], soloImgMatch[2], true));
+        i++;
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$/.test(trimmed)) {
+        outBlocks.push("<hr class=\"wx-hr\" />");
+        i++;
+        continue;
+      }
+
+      // Headings
+      const headingMatch = trimmed.match(/^(#{1,6})\s+(.+?)(?:\s+#+)?$/);
+      if (headingMatch) {
+        const level = Math.min(6, headingMatch[1].length);
+        outBlocks.push(`<h${level} class="wx-h${level}">${renderInline(headingMatch[2].trim())}</h${level}>`);
+        i++;
+        continue;
+      }
+
+      // Markdown table
+      if (isTableStartAt(allLines, i)) {
+        const headers = splitTableRow(trimmed);
+        const aligns = parseTableDelimiter(allLines[i + 1]) || [];
+        i += 2; // skip header + separator
+        const bodyRows: string[][] = [];
+        while (i < allLines.length && allLines[i].trim().includes("|") && allLines[i].trim() !== "") {
+          if (/^[ \t]{0,3}(`{3,}|~{3,}|#{1,6}\s+|>\s?)/.test(allLines[i])) break;
+          bodyRows.push(splitTableRow(allLines[i]));
+          i++;
+        }
+        const colCount = Math.max(headers.length, aligns.length);
+        const alignAttr = (idx: number) => (aligns[idx] ? ` style="text-align:${aligns[idx]}"` : "");
+        const thead = `<thead><tr>${Array.from({ length: colCount }, (_, idx) => `<th${alignAttr(idx)}>${renderInline(headers[idx] ?? "")}</th>`).join("")}</tr></thead>`;
+        const tbody =
+          bodyRows.length > 0
+            ? `<tbody>${bodyRows
+                .map((r) => `<tr>${Array.from({ length: colCount }, (_, colIdx) => `<td${alignAttr(colIdx)}>${renderInline(r[colIdx] ?? "")}</td>`).join("")}</tr>`)
+                .join("")}</tbody>`
+            : "";
+        outBlocks.push(`<div class="wx-table-wrap"><table class="wx-table">${thead}${tbody}</table></div>`);
+        continue;
+      }
+
+      // Blockquote (recursive blocks)
+      if (trimmed.startsWith(">")) {
+        const quoteLines: string[] = [];
+        while (i < allLines.length && allLines[i].trim().startsWith(">")) {
+          quoteLines.push(allLines[i].trim().replace(/^>\s?/, ""));
+          i++;
+        }
+        const innerBlocks = renderBlocks(quoteLines, depth + 1);
+        outBlocks.push(`<blockquote class="wx-quote">${innerBlocks.join("\n")}</blockquote>`);
+        continue;
+      }
+
+      // Unordered or ordered list (with nested sublists & task items)
+      const firstList = parseListMarker(rawLine);
+      if (firstList) {
+        const tag = firstList.type;
+        const baseIndent = firstList.indent;
+        const startAttr = tag === "ol" && firstList.start !== 1 ? ` start="${firstList.start}"` : "";
+        const items: string[] = [];
+        while (i < allLines.length) {
+          const mItem = parseListMarker(allLines[i]);
+          if (!mItem || mItem.type !== tag || Math.abs(mItem.indent - baseIndent) > 1) break;
+          const itemIndent = mItem.indent;
+          const firstContent = mItem.content;
+          i++;
+          const childLines: string[] = [];
+          while (i < allLines.length) {
+            const nl = allLines[i];
+            if (!nl.trim()) {
+              let look = i + 1;
+              while (look < allLines.length && !allLines[look].trim()) look++;
+              if (look < allLines.length) {
+                const nextInd = allLines[look].replace(/\t/g, "  ").match(/^ */)?.[0].length ?? 0;
+                if (nextInd > itemIndent) {
+                  childLines.push("");
+                  i++;
+                  continue;
+                }
+                const nextM = parseListMarker(allLines[look]);
+                if (nextM && nextM.type === tag && Math.abs(nextM.indent - baseIndent) <= 1) {
+                  i = look;
+                  break;
+                }
+              }
+              break;
+            }
+            const expanded = nl.replace(/\t/g, "  ");
+            const lineIndent = expanded.match(/^ */)?.[0].length ?? 0;
+            if (lineIndent > itemIndent) {
+              childLines.push(expanded.slice(Math.min(lineIndent, itemIndent + 2)));
+              i++;
+              continue;
+            }
+            break;
+          }
+          const taskMatch = firstContent.match(/^\[([ xX])\][ \t]+(.*)$/);
+          const hasChildren = childLines.some((cl) => cl.trim() !== "");
+          if (taskMatch) {
+            const checked = taskMatch[1].toLowerCase() === "x";
+            const nestedHtml = hasChildren ? renderBlocks(childLines, depth + 1).join("\n") : "";
+            items.push(
+              `<li class="md-task-item"><div class="md-task-row"><input class="md-task-box" type="checkbox" disabled${checked ? " checked" : ""} /><span class="md-task-text${checked ? " is-done" : ""}">${renderInline(taskMatch[2])}</span></div>${nestedHtml}</li>`
+            );
+          } else if (hasChildren) {
+            const nestedHtml = renderBlocks(childLines, depth + 1).join("\n");
+            items.push(`<li><div>${renderInline(firstContent)}</div>${nestedHtml}</li>`);
+          } else {
+            items.push(`<li>${renderInline(firstContent)}</li>`);
+          }
+        }
+        outBlocks.push(`<${tag} class="wx-list"${startAttr}>${items.join("")}</${tag}>`);
+        continue;
+      }
+
+      // Standalone short numeric section badge common in WeChat articles (e.g. "01", "02", "PART 01")
+      if (
+        depth === 0 &&
+        /^(?:PART\s*)?0?[1-9]\d?$/i.test(trimmed) &&
+        i + 1 < allLines.length &&
+        allLines[i + 1].trim() === ""
+      ) {
+        outBlocks.push(`<div class="wx-sec-num">${escapeReaderHtml(trimmed)}</div>`);
+        i++;
+        continue;
+      }
+
+      // Standard paragraph (merge consecutive plain lines, stop before block constructs including tables)
+      const paraLines: string[] = [];
+      while (i < allLines.length) {
+        const cur = allLines[i].trim();
+        if (
+          !cur ||
+          /^(`{3,}|~{3,})/.test(cur) ||
+          /^!\[([^\]]*)\]\(([^)\n]+)\)$/.test(cur) ||
+          /^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$/.test(cur) ||
+          /^#{1,6}\s+/.test(cur) ||
+          cur.startsWith(">") ||
+          parseListMarker(allLines[i]) !== null ||
+          isTableStartAt(allLines, i)
+        ) {
+          break;
+        }
+        paraLines.push(renderInline(cur));
+        i++;
+      }
+      if (paraLines.length > 0) {
+        outBlocks.push(`<p class="wx-p">${paraLines.join("<br />")}</p>`);
+      } else {
+        i++;
+      }
+    }
+    return outBlocks;
   };
 
   const lines = body.split("\n");
   const blocks: string[] = [];
   if (chipsHtml) blocks.push(chipsHtml);
-
-  let i = 0;
-  while (i < lines.length) {
-    const rawLine = lines[i];
-    const trimmed = rawLine.trim();
-
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-
-    // Fenced code block
-    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})([^\s`~]*)/);
-    if (fenceMatch) {
-      const fence = fenceMatch[1];
-      const lang = fenceMatch[2] || "";
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
-        codeLines.push(lines[i]);
-        i++;
-      }
-      if (i < lines.length) i++; // skip closing fence
-      blocks.push(
-        `<div class="wx-code-wrap">${
-          lang ? `<div class="wx-code-lang">${escapeReaderHtml(lang)}</div>` : ""
-        }<pre class="wx-code"><code>${escapeReaderHtml(codeLines.join("\n"))}</code></pre></div>`
-      );
-      continue;
-    }
-
-    // Standalone image line ![alt](src)
-    const soloImgMatch = trimmed.match(/^!\[([^\]]*)\]\(([^)\n]+)\)$/);
-    if (soloImgMatch) {
-      blocks.push(buildImageTag(soloImgMatch[1], soloImgMatch[2], true));
-      i++;
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      blocks.push("<hr class=\"wx-hr\" />");
-      i++;
-      continue;
-    }
-
-    // Headings
-    const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
-    if (headingMatch) {
-      const level = Math.min(6, headingMatch[1].length);
-      blocks.push(`<h${level} class="wx-h${level}">${renderInline(headingMatch[2].trim())}</h${level}>`);
-      i++;
-      continue;
-    }
-
-    // Markdown table
-    if (
-      trimmed.includes("|") &&
-      i + 1 < lines.length &&
-      /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])
-    ) {
-      const parseCells = (rowStr: string): string[] =>
-        rowStr
-          .trim()
-          .replace(/^\|/, "")
-          .replace(/\|$/, "")
-          .split("|")
-          .map((c) => c.trim());
-      const headers = parseCells(trimmed);
-      i += 2; // skip header + separator
-      const bodyRows: string[][] = [];
-      while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
-        bodyRows.push(parseCells(lines[i]));
-        i++;
-      }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h)}</th>`).join("")}</tr></thead>`;
-      const tbody =
-        bodyRows.length > 0
-          ? `<tbody>${bodyRows
-              .map((r) => `<tr>${headers.map((_, colIdx) => `<td>${renderInline(r[colIdx] ?? "")}</td>`).join("")}</tr>`)
-              .join("")}</tbody>`
-          : "";
-      blocks.push(`<div class="wx-table-wrap"><table class="wx-table">${thead}${tbody}</table></div>`);
-      continue;
-    }
-
-    // Blockquote
-    if (trimmed.startsWith(">")) {
-      const quoteLines: string[] = [];
-      while (i < lines.length && lines[i].trim().startsWith(">")) {
-        quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
-        i++;
-      }
-      blocks.push(
-        `<blockquote class="wx-quote">${quoteLines
-          .map((ql) => (ql.trim() ? `<p>${renderInline(ql)}</p>` : ""))
-          .filter(Boolean)
-          .join("")}</blockquote>`
-      );
-      continue;
-    }
-
-    // Unordered or ordered list
-    const isUl = /^[-*+]\s+/.test(trimmed);
-    const isOl = /^\d+\.\s+/.test(trimmed);
-    if (isUl || isOl) {
-      const tag = isOl ? "ol" : "ul";
-      const items: string[] = [];
-      while (i < lines.length) {
-        const lt = lines[i].trim();
-        const mItem = isOl ? lt.match(/^\d+\.\s+(.+)$/) : lt.match(/^[-*+]\s+(.+)$/);
-        if (!mItem) break;
-        items.push(`<li>${renderInline(mItem[1])}</li>`);
-        i++;
-      }
-      blocks.push(`<${tag} class="wx-list">${items.join("")}</${tag}>`);
-      continue;
-    }
-
-    // Standalone short numeric section badge common in WeChat articles (e.g. "01", "02", "PART 01")
-    if (
-      /^(?:PART\s*)?0?[1-9]\d?$/i.test(trimmed) &&
-      i + 1 < lines.length &&
-      lines[i + 1].trim() === ""
-    ) {
-      blocks.push(`<div class="wx-sec-num">${escapeReaderHtml(trimmed)}</div>`);
-      i++;
-      continue;
-    }
-
-    // Standard paragraph (merge consecutive plain lines, stop before block constructs)
-    const paraLines: string[] = [];
-    while (i < lines.length) {
-      const cur = lines[i].trim();
-      if (
-        !cur ||
-        /^(`{3,}|~{3,})/.test(cur) ||
-        /^!\[([^\]]*)\]\(([^)\n]+)\)$/.test(cur) ||
-        /^(-{3,}|\*{3,}|_{3,})$/.test(cur) ||
-        /^#{1,6}\s+/.test(cur) ||
-        cur.startsWith(">") ||
-        /^[-*+]\s+/.test(cur) ||
-        /^\d+\.\s+/.test(cur)
-      ) {
-        break;
-      }
-      paraLines.push(renderInline(cur));
-      i++;
-    }
-    if (paraLines.length > 0) {
-      blocks.push(`<p class="wx-p">${paraLines.join("<br />")}</p>`);
-    } else {
-      i++;
-    }
-  }
+  blocks.push(...renderBlocks(lines, 0));
 
   const html =
     blocks.length > 0

@@ -1,5 +1,6 @@
 import { apiGet, apiPost, escapeHtml, formatRelativeTime } from "../api.js";
 import { renderGitDiff } from "../components/diff-viewer.js";
+import { renderMarkdown } from "../components/markdown.js";
 
 const BACKENDS = [
   { id: "agy", label: "Antigravity (agy)", short: "Antigravity" },
@@ -391,7 +392,11 @@ function renderSessionDrawerLiveParts(gitDiff, msgs) {
         ${msgs.slice(-12).map((m) => `
           <div class="list-item" style="padding:10px 12px;">
             <div class="muted" style="font-size:11px;margin-bottom:4px;">${escapeHtml(m.title || m.kind || "status")}</div>
-            <div style="white-space:pre-wrap;font-size:12.5px;">${escapeHtml(String(m.detail || m.title || "").slice(0, 1200))}</div>
+            ${
+              m.kind === "assistant"
+                ? `<div class="md-compact">${renderMarkdown(String(m.detail || m.title || "").slice(0, 4000), { showFrontmatter: false })}</div>`
+                : `<div style="white-space:pre-wrap;font-size:12.5px;">${escapeHtml(String(m.detail || m.title || "").slice(0, 1200))}</div>`
+            }
           </div>
         `).join("") || `<div class="empty-state">暂无对话记录</div>`}
       </div>

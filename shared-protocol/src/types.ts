@@ -671,6 +671,7 @@ export interface SecretaryCommitmentItem {
   dueHint?: string;
   source?: string;
   status: "open" | "done" | "snoozed";
+  snoozedUntilMs?: number;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -721,11 +722,110 @@ export interface MemoryDeltaOp {
   originDetail?: string;
 }
 
+export interface EntityEdgePreview {
+  relation: string;
+  targetName: string;
+  evidenceRef: string;
+  snippet: string;
+  weight: number;
+  updatedAtMs: number;
+}
+
+export interface EntityMemoryItem {
+  entityId: string;
+  type: "person" | "project" | "topic" | "organization";
+  canonicalName: string;
+  aliases: string[];
+  summary: string;
+  lastSeenMs: number;
+  edgeCount: number;
+  topEdges: EntityEdgePreview[];
+}
+
+export interface AttentionMutedMeetingItem {
+  pattern: string;
+  titleSample: string;
+  mutedAtMs: number;
+  reason: string;
+}
+
+export interface AttentionThrottledKindItem {
+  kind: string;
+  throttledAtMs: number;
+  consecutiveIgnores: number;
+  reason: string;
+}
+
+export interface AttentionGovernorSnapshot {
+  dateKey: string;
+  todayNonUrgentUsed: number;
+  dailyNonUrgentBudget: number;
+  foldedCount: number;
+  mutedMeetings: AttentionMutedMeetingItem[];
+  throttledKinds: AttentionThrottledKindItem[];
+}
+
 export interface MemoryCenterSnapshot {
   profileEntries: LivingMemoryEntry[];
   workingEntries: LivingMemoryEntry[];
   vaultAnchors: LivingMemoryEntry[];
+  entities?: EntityMemoryItem[];
+  attentionSnapshot?: AttentionGovernorSnapshot;
   forgottenCount: number;
+  updatedAtMs: number;
+}
+
+export interface GatewayToolDescriptor {
+  toolId: string;
+  name: string;
+  source: "builtin_chief" | "codex_skill" | "mcp_server" | "cli_adapter";
+  description: string;
+  riskLevel: "read_only" | "write_confirm" | "heavy_agent";
+  tags: string[];
+  parametersHint?: Record<string, string>;
+  skillPath?: string;
+}
+
+export type DurableWorkflowStatus =
+  | "planning"
+  | "running"
+  | "waiting_user"
+  | "waiting_external"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface WorkflowStepSummary {
+  stepId: string;
+  stepIndex: number;
+  name: string;
+  kind: "chief_tool" | "skill_invoke" | "llm_synthesize" | "user_approval" | "mac_agent";
+  status: "pending" | "running" | "waiting_user" | "completed" | "failed" | "skipped";
+  summary: string;
+  startedAtMs?: number;
+  completedAtMs?: number;
+}
+
+export interface DurableWorkflowSummary {
+  workflowId: string;
+  title: string;
+  goal: string;
+  status: DurableWorkflowStatus;
+  currentStepIndex: number;
+  totalSteps: number;
+  steps: WorkflowStepSummary[];
+  lastError?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  completedAtMs?: number;
+}
+
+export interface WorkflowRoutineSummary {
+  routineId: string;
+  name: string;
+  description: string;
+  stepCount: number;
+  runCount: number;
   updatedAtMs: number;
 }
 

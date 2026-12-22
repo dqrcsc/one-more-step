@@ -61,6 +61,7 @@ let lastSidebarDigest = "";
 let inboxObserver;
 let workbenchEventSource = null;
 let sseRefreshTimer = null;
+let serverBootId = null;
 const routeHtmlCache = new Map();
 
 function renderMirrorView(ctx) {
@@ -512,6 +513,20 @@ function connectWorkbenchEvents() {
   }
   try {
     const es = new EventSource("/api/workbench/events");
+    es.addEventListener("ready", (e) => {
+      try {
+        const info = JSON.parse(e.data || "{}");
+        if (info.bootId) {
+          if (serverBootId && serverBootId !== info.bootId) {
+            if (!isUserTypingInInput()) {
+              window.location.reload();
+              return;
+            }
+          }
+          serverBootId = info.bootId;
+        }
+      } catch {}
+    });
     es.addEventListener("workbench", (e) => {
       try {
         handleWorkbenchSseEvent(JSON.parse(e.data));

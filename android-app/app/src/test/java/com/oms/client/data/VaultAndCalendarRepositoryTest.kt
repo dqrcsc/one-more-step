@@ -1,6 +1,9 @@
 package com.oms.client.data
 
 import com.oms.client.cockpit.AssistantToolCatalog
+import com.oms.client.ui.cockpit.monthsBetween
+import com.oms.client.ui.cockpit.shiftDateYmd
+import com.oms.client.ui.cockpit.shiftYearMonth
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -151,5 +154,17 @@ class VaultAndCalendarRepositoryTest {
         assertNotNull(toolNames.firstOrNull { it == "calendar_journal_add" })
         assertNotNull(toolNames.firstOrNull { it == "calendar_journal_list" })
         assertTrue(toolNames.none { it.contains("secret", ignoreCase = true) || it.contains("password", ignoreCase = true) })
+    }
+
+    @Test
+    fun calendarPagerDateHelpersHandleYearAndMonthBoundaries() {
+        assertEquals("2027-01", shiftYearMonth("2026-12", 1))
+        assertEquals("2025-12", shiftYearMonth("2026-01", -1))
+        assertEquals("2028-02", shiftYearMonth("2026-02", 24))
+        assertEquals(13, monthsBetween("2026-12", "2028-01"))
+        assertEquals(-12, monthsBetween("2026-05", "2025-05"))
+        assertEquals("2027-01-01", shiftDateYmd("2026-12-31", 1))
+        assertEquals("2026-12-31", shiftDateYmd("2027-01-01", -1))
+        assertEquals("2024-02-29", shiftDateYmd("2024-02-28", 1))
     }
 }

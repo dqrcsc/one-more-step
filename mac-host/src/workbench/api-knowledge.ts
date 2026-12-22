@@ -1,6 +1,19 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { OmsDaemon } from "../daemon/oms-daemon.js";
 import { importEpubToVault, listImportedBooks } from "../knowledge/epub-importer.js";
+
+const SAFE_VAULT_IMAGE_MIMES: Record<string, string> = {
+  ".webp": "image/webp",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+};
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -191,6 +204,49 @@ export async function handleWorkbenchKnowledgeRequest(
       return jsonResponse({ ok: false, error: doc.error || "Document not found" }, 404);
     }
     return jsonResponse({ ok: true, doc });
+  }
+
+  if (url.pathname === "/api/workbench/knowledge/vault/asset" && req.method === "GET") {
+    const rawDoc = String(url.searchParams.get("doc") || "").trim();
+    const rawAsset = String(url.searchParams.get("path") || "").trim();
+    if (!isSafeRelativeVaultPath(rawAsset)) {
+      return jsonResponse({ ok: false, error: "Invalid vault asset path" }, 403);
+    }
+    if (rawDoc && !isSafeRelativeVaultPath(rawDoc)) {
+      return jsonResponse({ ok: false, error: "Invalid vault document path" }, 403);
+    }
+    const ext = path.extname(rawAsset).toLowerCase();
+    const mime = SAFE_VAULT_IMAGE_MIMES[ext];
+    if (!mime) {
+      return jsonResponse({ ok: false, error: "Unsupported asset type" }, 403);
+    }
+    const vaultRoot = daemon.memoryMirror.resolveVaultRoot();
+    try {
+      const realRoot = fs.realpathSync(vaultRoot);
+      const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+      const docDir = rawDoc ? path.dirname(path.resolve(realRoot, rawDoc)) : realRoot;
+      const candidates = [path.resolve(docDir, rawAsset), path.resolve(realRoot, rawAsset)];
+      for (const candidate of candidates) {
+        if (!candidate.startsWith(rootPrefix) || !fs.existsSync(candidate)) continue;
+        const realAsset = fs.realpathSync(candidate);
+        if (!realAsset.startsWith(rootPrefix)) continue;
+        const st = fs.statSync(realAsset);
+        if (!st.isFile() || st.size <= 0 || st.size > 35 * 1024 * 1024) continue;
+        return new Response(Bun.file(realAsset), {
+          status: 200,
+          headers: {
+            "Content-Type": mime,
+            "Cache-Control": "private, max-age=300",
+            "Content-Security-Policy": "default-src 'none'; img-src 'self'",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
+          },
+        });
+      }
+      return jsonResponse({ ok: false, error: "Vault asset not found" }, 404);
+    } catch {
+      return jsonResponse({ ok: false, error: "Vault asset unavailable" }, 404);
+    }
   }
 
   if (url.pathname === "/api/workbench/knowledge/vault/reindex" && req.method === "POST") {

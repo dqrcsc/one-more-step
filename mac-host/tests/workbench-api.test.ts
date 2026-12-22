@@ -174,6 +174,33 @@ describe("Workbench REST APIs (Agents, Knowledge, Settings)", () => {
     const goodDocReq = new Request("http://127.0.0.1:19527/api/workbench/knowledge/vault/doc?path=hello.md");
     const goodDocRes = (await handleWorkbenchKnowledgeRequest(fakeDaemon, goodDocReq, new URL(goodDocReq.url)))!;
     expect(goodDocRes.status).toBe(200);
+
+    // Vault raster asset endpoint: serves contained raster images and blocks traversal, symlinks & SVG
+    const assetsDir = path.join(vaultRoot, "assets");
+    fs.mkdirSync(assetsDir, { recursive: true });
+    const webpPath = path.join(assetsDir, "diagram.webp");
+    const svgPath = path.join(assetsDir, "evil.svg");
+    const outsideFile = path.join(dir, "outside.png");
+    const symlinkAsset = path.join(assetsDir, "escape.png");
+    fs.writeFileSync(webpPath, Buffer.from("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA", "base64"));
+    fs.writeFileSync(svgPath, "<svg onload=alert(1)/>", "utf8");
+    fs.writeFileSync(outsideFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    fs.symlinkSync(outsideFile, symlinkAsset);
+
+    const okAssetReq = new Request("http://127.0.0.1:19527/api/workbench/knowledge/vault/asset?doc=hello.md&path=assets/diagram.webp");
+    const okAssetRes = (await handleWorkbenchKnowledgeRequest(fakeDaemon, okAssetReq, new URL(okAssetReq.url)))!;
+    expect(okAssetRes.status).toBe(200);
+    expect(okAssetRes.headers.get("Content-Type")).toBe("image/webp");
+    expect(okAssetRes.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+
+    for (const badAssetUrl of [
+      "http://127.0.0.1:19527/api/workbench/knowledge/vault/asset?doc=hello.md&path=../outside.png",
+      "http://127.0.0.1:19527/api/workbench/knowledge/vault/asset?doc=hello.md&path=assets/evil.svg",
+      "http://127.0.0.1:19527/api/workbench/knowledge/vault/asset?doc=hello.md&path=assets/escape.png",
+    ]) {
+      const r = (await handleWorkbenchKnowledgeRequest(fakeDaemon, new Request(badAssetUrl), new URL(badAssetUrl)))!;
+      expect([403, 404]).toContain(r.status);
+    }
   });
 
   test("settings masking, update, and diagnostics endpoints", async () => {

@@ -9,16 +9,28 @@ data class ProactiveCardActionUi(
     val id: String,
     val label: String,
     val style: String = "secondary", // "primary" | "secondary" | "ghost"
-    val mode: String = "chat_prompt", // "chat_prompt" | "chief_tool" | "live_voice"
+    val mode: String = "chat_prompt", // "chat_prompt" | "chief_tool" | "live_voice" | "confirm_draft_send"
     val prompt: String = "",
     val toolName: String = "",
     val toolArgsJson: String = "{}",
     val resolvedLabel: String = "已处理"
 )
 
+data class ProactiveDraftPreviewUi(
+    val draftId: String,
+    val to: List<String>,
+    val subject: String,
+    val bodyPreview: String
+)
+
+data class ProactivePreBriefUi(
+    val bullets: List<String>,
+    val generatedBy: String = "heuristic"
+)
+
 data class ProactiveCardPayload(
     val cardId: String,
-    val kind: String, // "mail_alert" | "mail_digest" | "meeting_prep_ask" | "drive_daily"
+    val kind: String, // "mail_alert" | "mail_digest" | "meeting_prep_ask" | "drive_daily" | "custom_schedule" | "watcher_alert" | "heartbeat_insight" | "open_loop_review"
     val title: String,
     val subtitle: String,
     val assistantMarkdown: String,
@@ -28,13 +40,20 @@ data class ProactiveCardPayload(
     val priority: String = "normal",
     val respectQuietHours: Boolean = true,
     val silentByHostQuietHours: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val draftPreview: ProactiveDraftPreviewUi? = null,
+    val preBrief: ProactivePreBriefUi? = null
 ) {
     fun toRichCardKind(): String = when (kind.trim().lowercase()) {
         "mail_alert" -> "chief_mail_alert"
         "mail_digest" -> "chief_mail_digest"
         "meeting_prep_ask", "meeting_prep" -> "chief_meeting_prep"
         "drive_daily" -> "chief_drive_daily"
+        "custom_schedule" -> "chief_custom_schedule"
+        "watcher_alert" -> "chief_watcher_alert"
+        "heartbeat_insight" -> "chief_heartbeat_insight"
+        "open_loop_review" -> "chief_open_loop_review"
+        "workflow_checkpoint" -> "chief_workflow_checkpoint"
         else -> "chief_drive_daily"
     }
 
@@ -57,6 +76,24 @@ data class ProactiveCardPayload(
             .put("sourceKind", kind)
             .put("priority", priority)
             .put("actions", actionsArr)
+        draftPreview?.let { dp ->
+            extraObj.put(
+                "draftPreview",
+                JSONObject()
+                    .put("draftId", dp.draftId)
+                    .put("to", JSONArray().apply { dp.to.forEach { put(it) } })
+                    .put("subject", dp.subject)
+                    .put("bodyPreview", dp.bodyPreview)
+            )
+        }
+        preBrief?.let { pb ->
+            extraObj.put(
+                "preBrief",
+                JSONObject()
+                    .put("bullets", JSONArray().apply { pb.bullets.forEach { put(it) } })
+                    .put("generatedBy", pb.generatedBy)
+            )
+        }
         return AssistantRichCardModel(
             cardId = cardId,
             kind = toRichCardKind(),
@@ -73,7 +110,12 @@ object ProactiveChiefParser {
         "chief_mail_alert",
         "chief_mail_digest",
         "chief_meeting_prep",
-        "chief_drive_daily"
+        "chief_drive_daily",
+        "chief_custom_schedule",
+        "chief_watcher_alert",
+        "chief_heartbeat_insight",
+        "chief_open_loop_review",
+        "chief_workflow_checkpoint"
     )
 
     fun isProactiveRichCardKind(kind: String): Boolean = kind in PROACTIVE_RICH_CARD_KINDS
@@ -117,6 +159,10 @@ object ProactiveChiefParser {
         val effectiveNotifBody = obj.optString("notificationBody", "").trim()
             .ifBlank { body.replace(Regex("[#*`>]+"), "").take(96) }
 
+        val metaObj = obj.optJSONObject("metadata")
+        val draftPreview = parseDraftPreview(metaObj?.optJSONObject("draftPreview") ?: obj.optJSONObject("draftPreview"))
+        val preBrief = parsePreBrief(metaObj?.optJSONObject("preBrief") ?: obj.optJSONObject("preBrief"))
+
         return ProactiveCardPayload(
             cardId = cardId,
             kind = obj.optString("kind", "drive_daily").ifBlank { "drive_daily" },
@@ -129,8 +175,56 @@ object ProactiveChiefParser {
             priority = obj.optString("priority", "normal").ifBlank { "normal" },
             respectQuietHours = obj.optBoolean("respectQuietHours", true),
             silentByHostQuietHours = raw.optBoolean("silentByHostQuietHours", obj.optBoolean("silentByHostQuietHours", false)),
-            createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis())
+            createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
+            draftPreview = draftPreview,
+            preBrief = preBrief
         )
+    }
+
+    private fun parseDraftPreview(dp: JSONObject?): ProactiveDraftPreviewUi? {
+        if (dp == null) return null
+        val draftId = dp.optString("draftId", "").trim()
+        val body = dp.optString("bodyPreview", "").trim()
+        if (draftId.isBlank() || body.isBlank()) return null
+        val toList = ArrayList<String>()
+        val toArr = dp.optJSONArray("to")
+        if (toArr != null) {
+            for (i in 0 until toArr.length()) {
+                val addr = toArr.optString(i, "").trim()
+                if (addr.isNotBlank()) toList.add(addr)
+            }
+        }
+        return ProactiveDraftPreviewUi(
+            draftId = draftId,
+            to = toList,
+            subject = dp.optString("subject", "").trim(),
+            bodyPreview = body
+        )
+    }
+
+    private fun parsePreBrief(pb: JSONObject?): ProactivePreBriefUi? {
+        if (pb == null) return null
+        val arr = pb.optJSONArray("bullets") ?: return null
+        val bullets = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val b = arr.optString(i, "").trim()
+            if (b.isNotBlank()) bullets.add(b)
+        }
+        if (bullets.isEmpty()) return null
+        return ProactivePreBriefUi(
+            bullets = bullets,
+            generatedBy = pb.optString("generatedBy", "heuristic").ifBlank { "heuristic" }
+        )
+    }
+
+    fun decodeDraftPreviewFromExtra(extraJson: String): ProactiveDraftPreviewUi? {
+        if (extraJson.isBlank()) return null
+        return runCatching { parseDraftPreview(JSONObject(extraJson).optJSONObject("draftPreview")) }.getOrNull()
+    }
+
+    fun decodePreBriefFromExtra(extraJson: String): ProactivePreBriefUi? {
+        if (extraJson.isBlank()) return null
+        return runCatching { parsePreBrief(JSONObject(extraJson).optJSONObject("preBrief")) }.getOrNull()
     }
 
     fun decodeActionsFromExtra(extraJson: String): List<ProactiveCardActionUi> {
@@ -227,6 +321,156 @@ object ProactiveQuietHours {
         "${hour.coerceIn(0, 23).toString().padStart(2, '0')}:${minute.coerceIn(0, 59).toString().padStart(2, '0')}"
 }
 
+data class PersonalScheduleUi(
+    val id: String,
+    val title: String,
+    val kind: String = "once", // "once" | "cron" | "watcher"
+    val scheduleSummary: String = "",
+    val cronExpr: String = "",
+    val runAtMs: Long = 0L,
+    val intervalMinutes: Int = 60,
+    val actionKind: String = "reminder",
+    val enabled: Boolean = true,
+    val completed: Boolean = false,
+    val lastRunAtMs: Long = 0L,
+    val nextRunAtMs: Long = 0L,
+    val lastSummary: String = "",
+    val runCount: Int = 0
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): PersonalScheduleUi? {
+            if (obj == null) return null
+            val id = obj.optString("id", "").trim()
+            val title = obj.optString("title", "").trim()
+            if (id.isBlank() || title.isBlank()) return null
+            return PersonalScheduleUi(
+                id = id,
+                title = title,
+                kind = obj.optString("kind", "once").ifBlank { "once" },
+                scheduleSummary = obj.optString("scheduleSummary", "").trim(),
+                cronExpr = obj.optString("cronExpr", "").trim(),
+                runAtMs = obj.optLong("runAtMs", 0L),
+                intervalMinutes = obj.optInt("intervalMinutes", 60),
+                actionKind = obj.optString("actionKind", "reminder").ifBlank { "reminder" },
+                enabled = obj.optBoolean("enabled", true),
+                completed = obj.optBoolean("completed", false),
+                lastRunAtMs = obj.optLong("lastRunAtMs", 0L),
+                nextRunAtMs = obj.optLong("nextRunAtMs", 0L),
+                lastSummary = obj.optString("lastSummary", "").trim(),
+                runCount = obj.optInt("runCount", 0)
+            )
+        }
+
+        fun listFromJsonArray(arr: JSONArray?): List<PersonalScheduleUi> {
+            if (arr == null) return emptyList()
+            val out = ArrayList<PersonalScheduleUi>(arr.length())
+            for (i in 0 until arr.length()) {
+                fromJson(arr.optJSONObject(i))?.let { out.add(it) }
+            }
+            return out
+        }
+    }
+}
+
+data class WorkflowStepUi(
+    val stepId: String,
+    val stepIndex: Int,
+    val name: String,
+    val kind: String,
+    val status: String,
+    val summary: String = ""
+)
+
+data class DurableWorkflowUi(
+    val workflowId: String,
+    val title: String,
+    val goal: String = "",
+    val status: String = "running",
+    val currentStepIndex: Int = 0,
+    val totalSteps: Int = 0,
+    val steps: List<WorkflowStepUi> = emptyList(),
+    val lastError: String = "",
+    val updatedAtMs: Long = 0L
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): DurableWorkflowUi? {
+            if (obj == null) return null
+            val id = obj.optString("workflowId", "").trim()
+            val title = obj.optString("title", "").trim()
+            if (id.isBlank() || title.isBlank()) return null
+            val stepsList = ArrayList<WorkflowStepUi>()
+            obj.optJSONArray("steps")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val s = arr.optJSONObject(i) ?: continue
+                    stepsList.add(
+                        WorkflowStepUi(
+                            stepId = s.optString("stepId", ""),
+                            stepIndex = s.optInt("stepIndex", i),
+                            name = s.optString("name", "步骤 ${i + 1}"),
+                            kind = s.optString("kind", ""),
+                            status = s.optString("status", "pending"),
+                            summary = s.optString("summary", "")
+                        )
+                    )
+                }
+            }
+            return DurableWorkflowUi(
+                workflowId = id,
+                title = title,
+                goal = obj.optString("goal", ""),
+                status = obj.optString("status", "running"),
+                currentStepIndex = obj.optInt("currentStepIndex", 0),
+                totalSteps = obj.optInt("totalSteps", stepsList.size),
+                steps = stepsList,
+                lastError = obj.optString("lastError", ""),
+                updatedAtMs = obj.optLong("updatedAtMs", 0L)
+            )
+        }
+
+        fun listFromJsonArray(arr: JSONArray?): List<DurableWorkflowUi> {
+            if (arr == null) return emptyList()
+            val out = ArrayList<DurableWorkflowUi>(arr.length())
+            for (i in 0 until arr.length()) {
+                fromJson(arr.optJSONObject(i))?.let { out.add(it) }
+            }
+            return out
+        }
+    }
+}
+
+data class WorkflowRoutineUi(
+    val routineId: String,
+    val name: String,
+    val description: String = "",
+    val stepCount: Int = 0,
+    val runCount: Int = 0
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): WorkflowRoutineUi? {
+            if (obj == null) return null
+            val id = obj.optString("routineId", "").trim()
+            val name = obj.optString("name", "").trim()
+            if (id.isBlank() || name.isBlank()) return null
+            return WorkflowRoutineUi(
+                routineId = id,
+                name = name,
+                description = obj.optString("description", ""),
+                stepCount = obj.optInt("stepCount", 0),
+                runCount = obj.optInt("runCount", 0)
+            )
+        }
+
+        fun listFromJsonArray(arr: JSONArray?): List<WorkflowRoutineUi> {
+            if (arr == null) return emptyList()
+            val out = ArrayList<WorkflowRoutineUi>(arr.length())
+            for (i in 0 until arr.length()) {
+                fromJson(arr.optJSONObject(i))?.let { out.add(it) }
+            }
+            return out
+        }
+    }
+}
+
 data class ProactiveChiefConfigUi(
     val enabled: Boolean = true,
     val mailRealtimeEnabled: Boolean = true,
@@ -242,7 +486,18 @@ data class ProactiveChiefConfigUi(
     val driveDailyEnabled: Boolean = true,
     val driveDailyTime: String = "09:00",
     val quietStart: String = "22:30",
-    val quietEnd: String = "07:30"
+    val quietEnd: String = "07:30",
+    val catchUpGraceMinutes: Int = 90,
+    val heartbeatEnabled: Boolean = true,
+    val heartbeatTimes: List<String> = listOf("10:30", "15:30", "21:00"),
+    val heartbeatWeekdaysOnly: Boolean = true,
+    val heartbeatMaxDailyCards: Int = 2,
+    val autoPreBriefEnabled: Boolean = true,
+    val autoMailDraftEnabled: Boolean = true,
+    val openLoopTrackerEnabled: Boolean = true,
+    val openLoopReviewTime: String = "17:30",
+    val dailyNonUrgentBudget: Int = 8,
+    val attentionLearningEnabled: Boolean = true
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("enabled", enabled)
@@ -260,10 +515,34 @@ data class ProactiveChiefConfigUi(
         .put("driveDailyTime", driveDailyTime)
         .put("quietStart", quietStart)
         .put("quietEnd", quietEnd)
+        .put("catchUpGraceMinutes", catchUpGraceMinutes)
+        .put("heartbeatEnabled", heartbeatEnabled)
+        .put("heartbeatTimes", JSONArray().apply { heartbeatTimes.forEach { put(it) } })
+        .put("heartbeatWeekdaysOnly", heartbeatWeekdaysOnly)
+        .put("heartbeatMaxDailyCards", heartbeatMaxDailyCards)
+        .put("autoPreBriefEnabled", autoPreBriefEnabled)
+        .put("autoMailDraftEnabled", autoMailDraftEnabled)
+        .put("openLoopTrackerEnabled", openLoopTrackerEnabled)
+        .put("openLoopReviewTime", openLoopReviewTime)
+        .put("dailyNonUrgentBudget", dailyNonUrgentBudget)
+        .put("attentionLearningEnabled", attentionLearningEnabled)
 
     companion object {
+        private val DEFAULT_HEARTBEAT_TIMES = listOf("10:30", "15:30", "21:00")
+
         fun fromJson(obj: JSONObject?): ProactiveChiefConfigUi {
             if (obj == null) return ProactiveChiefConfigUi()
+            val timesArr = obj.optJSONArray("heartbeatTimes")
+            val parsedTimes = ArrayList<String>()
+            if (timesArr != null) {
+                for (i in 0 until timesArr.length()) {
+                    val t = timesArr.optString(i, "").trim()
+                    if (Regex("^\\d{1,2}:\\d{2}$").matches(t) && t !in parsedTimes) {
+                        parsedTimes.add(t)
+                    }
+                    if (parsedTimes.size >= 5) break
+                }
+            }
             return ProactiveChiefConfigUi(
                 enabled = obj.optBoolean("enabled", true),
                 mailRealtimeEnabled = obj.optBoolean("mailRealtimeEnabled", true),
@@ -279,7 +558,18 @@ data class ProactiveChiefConfigUi(
                 driveDailyEnabled = obj.optBoolean("driveDailyEnabled", true),
                 driveDailyTime = obj.optString("driveDailyTime", "09:00").ifBlank { "09:00" },
                 quietStart = obj.optString("quietStart", "22:30").ifBlank { "22:30" },
-                quietEnd = obj.optString("quietEnd", "07:30").ifBlank { "07:30" }
+                quietEnd = obj.optString("quietEnd", "07:30").ifBlank { "07:30" },
+                catchUpGraceMinutes = obj.optInt("catchUpGraceMinutes", 90).coerceIn(15, 240),
+                heartbeatEnabled = obj.optBoolean("heartbeatEnabled", true),
+                heartbeatTimes = if (parsedTimes.isNotEmpty()) parsedTimes else DEFAULT_HEARTBEAT_TIMES,
+                heartbeatWeekdaysOnly = obj.optBoolean("heartbeatWeekdaysOnly", true),
+                heartbeatMaxDailyCards = obj.optInt("heartbeatMaxDailyCards", 2).coerceIn(1, 5),
+                autoPreBriefEnabled = obj.optBoolean("autoPreBriefEnabled", true),
+                autoMailDraftEnabled = obj.optBoolean("autoMailDraftEnabled", true),
+                openLoopTrackerEnabled = obj.optBoolean("openLoopTrackerEnabled", true),
+                openLoopReviewTime = obj.optString("openLoopReviewTime", "17:30").ifBlank { "17:30" },
+                dailyNonUrgentBudget = obj.optInt("dailyNonUrgentBudget", 8).coerceIn(2, 30),
+                attentionLearningEnabled = obj.optBoolean("attentionLearningEnabled", true)
             )
         }
     }

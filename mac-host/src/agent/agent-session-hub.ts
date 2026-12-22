@@ -187,6 +187,7 @@ export class AgentSessionHub extends EventEmitter {
           agentRole: string;
         }
       >;
+      excludedFromCatalogIds: Set<string>;
     };
   } | null = null;
   private cachedAgyMeta: {
@@ -198,6 +199,7 @@ export class AgentSessionHub extends EventEmitter {
         title: string;
         preview: string;
         workspacePath: string;
+        projectId: string;
         status: "running" | "idle";
         nestingDepth: number;
         killed: boolean;
@@ -728,6 +730,8 @@ export class AgentSessionHub extends EventEmitter {
 
   public startSession(params: AgentSessionStartParams): AgentSessionSummary {
     this.invalidateRunningSummaryCache();
+    this.agyHistoryCache = undefined;
+    this.codexHistoryCache = undefined;
     const workspace = this.resolveWorkspace(params.workspacePath);
     const provisionalId =
       params.backend === "workbuddy"
@@ -852,6 +856,8 @@ export class AgentSessionHub extends EventEmitter {
 
   public continueSession(params: AgentSessionContinueParams): AgentSessionSummary {
     this.invalidateRunningSummaryCache();
+    this.agyHistoryCache = undefined;
+    this.codexHistoryCache = undefined;
     const targetSessionId = this.resolveAliasedSessionId(params.backend, params.sessionId);
     if (params.backend === "agy" && params.workspacePath && path.isAbsolute(params.workspacePath)
         && !this.isAgyWorkspaceAvailable(params.workspacePath)) {
@@ -859,6 +865,15 @@ export class AgentSessionHub extends EventEmitter {
     }
     if (params.backend === "agy" && this.isAgyConversationRunningOnDesktop(targetSessionId)) {
       throw new Error("该 Antigravity 会话正在 Mac 桌面端执行中，请等待当前轮次完成后再接续");
+    }
+    if (params.backend === "agy" && !this.hasCustomCliSpawner && !this.hasAgyDatabase(targetSessionId)) {
+      throw new Error("未找到该 Antigravity 会话的本地数据库文件，无法在本地接续");
+    }
+    if (params.backend === "codex") {
+      const codexMeta = this.loadCodexIndexMetadata();
+      if (codexMeta.threadsById.get(targetSessionId)?.archived) {
+        throw new Error("该 Codex 会话已归档，请先在 Codex 桌面端取消归档后再接续");
+      }
     }
     const existingDetail = (() => {
       try {
@@ -880,12 +895,16 @@ export class AgentSessionHub extends EventEmitter {
       wbOriginalCwd = wbCheck.originalCwd;
     }
 
+    const agyDbWorkspaceFallback =
+      params.backend === "agy" && !params.workspacePath && !existingDetail?.session.workspacePath
+        ? this.extractAgyWorkspaceFromDb(targetSessionId)
+        : "";
     const preferredWorkspace =
       params.backend === "workbuddy" && wbOriginalCwd
         ? wbOriginalCwd
         : params.backend === "opencode" && existingDetail?.session.workspacePath
           ? existingDetail.session.workspacePath
-          : params.workspacePath || existingDetail?.session.workspacePath;
+          : params.workspacePath || existingDetail?.session.workspacePath || agyDbWorkspaceFallback;
 
     const workspace = this.resolveWorkspace(preferredWorkspace);
     const now = Date.now();
@@ -933,9 +952,13 @@ export class AgentSessionHub extends EventEmitter {
     }
 
     let agyProjectId = "";
+    let agyPrepareBeforeSpawn: (() => void) | undefined;
     if (params.backend === "agy" && !this.hasCustomCliSpawner) {
-      agyProjectId = this.resolveOrCreateAgyProjectForWorkspace(workspace);
-      this.prepareAgySessionForCliResume(targetSessionId);
+      const agyMeta = this.loadAgySummaryMetadata().get(targetSessionId);
+      agyProjectId = this.resolveOrCreateAgyProjectForWorkspace(workspace, agyMeta?.projectId);
+      // Stage DB snapshot + brain clone asynchronously right before spawning `agy`
+      // so large/older sessions never stall the mobile RPC timeout.
+      agyPrepareBeforeSpawn = () => this.prepareAgySessionForCliResume(targetSessionId);
     }
 
     const spec: SpawnedCliSpec =
@@ -999,7 +1022,9 @@ export class AgentSessionHub extends EventEmitter {
                 cwd: workspace,
               };
 
-    return this.launchManagedProcess(summary, priorSteps, spec);
+    return this.launchManagedProcess(summary, priorSteps, spec, {
+      beforeSpawnAsync: agyPrepareBeforeSpawn,
+    });
   }
 
   public cancelSession(backend: AgentBackendType, rawSessionId: string): boolean {
@@ -1216,11 +1241,27 @@ export class AgentSessionHub extends EventEmitter {
     }
   }
 
-  private findCodexRolloutFilePath(sessionId: string): string | null {
+  private isCodexRolloutFileName(fileName: string, uncompressedOnly = false): boolean {
+    if (uncompressedOnly) return fileName.endsWith(".jsonl");
+    return fileName.endsWith(".jsonl") || fileName.endsWith(".jsonl.zst");
+  }
+
+  private extractCodexSessionIdFromFileName(fileName: string): string {
+    const fileMatch = fileName.match(/([0-9a-f]{8}-[0-9a-f-]{27})/i);
+    if (fileMatch) return fileMatch[1];
+    return fileName.replace(/\.jsonl(?:\.zst)?$/i, "");
+  }
+
+  private findCodexRolloutFilePath(
+    sessionId: string,
+    opts?: { uncompressedOnly?: boolean }
+  ): string | null {
     if (!sessionId || !fs.existsSync(this.codexSessionsDir)) return null;
-    let found: string | null = null;
+    const uncompressedOnly = Boolean(opts?.uncompressedOnly);
+    let plainMatch: string | null = null;
+    let compressedMatch: string | null = null;
     const walk = (dir: string, depth: number) => {
-      if (depth > 4 || found) return;
+      if (depth > 4 || plainMatch) return;
       let entries: fs.Dirent[] = [];
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -1230,14 +1271,19 @@ export class AgentSessionHub extends EventEmitter {
       for (const e of entries) {
         const full = path.join(dir, e.name);
         if (e.isDirectory()) walk(full, depth + 1);
-        else if (e.isFile() && e.name.includes(sessionId) && e.name.endsWith(".jsonl")) {
-          found = full;
-          return;
+        else if (e.isFile() && e.name.includes(sessionId)) {
+          if (e.name.endsWith(".jsonl")) {
+            plainMatch = full;
+            return;
+          }
+          if (!uncompressedOnly && !compressedMatch && e.name.endsWith(".jsonl.zst")) {
+            compressedMatch = full;
+          }
         }
       }
     };
     walk(this.codexSessionsDir, 0);
-    return found;
+    return plainMatch || compressedMatch;
   }
 
   private isCodexQueuedItemPending(threadId: string, queuedSubmissionId: string): boolean {
@@ -1270,12 +1316,14 @@ export class AgentSessionHub extends EventEmitter {
       workspace: string;
       prompt: string;
       allowFallbackToDirectResume?: boolean;
+      filterEventsBeforeMs?: number;
     },
     pushAndEmitStep: (step: AgentStepItem) => void
   ): void {
     const watchStartedAt = Date.now();
-    let rolloutPath = this.findCodexRolloutFilePath(threadId);
-    let readOffset = initialRolloutOffset;
+    const minEventTsMs = opts.filterEventsBeforeMs || 0;
+    let rolloutPath = this.findCodexRolloutFilePath(threadId, { uncompressedOnly: true });
+    let readOffset = rolloutPath ? initialRolloutOffset : 0;
     let wokenConfirmed = false;
     let retriedWakePulse = false;
     let finished = false;
@@ -1319,7 +1367,7 @@ export class AgentSessionHub extends EventEmitter {
       if (finished) return;
       try {
         if (!rolloutPath) {
-          rolloutPath = this.findCodexRolloutFilePath(threadId);
+          rolloutPath = this.findCodexRolloutFilePath(threadId, { uncompressedOnly: true });
         }
         if (rolloutPath && fs.existsSync(rolloutPath)) {
           const st = fs.statSync(rolloutPath);
@@ -1327,10 +1375,13 @@ export class AgentSessionHub extends EventEmitter {
             wokenConfirmed = true;
             const fd = fs.openSync(rolloutPath, "r");
             try {
-              const toRead = Math.min(st.size - readOffset, 1024 * 1024);
-              const buf = Buffer.allocUnsafe(toRead);
-              const n = fs.readSync(fd, buf, 0, toRead, readOffset);
-              if (n > 0) {
+              let pass = 0;
+              while (!finished && st.size > readOffset && pass < 4) {
+                pass += 1;
+                const toRead = Math.min(st.size - readOffset, 1024 * 1024);
+                const buf = Buffer.allocUnsafe(toRead);
+                const n = fs.readSync(fd, buf, 0, toRead, readOffset);
+                if (n <= 0) break;
                 const slice = buf.subarray(0, n);
                 const lastNl = slice.lastIndexOf(0x0a);
                 if (lastNl >= 0) {
@@ -1346,6 +1397,12 @@ export class AgentSessionHub extends EventEmitter {
                       obj = JSON.parse(line);
                     } catch {
                       continue;
+                    }
+                    if (minEventTsMs > 0 && typeof obj.timestamp === "string" && obj.timestamp) {
+                      const evTs = Date.parse(obj.timestamp);
+                      if (Number.isFinite(evTs) && evTs > 0 && evTs < minEventTsMs) {
+                        continue;
+                      }
                     }
                     const now = Date.now();
                     if (obj.type === "event_msg" && obj.payload) {
@@ -1426,6 +1483,26 @@ export class AgentSessionHub extends EventEmitter {
                       }
                     }
                   }
+                } else if (readOffset + n < st.size) {
+                  // A single JSONL line exceeded 1 MB (e.g., base64 image payload from view_image).
+                  // Advance past its terminating newline so the tailer never deadlocks forever.
+                  const skipBuf = Buffer.allocUnsafe(512 * 1024);
+                  let scanPos = readOffset + n;
+                  let advanced = false;
+                  while (scanPos < st.size) {
+                    const sn = fs.readSync(fd, skipBuf, 0, Math.min(skipBuf.length, st.size - scanPos), scanPos);
+                    if (sn <= 0) break;
+                    const nlIdx = skipBuf.subarray(0, sn).indexOf(0x0a);
+                    if (nlIdx >= 0) {
+                      readOffset = scanPos + nlIdx + 1;
+                      advanced = true;
+                      break;
+                    }
+                    scanPos += sn;
+                  }
+                  if (!advanced) break;
+                } else {
+                  break;
                 }
               }
             } finally {
@@ -1494,8 +1571,10 @@ export class AgentSessionHub extends EventEmitter {
 
     const preWakeRolloutPath =
       opts.mode === "resume" && opts.resumeThreadId
-        ? this.findCodexRolloutFilePath(opts.resumeThreadId)
+        ? this.findCodexRolloutFilePath(opts.resumeThreadId, { uncompressedOnly: true })
         : null;
+    const preWakeFilterEventsBeforeMs =
+      opts.mode === "resume" && !preWakeRolloutPath ? Date.now() - 2_000 : 0;
     const preWakeRolloutOffset =
       preWakeRolloutPath && fs.existsSync(preWakeRolloutPath)
         ? (() => {
@@ -1674,7 +1753,7 @@ export class AgentSessionHub extends EventEmitter {
       );
 
       if (useDesktopLiveWake && opts.mode === "start") {
-        const createdRollout = this.findCodexRolloutFilePath(threadId);
+        const createdRollout = this.findCodexRolloutFilePath(threadId, { uncompressedOnly: true });
         if (createdRollout && fs.existsSync(createdRollout)) {
           try {
             wakeStartRolloutOffset = fs.statSync(createdRollout).size;
@@ -1861,7 +1940,7 @@ export class AgentSessionHub extends EventEmitter {
                 triedActiveWriterQueue = true;
                 activeThreadId = opts.resumeThreadId;
                 rekeySessionId(opts.resumeThreadId);
-                const curRollout = this.findCodexRolloutFilePath(opts.resumeThreadId);
+                const curRollout = this.findCodexRolloutFilePath(opts.resumeThreadId, { uncompressedOnly: true });
                 if (curRollout && fs.existsSync(curRollout)) {
                   try {
                     wakeStartRolloutOffset = fs.statSync(curRollout).size;
@@ -2049,6 +2128,7 @@ export class AgentSessionHub extends EventEmitter {
             workspace: opts.workspace,
             prompt: opts.prompt,
             allowFallbackToDirectResume: !handedOffFromActiveWriter,
+            filterEventsBeforeMs: wakeStartRolloutOffset === 0 ? preWakeFilterEventsBeforeMs : 0,
           },
           pushAndEmitStep
         );
@@ -2401,6 +2481,22 @@ export class AgentSessionHub extends EventEmitter {
     }
   }
 
+  private copyFileCloneOrStandard(srcPath: string, dstPath: string): void {
+    try {
+      fs.copyFileSync(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
+    } catch {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+
+  private unlinkSqliteSidecars(dbPath: string): void {
+    for (const sfx of ["-wal", "-shm"]) {
+      try {
+        if (fs.existsSync(dbPath + sfx)) fs.unlinkSync(dbPath + sfx);
+      } catch {}
+    }
+  }
+
   private copyDirRecursiveNewest(srcDir: string, dstDir: string): void {
     if (!fs.existsSync(srcDir)) return;
     fs.mkdirSync(dstDir, { recursive: true });
@@ -2412,9 +2508,9 @@ export class AgentSessionHub extends EventEmitter {
       } else if (entry.isFile()) {
         try {
           const sStat = fs.statSync(sPath);
-          const dExists = fs.existsSync(dPath);
-          if (!dExists || sStat.mtimeMs >= fs.statSync(dPath).mtimeMs || sStat.size !== fs.statSync(dPath).size) {
-            fs.copyFileSync(sPath, dPath);
+          const dStat = fs.statSync(dPath, { throwIfNoEntry: false });
+          if (!dStat || sStat.mtimeMs >= dStat.mtimeMs || sStat.size !== dStat.size) {
+            this.copyFileCloneOrStandard(sPath, dPath);
           }
         } catch {
           // ignore individual file race
@@ -2427,7 +2523,26 @@ export class AgentSessionHub extends EventEmitter {
     if (!fs.existsSync(srcDbPath)) return false;
     const dstDir = path.dirname(dstDbPath);
     fs.mkdirSync(dstDir, { recursive: true });
-    const tmpPath = path.join(dstDir, `.${path.basename(dstDbPath)}.oms_${Date.now()}.tmp`);
+    const tmpPath = path.join(dstDir, `.${path.basename(dstDbPath)}.oms_${process.pid}_${Date.now()}.tmp`);
+    const walSize = fs.statSync(`${srcDbPath}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+
+    // Fast, corruption-proof path for cleanly closed WAL / rollback DBs (no pending WAL frames).
+    // Avoids SQLite readonly WAL `SQLITE_CANTOPEN` and always clears stale destination `-wal`/`-shm`.
+    if (walSize === 0) {
+      try {
+        this.copyFileCloneOrStandard(srcDbPath, tmpPath);
+        this.unlinkSqliteSidecars(dstDbPath);
+        fs.renameSync(tmpPath, dstDbPath);
+        return true;
+      } catch {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {}
+        return false;
+      }
+    }
+
+    // Active WAL DB with pending frames: materialize a standalone snapshot via `VACUUM INTO`.
     try {
       const escapedTmp = tmpPath.replace(/'/g, "''");
       const srcDb = new Database(srcDbPath, { readonly: true });
@@ -2437,11 +2552,39 @@ export class AgentSessionHub extends EventEmitter {
       } finally {
         srcDb.close();
       }
-      for (const sfx of ["-wal", "-shm"]) {
-        try {
-          if (fs.existsSync(dstDbPath + sfx)) fs.unlinkSync(dstDbPath + sfx);
-        } catch {}
+      this.unlinkSqliteSidecars(dstDbPath);
+      fs.renameSync(tmpPath, dstDbPath);
+      return true;
+    } catch {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {}
+    }
+
+    // Secondary WAL recovery path: when `-wal` exists without readable `-shm`, stage a private
+    // copy of `.db` + `-wal` + `-shm` in a temp directory so SQLite can checkpoint & VACUUM INTO
+    // without touching the live source files.
+    let stageDir = "";
+    try {
+      stageDir = fs.mkdtempSync(path.join(dstDir, ".oms-wal-stage-"));
+      const baseName = path.basename(srcDbPath);
+      const stagedDbPath = path.join(stageDir, baseName);
+      this.copyFileCloneOrStandard(srcDbPath, stagedDbPath);
+      if (fs.existsSync(`${srcDbPath}-wal`)) {
+        this.copyFileCloneOrStandard(`${srcDbPath}-wal`, `${stagedDbPath}-wal`);
       }
+      if (fs.existsSync(`${srcDbPath}-shm`)) {
+        this.copyFileCloneOrStandard(`${srcDbPath}-shm`, `${stagedDbPath}-shm`);
+      }
+      const escapedTmp = tmpPath.replace(/'/g, "''");
+      const stagedDb = new Database(stagedDbPath);
+      try {
+        stagedDb.exec("PRAGMA busy_timeout = 1500;");
+        stagedDb.exec(`VACUUM INTO '${escapedTmp}';`);
+      } finally {
+        stagedDb.close();
+      }
+      this.unlinkSqliteSidecars(dstDbPath);
       fs.renameSync(tmpPath, dstDbPath);
       return true;
     } catch {
@@ -2449,10 +2592,21 @@ export class AgentSessionHub extends EventEmitter {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch {}
       try {
-        fs.copyFileSync(srcDbPath, dstDbPath);
+        this.copyFileCloneOrStandard(srcDbPath, tmpPath);
+        this.unlinkSqliteSidecars(dstDbPath);
+        fs.renameSync(tmpPath, dstDbPath);
         return true;
       } catch {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {}
         return false;
+      }
+    } finally {
+      if (stageDir) {
+        try {
+          fs.rmSync(stageDir, { recursive: true, force: true });
+        } catch {}
       }
     }
   }
@@ -2462,7 +2616,7 @@ export class AgentSessionHub extends EventEmitter {
    * matching `workspacePath`, ensuring every mobile Antigravity conversation binds to a valid `projectId`
    * in `Antigravity.app`'s project-grouped sidebar.
    */
-  public resolveOrCreateAgyProjectForWorkspace(workspacePath: string): string {
+  public resolveOrCreateAgyProjectForWorkspace(workspacePath: string, preferredProjectId?: string): string {
     const normWs = (workspacePath || this.defaultWorkspacePath).trim().replace(/\/+$/, "");
     if (!normWs || !path.isAbsolute(normWs)) return "";
     const targetUri = pathToFileURL(normWs).href.replace(/\/+$/, "");
@@ -2470,7 +2624,40 @@ export class AgentSessionHub extends EventEmitter {
     const geminiRoot = path.dirname(desktopRoot);
     const projectsDir = path.join(geminiRoot, "config", "projects");
 
+    const matchesTargetUriOrPath = (rawUri: unknown): boolean => {
+      if (typeof rawUri !== "string") return false;
+      const trimmed = rawUri.trim().replace(/\/+$/, "");
+      if (!trimmed) return false;
+      if (trimmed === targetUri) return true;
+      if (trimmed.startsWith("file://")) {
+        try {
+          const decoded = path.normalize(fileURLToPath(trimmed)).replace(/\/+$/, "") || "/";
+          if (decoded === normWs) return true;
+        } catch {
+          // ignore malformed URI
+        }
+      }
+      return false;
+    };
+
     try {
+      if (
+        preferredProjectId &&
+        /^[a-zA-Z0-9_-]+$/.test(preferredProjectId) &&
+        preferredProjectId !== "default-cli-project" &&
+        preferredProjectId !== "outside-of-project"
+      ) {
+        const prefFile = path.join(projectsDir, `${preferredProjectId}.json`);
+        if (fs.existsSync(prefFile)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(prefFile, "utf8"));
+            if (typeof parsed?.id === "string" && parsed.id === preferredProjectId) {
+              return parsed.id;
+            }
+          } catch {}
+        }
+      }
+
       if (fs.existsSync(projectsDir)) {
         for (const f of fs.readdirSync(projectsDir)) {
           if (!f.endsWith(".json") || f === "default-cli-project.json" || f === "outside-of-project.json") {
@@ -2482,8 +2669,7 @@ export class AgentSessionHub extends EventEmitter {
               ? parsed.projectResources.resources
               : [];
             const matched = resources.some(
-              (r: any) =>
-                typeof r?.folderUri === "string" && r.folderUri.trim().replace(/\/+$/, "") === targetUri
+              (r: any) => matchesTargetUriOrPath(r?.folderUri) || matchesTargetUriOrPath(r?.gitFolder?.folderUri)
             );
             if (matched && typeof parsed?.id === "string" && parsed.id) {
               return parsed.id;
@@ -2721,8 +2907,10 @@ export class AgentSessionHub extends EventEmitter {
         const rawStatus = String(row.status || "");
         if (!rawStatus.includes("RUNNING")) return false;
         const modStr = String(row.last_modified_time || "").trim();
-        const parsedMs = modStr ? Date.parse(modStr.replace(" ", "T")) || 0 : 0;
-        return parsedMs > 0 ? Date.now() - parsedMs < 300_000 : true;
+        const parsedMs = modStr ? Date.parse(modStr.replace(" ", "T")) : NaN;
+        // Guard against sentinel timestamps such as `0001-01-01 00:00:00+00:00` (negative epoch ms)
+        // or empty values that would otherwise falsely report stale sessions as RUNNING forever.
+        return Number.isFinite(parsedMs) && parsedMs >= Date.UTC(2020, 0, 1) && Date.now() - parsedMs < 300_000;
       } finally {
         db.close();
       }
@@ -2810,6 +2998,8 @@ export class AgentSessionHub extends EventEmitter {
     const desktopRoot = path.dirname(this.agyBrainDir);
     const desktopDb = path.join(desktopRoot, "conversations", `${conversationId}.db`);
     const cliDb = path.join(this.agyCliDir, "conversations", `${conversationId}.db`);
+    const desktopPb = path.join(desktopRoot, "conversations", `${conversationId}.pb`);
+    const cliPb = path.join(this.agyCliDir, "conversations", `${conversationId}.pb`);
 
     if (fs.existsSync(desktopDb)) {
       const desktopWal = `${desktopDb}-wal`;
@@ -2821,6 +3011,19 @@ export class AgentSessionHub extends EventEmitter {
         !fs.existsSync(cliDb) || effectiveDesktopMtime >= fs.statSync(cliDb).mtimeMs;
       if (needSync) {
         this.snapshotSqliteDatabaseSafely(desktopDb, cliDb);
+      }
+    } else if (fs.existsSync(desktopPb) && !fs.existsSync(cliDb)) {
+      try {
+        fs.mkdirSync(path.dirname(cliPb), { recursive: true });
+        const needPbSync =
+          !fs.existsSync(cliPb) || fs.statSync(desktopPb).mtimeMs >= fs.statSync(cliPb).mtimeMs;
+        if (needPbSync) {
+          const tmpPb = `${cliPb}.oms_${process.pid}_${Date.now()}.tmp`;
+          this.copyFileCloneOrStandard(desktopPb, tmpPb);
+          fs.renameSync(tmpPb, cliPb);
+        }
+      } catch {
+        // ignore .pb sync error
       }
     }
 
@@ -2899,6 +3102,22 @@ export class AgentSessionHub extends EventEmitter {
         : this.snapshotSqliteDatabaseSafely(cliDb, targetDesktopDb);
       if (syncOk) {
         this.removeAgyCliDuplicateDb(cliDb);
+        const cliPb = path.join(cliConvDir, `${realId}.pb`);
+        try {
+          if (fs.existsSync(cliPb)) fs.unlinkSync(cliPb);
+        } catch {}
+      }
+    } else {
+      const cliPb = path.join(cliConvDir, `${realId}.pb`);
+      const targetDesktopPb = path.join(desktopConvDir, `${realId}.pb`);
+      if (fs.existsSync(cliPb)) {
+        try {
+          fs.mkdirSync(desktopConvDir, { recursive: true });
+          const tmpPb = `${targetDesktopPb}.oms_${process.pid}_${Date.now()}.tmp`;
+          this.copyFileCloneOrStandard(cliPb, tmpPb);
+          fs.renameSync(tmpPb, targetDesktopPb);
+          fs.unlinkSync(cliPb);
+        } catch {}
       }
     }
 
@@ -3048,7 +3267,10 @@ export class AgentSessionHub extends EventEmitter {
   private launchManagedProcess(
     initialSummary: AgentSessionSummary,
     initialSteps: AgentStepItem[],
-    spec: SpawnedCliSpec
+    spec: SpawnedCliSpec,
+    opts?: {
+      beforeSpawnAsync?: () => void;
+    }
   ): AgentSessionSummary {
     const startedAtMs = Date.now();
     let currentKey = `${initialSummary.backend}:${initialSummary.sessionId}`;
@@ -3064,17 +3286,6 @@ export class AgentSessionHub extends EventEmitter {
       cancelHook: null,
     };
     this.managedTasks.set(currentKey, state);
-
-    let child: ChildProcess;
-    try {
-      child = this.cliSpawner(spec);
-    } catch (err) {
-      state.summary.status = "failed";
-      state.summary.lastSummary = `启动 ${spec.command} 失败: ${(err as Error).message}`;
-      this.persistTasks();
-      return { ...state.summary };
-    }
-    state.child = child;
 
     let lastPreviousSessionId: string | undefined;
     const rekeySessionId = (realId: string) => {
@@ -3092,105 +3303,168 @@ export class AgentSessionHub extends EventEmitter {
       }
     };
 
-    if (child.stdout) {
-      const rl = readline.createInterface({ input: child.stdout });
-      rl.on("line", (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        const parsedStep = this.parseCliStreamLine(state.summary.backend, trimmed, state.steps.length + 1, rekeySessionId);
-        if (parsedStep) {
-          state.steps.push(parsedStep);
-          state.summary.lastSummary = `${parsedStep.title}: ${parsedStep.detail}`.slice(0, 140);
-          state.summary.updatedAtMs = Date.now();
+    const spawnAndAttach = (): boolean => {
+      let child: ChildProcess;
+      try {
+        child = this.cliSpawner(spec);
+      } catch (err) {
+        state.summary.status = "failed";
+        state.summary.lastSummary = `启动 ${spec.command} 失败: ${(err as Error).message}`;
+        state.summary.updatedAtMs = Date.now();
+        this.persistTasks();
+        if (opts?.beforeSpawnAsync) {
           this.emitStreamEvent({
             backend: state.summary.backend,
             sessionId: state.summary.sessionId,
             previousSessionId: lastPreviousSessionId,
-            status: "running",
-            step: parsedStep,
+            status: "failed",
+            finalSummary: state.summary.lastSummary,
             updatedAtMs: state.summary.updatedAtMs,
           });
         }
-      });
-    }
-
-    let stderrBuf = "";
-    if (child.stderr) {
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderrBuf = (stderrBuf + chunk.toString("utf8")).slice(-2000);
-      });
-    }
-
-    child.on("error", (err) => {
-      state.child = null;
-      state.summary.status = "failed";
-      state.summary.lastSummary = `执行异常: ${err.message}`;
-      state.summary.updatedAtMs = Date.now();
-      this.persistTasks();
-      this.emitStreamEvent({
-        backend: state.summary.backend,
-        sessionId: state.summary.sessionId,
-        previousSessionId: lastPreviousSessionId,
-        status: "failed",
-        finalSummary: state.summary.lastSummary,
-        updatedAtMs: state.summary.updatedAtMs,
-      });
-    });
-
-    child.on("close", (code) => {
-      state.child = null;
-      const ok = code === 0;
-      if (state.summary.status === "running") {
-        state.summary.status = ok ? "completed" : "failed";
+        return false;
       }
-      if (state.summary.backend === "agy" && !this.hasCustomCliSpawner) {
-        const beforeSyncId = state.summary.sessionId;
-        const syncedId = this.syncAgyCliSessionToDesktop(
-          state.summary.sessionId,
-          startedAtMs,
-          state.summary.workspacePath,
-          state.summary.title
-        );
-        if (syncedId && syncedId !== beforeSyncId) {
-          rekeySessionId(syncedId);
-        }
-      } else if (state.summary.backend === "codex" && !this.hasCustomCliSpawner && !state.summary.sessionId.startsWith("pending_")) {
-        this.linkCodexThreadToWorkspaceProject(
-          state.summary.sessionId,
-          state.summary.workspacePath,
-          state.summary.title
-        );
-      } else if (state.summary.backend === "workbuddy" && !state.summary.sessionId.startsWith("pending_")) {
-        this.upsertWorkBuddySessionDb({
-          sessionId: state.summary.sessionId,
-          cwd: state.summary.workspacePath,
-          title: state.summary.title,
-          status: state.summary.status === "completed" ? "completed" : "failed",
-          updatedAtMs: Date.now(),
+      state.child = child;
+
+      if (child.stdout) {
+        const rl = readline.createInterface({ input: child.stdout });
+        rl.on("line", (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          const parsedStep = this.parseCliStreamLine(state.summary.backend, trimmed, state.steps.length + 1, rekeySessionId);
+          if (parsedStep) {
+            state.steps.push(parsedStep);
+            state.summary.lastSummary = `${parsedStep.title}: ${parsedStep.detail}`.slice(0, 140);
+            state.summary.updatedAtMs = Date.now();
+            this.emitStreamEvent({
+              backend: state.summary.backend,
+              sessionId: state.summary.sessionId,
+              previousSessionId: lastPreviousSessionId,
+              status: "running",
+              step: parsedStep,
+              updatedAtMs: state.summary.updatedAtMs,
+            });
+          }
         });
-      } else if (state.summary.backend === "opencode") {
-        this.ensureOpenCodeWorkspaceRegisteredInDesktop(state.summary.workspacePath);
       }
 
-      if (!ok && stderrBuf.trim()) {
-        state.summary.lastSummary = `退出码 ${code}: ${stderrBuf.trim().split("\n").pop()?.slice(0, 140)}`;
-      } else if (ok && state.steps.length > 0) {
-        const lastAssistant = [...state.steps].reverse().find((s) => s.kind === "assistant");
-        if (lastAssistant) {
-          state.summary.lastSummary = lastAssistant.detail.slice(0, 160);
-        }
+      let stderrBuf = "";
+      if (child.stderr) {
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderrBuf = (stderrBuf + chunk.toString("utf8")).slice(-2000);
+        });
       }
-      state.summary.updatedAtMs = Date.now();
-      this.persistTasks();
-      this.emitStreamEvent({
-        backend: state.summary.backend,
-        sessionId: state.summary.sessionId,
-        previousSessionId: lastPreviousSessionId,
-        status: state.summary.status === "completed" ? "completed" : "failed",
-        finalSummary: state.summary.lastSummary,
-        updatedAtMs: state.summary.updatedAtMs,
+
+      child.on("error", (err) => {
+        state.child = null;
+        state.summary.status = "failed";
+        state.summary.lastSummary = `执行异常: ${err.message}`;
+        state.summary.updatedAtMs = Date.now();
+        this.persistTasks();
+        this.emitStreamEvent({
+          backend: state.summary.backend,
+          sessionId: state.summary.sessionId,
+          previousSessionId: lastPreviousSessionId,
+          status: "failed",
+          finalSummary: state.summary.lastSummary,
+          updatedAtMs: state.summary.updatedAtMs,
+        });
       });
-    });
+
+      child.on("close", (code) => {
+        state.child = null;
+        const ok = code === 0;
+        if (state.summary.status === "running") {
+          state.summary.status = ok ? "completed" : "failed";
+        }
+        if (state.summary.backend === "agy" && !this.hasCustomCliSpawner) {
+          const beforeSyncId = state.summary.sessionId;
+          const syncedId = this.syncAgyCliSessionToDesktop(
+            state.summary.sessionId,
+            startedAtMs,
+            state.summary.workspacePath,
+            state.summary.title
+          );
+          if (syncedId && syncedId !== beforeSyncId) {
+            rekeySessionId(syncedId);
+          }
+        } else if (state.summary.backend === "codex" && !this.hasCustomCliSpawner && !state.summary.sessionId.startsWith("pending_")) {
+          this.linkCodexThreadToWorkspaceProject(
+            state.summary.sessionId,
+            state.summary.workspacePath,
+            state.summary.title
+          );
+        } else if (state.summary.backend === "workbuddy" && !state.summary.sessionId.startsWith("pending_")) {
+          this.upsertWorkBuddySessionDb({
+            sessionId: state.summary.sessionId,
+            cwd: state.summary.workspacePath,
+            title: state.summary.title,
+            status: state.summary.status === "completed" ? "completed" : "failed",
+            updatedAtMs: Date.now(),
+          });
+        } else if (state.summary.backend === "opencode") {
+          this.ensureOpenCodeWorkspaceRegisteredInDesktop(state.summary.workspacePath);
+        }
+
+        if (!ok && stderrBuf.trim()) {
+          state.summary.lastSummary = `退出码 ${code}: ${stderrBuf.trim().split("\n").pop()?.slice(0, 140)}`;
+        } else if (ok && state.steps.length > 0) {
+          const lastAssistant = [...state.steps].reverse().find((s) => s.kind === "assistant");
+          if (lastAssistant) {
+            state.summary.lastSummary = lastAssistant.detail.slice(0, 160);
+          }
+        }
+        state.summary.updatedAtMs = Date.now();
+        this.persistTasks();
+        this.emitStreamEvent({
+          backend: state.summary.backend,
+          sessionId: state.summary.sessionId,
+          previousSessionId: lastPreviousSessionId,
+          status: state.summary.status === "completed" ? "completed" : "failed",
+          finalSummary: state.summary.lastSummary,
+          updatedAtMs: state.summary.updatedAtMs,
+        });
+      });
+
+      return true;
+    };
+
+    if (opts?.beforeSpawnAsync) {
+      let cancelledBeforeSpawn = false;
+      state.cancelHook = () => {
+        cancelledBeforeSpawn = true;
+      };
+      this.persistTasks();
+      setImmediate(() => {
+        if (cancelledBeforeSpawn) return;
+        try {
+          opts.beforeSpawnAsync!();
+        } catch (err) {
+          state.cancelHook = null;
+          state.summary.status = "failed";
+          state.summary.lastSummary = `准备会话上下文失败: ${(err as Error).message}`;
+          state.summary.updatedAtMs = Date.now();
+          this.persistTasks();
+          this.emitStreamEvent({
+            backend: state.summary.backend,
+            sessionId: state.summary.sessionId,
+            previousSessionId: lastPreviousSessionId,
+            status: "failed",
+            finalSummary: state.summary.lastSummary,
+            updatedAtMs: state.summary.updatedAtMs,
+          });
+          return;
+        }
+        if (cancelledBeforeSpawn) return;
+        state.cancelHook = null;
+        spawnAndAttach();
+      });
+      return { ...state.summary };
+    }
+
+    if (!spawnAndAttach()) {
+      return { ...state.summary };
+    }
 
     this.persistTasks();
     return { ...state.summary };
@@ -3409,6 +3683,60 @@ export class AgentSessionHub extends EventEmitter {
   ): string[] {
     const st = fs.statSync(filePath);
     if (st.size <= 0) return [];
+
+    if (filePath.endsWith(".zst")) {
+      // Codex v0.179+ zstd-compresses older inactive rollouts (`rollout-*.jsonl.zst`).
+      if (st.size > 64 * 1024 * 1024) return [];
+      const compressed = fs.readFileSync(filePath);
+      const decompressed = Buffer.from(Bun.zstdDecompressSync(compressed));
+      if (decompressed.length <= 0) return [];
+      if (decompressed.length <= headBytes + tailBytes) {
+        return decompressed.toString("utf8").split(/\r?\n/).filter(Boolean);
+      }
+      let headEnd = Math.min(headBytes, decompressed.length);
+      let headLines = decompressed.subarray(0, headEnd).toString("utf8").split(/\r?\n/);
+      if (headLines.length > 1) {
+        headLines.pop();
+      } else {
+        headLines = [];
+        const scanCap = Math.min(decompressed.length, 2560 * 1024);
+        const nlIdx = decompressed.subarray(headEnd, scanCap).indexOf(0x0a);
+        if (nlIdx >= 0) {
+          const firstNewlineOffset = headEnd + nlIdx + 1;
+          const followEnd = Math.min(decompressed.length, firstNewlineOffset + 256 * 1024);
+          headEnd = followEnd;
+          headLines = decompressed.subarray(firstNewlineOffset, followEnd).toString("utf8").split(/\r?\n/);
+          if (headLines.length > 1) headLines.pop();
+        }
+      }
+      const tailOffset = Math.max(headEnd, decompressed.length - tailBytes);
+      const middleDialogueLines: string[] = [];
+      if (preserveMiddleDialogue && tailOffset > headEnd && tailOffset - headEnd <= 32 * 1024 * 1024) {
+        const midLines = decompressed.subarray(headEnd, tailOffset).toString("utf8").split(/\r?\n/);
+        for (let i = 0; i < midLines.length; i++) {
+          const line = midLines[i];
+          if (i === 0 && !line.startsWith("{")) continue;
+          if (
+            line.includes('"USER_INPUT"') ||
+            line.includes('"user_message"') ||
+            line.includes('"agent_message"') ||
+            (line.includes('"PLANNER_RESPONSE"') && line.includes('"content":"') && !line.includes('"content":""')) ||
+            (line.includes('"type":"message"') && (line.includes('"role":"user"') || line.includes('"role":"assistant"')))
+          ) {
+            middleDialogueLines.push(line);
+          }
+        }
+      }
+      const tailLines =
+        tailOffset < decompressed.length
+          ? decompressed.subarray(tailOffset).toString("utf8").split(/\r?\n/)
+          : [];
+      if (tailOffset > 0 && tailLines.length > 0) {
+        tailLines.shift();
+      }
+      return [...headLines, ...middleDialogueLines, ...tailLines].filter(Boolean);
+    }
+
     if (st.size <= headBytes + tailBytes) {
       return fs.readFileSync(filePath, "utf8").split(/\r?\n/).filter(Boolean);
     }
@@ -3550,6 +3878,7 @@ export class AgentSessionHub extends EventEmitter {
         agentRole: string;
       }
     >;
+    excludedFromCatalogIds: Set<string>;
   } {
     const projectNamesByPath = new Map<string, string>();
     const threadsById = new Map<
@@ -3564,9 +3893,10 @@ export class AgentSessionHub extends EventEmitter {
         agentRole: string;
       }
     >();
+    const excludedFromCatalogIds = new Set<string>();
     const codexRoot = path.dirname(this.codexSessionsDir);
     if (!fs.existsSync(codexRoot)) {
-      return { projectNamesByPath, threadsById };
+      return { projectNamesByPath, threadsById, excludedFromCatalogIds };
     }
 
     let stateDbPath = "";
@@ -3614,14 +3944,18 @@ export class AgentSessionHub extends EventEmitter {
         }
 
         try {
+          // Exclude ephemeral Guardian safety-review rows in SQL so they never starve real threads.
           const tRows = db
             .query(
               `SELECT id, COALESCE(name, '') AS name, COALESCE(title, '') AS title,
                       COALESCE(cwd, '') AS cwd, COALESCE(preview, '') AS preview,
                       updated_at, archived, COALESCE(agent_role, '') AS agent_role
                FROM threads
+               WHERE COALESCE(agent_role, '') != 'guardian'
+                 AND COALESCE(name, '') NOT LIKE 'Guardian review%'
+                 AND COALESCE(title, '') NOT LIKE 'Guardian review%'
                ORDER BY updated_at DESC
-               LIMIT 160`
+               LIMIT 2000`
             )
             .all() as Array<Record<string, any>>;
           for (const r of tRows) {
@@ -3629,15 +3963,31 @@ export class AgentSessionHub extends EventEmitter {
             if (!id) continue;
             const rawUpdated = Number(r.updated_at || 0);
             const updatedAtMs = rawUpdated > 1e12 ? rawUpdated : rawUpdated * 1000;
+            const archived = Boolean(r.archived);
+            if (archived) excludedFromCatalogIds.add(id);
             threadsById.set(id, {
               name: String(r.name || "").trim(),
               title: String(r.title || "").trim(),
               cwd: String(r.cwd || "").trim(),
               preview: String(r.preview || "").trim(),
               updatedAtMs,
-              archived: Boolean(r.archived),
+              archived,
               agentRole: String(r.agent_role || "").trim(),
             });
+          }
+
+          const exRows = db
+            .query(
+              `SELECT id FROM threads
+               WHERE COALESCE(agent_role, '') = 'guardian'
+                  OR COALESCE(name, '') LIKE 'Guardian review%'
+                  OR COALESCE(title, '') LIKE 'Guardian review%'
+                  OR archived != 0`
+            )
+            .all() as Array<{ id?: string }>;
+          for (const r of exRows) {
+            const id = String(r.id || "").trim();
+            if (id) excludedFromCatalogIds.add(id);
           }
         } catch {
           // threads table optional
@@ -3683,7 +4033,7 @@ export class AgentSessionHub extends EventEmitter {
       }
     }
 
-    const result = { projectNamesByPath, threadsById };
+    const result = { projectNamesByPath, threadsById, excludedFromCatalogIds };
     this.cachedCodexMeta = { fingerprint: fp, value: result };
     return result;
   }
@@ -3694,6 +4044,7 @@ export class AgentSessionHub extends EventEmitter {
       title: string;
       preview: string;
       workspacePath: string;
+      projectId: string;
       status: "running" | "idle";
       nestingDepth: number;
       killed: boolean;
@@ -3706,6 +4057,7 @@ export class AgentSessionHub extends EventEmitter {
         title: string;
         preview: string;
         workspacePath: string;
+        projectId: string;
         status: "running" | "idle";
         nestingDepth: number;
         killed: boolean;
@@ -3721,15 +4073,22 @@ export class AgentSessionHub extends EventEmitter {
     if (this.cachedAgyMeta && this.cachedAgyMeta.fingerprint === agyFp && Date.now() - this.cachedAgyMeta.atMs < 15_000) {
       return this.cachedAgyMeta.value;
     }
+    const minValidTsMs = Date.UTC(2020, 0, 1);
     for (const dbPath of dbCandidates) {
       if (!fs.existsSync(dbPath)) continue;
       try {
         const db = this.openSqliteReadonlyWithWal(dbPath);
         try {
+          const cols = new Set(
+            (db.query("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: string }>).map((c) =>
+              String(c.name || "")
+            )
+          );
+          const projCol = cols.has("project_id") ? ", COALESCE(project_id, '') AS project_id" : "";
           const rows = db
             .query(
               `SELECT conversation_id, title, substr(preview, 1, 180) AS preview, workspace_uris, status,
-                      nesting_depth, killed, last_modified_time
+                      nesting_depth, killed, last_modified_time${projCol}
                FROM conversation_summaries`
             )
             .all() as Array<Record<string, any>>;
@@ -3746,16 +4105,18 @@ export class AgentSessionHub extends EventEmitter {
               // ignore uri parse
             }
             const modStr = String(r.last_modified_time || "").trim();
-            const parsedMs = modStr ? Date.parse(modStr.replace(" ", "T")) || 0 : 0;
+            const parsedMs = modStr ? Date.parse(modStr.replace(" ", "T")) : NaN;
+            const validMs = Number.isFinite(parsedMs) && parsedMs >= minValidTsMs ? parsedMs : 0;
             const rawStatus = String(r.status || "");
             out.set(convId, {
               title: String(r.title || "").trim(),
               preview: String(r.preview || "").trim(),
               workspacePath: wsPath,
-              status: rawStatus.includes("RUNNING") && Date.now() - parsedMs < 180_000 ? "running" : "idle",
+              projectId: String(r.project_id || "").trim(),
+              status: rawStatus.includes("RUNNING") && validMs > 0 && Date.now() - validMs < 180_000 ? "running" : "idle",
               nestingDepth: Number(r.nesting_depth || 0),
               killed: Boolean(r.killed),
-              updatedAtMs: parsedMs,
+              updatedAtMs: validMs,
             });
           }
         } finally {
@@ -3770,12 +4131,9 @@ export class AgentSessionHub extends EventEmitter {
     return out;
   }
 
-  private scanCodexSessions(
-    maxCount: number,
-    codexMeta = this.loadCodexIndexMetadata()
-  ): AgentSessionSummary[] {
+  private collectCodexRolloutFiles(): Array<{ sessionId: string; filePath: string; mtimeMs: number; size: number }> {
     if (!fs.existsSync(this.codexSessionsDir)) return [];
-    const files: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
+    const byId = new Map<string, { sessionId: string; filePath: string; mtimeMs: number; size: number; isPlain: boolean }>();
     const walk = (dir: string, depth: number) => {
       if (depth > 4) return;
       let entries: fs.Dirent[] = [];
@@ -3787,10 +4145,15 @@ export class AgentSessionHub extends EventEmitter {
       for (const e of entries) {
         const full = path.join(dir, e.name);
         if (e.isDirectory()) walk(full, depth + 1);
-        else if (e.isFile() && e.name.endsWith(".jsonl")) {
+        else if (e.isFile() && this.isCodexRolloutFileName(e.name)) {
           try {
             const st = fs.statSync(full);
-            files.push({ filePath: full, mtimeMs: st.mtimeMs, size: st.size });
+            const sessionId = this.extractCodexSessionIdFromFileName(e.name);
+            const isPlain = e.name.endsWith(".jsonl");
+            const prev = byId.get(sessionId);
+            if (!prev || (isPlain && !prev.isPlain) || (isPlain === prev.isPlain && st.mtimeMs > prev.mtimeMs)) {
+              byId.set(sessionId, { sessionId, filePath: full, mtimeMs: st.mtimeMs, size: st.size, isPlain });
+            }
           } catch {
             // ignore
           }
@@ -3798,10 +4161,26 @@ export class AgentSessionHub extends EventEmitter {
       }
     };
     walk(this.codexSessionsDir, 0);
-    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return Array.from(byId.values())
+      .map(({ sessionId, filePath, mtimeMs, size }) => ({ sessionId, filePath, mtimeMs, size }))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  }
+
+  private scanCodexSessions(
+    maxCount: number,
+    codexMeta = this.loadCodexIndexMetadata()
+  ): AgentSessionSummary[] {
+    const files = this.collectCodexRolloutFiles();
+    if (files.length === 0) return [];
 
     const out: AgentSessionSummary[] = [];
-    for (const f of files.slice(0, maxCount)) {
+    let inspected = 0;
+    const inspectCap = Math.max(maxCount * 8, 240);
+    for (const f of files) {
+      if (out.length >= maxCount || inspected >= inspectCap) break;
+      if (codexMeta.excludedFromCatalogIds.has(f.sessionId)) continue;
+      inspected += 1;
+
       const cached = this.fileSummaryCache.get(f.filePath);
       let baseSummary: AgentSessionSummary | null = null;
       if (cached && cached.mtimeMs === f.mtimeMs && cached.size === f.size) {
@@ -3841,6 +4220,93 @@ export class AgentSessionHub extends EventEmitter {
       out.push(enriched);
     }
     return out;
+  }
+
+  private codexHistoryCache?: { at: number; rows: AgentSessionSummary[] };
+
+  public listCodexHistory(query = "", offset = 0) {
+    const q = String(query).trim().toLowerCase();
+    const start = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+    if (!this.codexHistoryCache || Date.now() - this.codexHistoryCache.at > 15_000) {
+      const codexMeta = this.loadCodexIndexMetadata();
+      const rolloutFiles = this.collectCodexRolloutFiles();
+      const rolloutById = new Map(rolloutFiles.map((f) => [f.sessionId, f]));
+      const byId = new Map<string, AgentSessionSummary>();
+
+      // 1. Authoritative non-guardian threads from `state_*.sqlite` + `session_index.jsonl`
+      for (const [id, meta] of codexMeta.threadsById) {
+        if (
+          meta.archived ||
+          meta.agentRole === "guardian" ||
+          meta.name.startsWith("Guardian review") ||
+          meta.title.startsWith("Guardian review")
+        ) {
+          continue;
+        }
+        const rf = rolloutById.get(id);
+        if (!rf) continue;
+        const ws = (meta.cwd || "").trim().replace(/\/+$/, "");
+        const base: AgentSessionSummary = {
+          sessionId: id,
+          backend: "codex",
+          origin: "desktop",
+          title: meta.name || meta.title || "",
+          workspacePath: ws,
+          status: "idle",
+          lastSummary: "",
+          updatedAtMs: Math.max(Math.floor(rf.mtimeMs), meta.updatedAtMs || 0),
+          canContinue: Boolean(ws) ? this.isAgyWorkspaceAvailable(ws) : true,
+        };
+        byId.set(id, this.enrichCodexSessionWithMeta(base, meta, codexMeta.projectNamesByPath));
+      }
+
+      // 2. Fallback for rollout files not present in `state_*.sqlite` (e.g. CLI-only or test setups)
+      for (const f of rolloutFiles) {
+        if (byId.has(f.sessionId) || codexMeta.excludedFromCatalogIds.has(f.sessionId)) continue;
+        const cached = this.fileSummaryCache.get(f.filePath);
+        let baseSummary: AgentSessionSummary | null = null;
+        if (cached && cached.mtimeMs === f.mtimeMs && cached.size === f.size) {
+          baseSummary = cached.summary;
+        } else {
+          const parsed = this.parseCodexRolloutFileWithTurnState(f.filePath, f.mtimeMs, false);
+          this.putSummaryCache(
+            f.filePath,
+            f.mtimeMs,
+            f.size,
+            parsed ? parsed.detail.session : null,
+            Boolean(parsed?.turnActive)
+          );
+          baseSummary = parsed ? parsed.detail.session : null;
+        }
+        if (!baseSummary) continue;
+        const enriched = this.enrichCodexSessionWithMeta(
+          baseSummary,
+          codexMeta.threadsById.get(baseSummary.sessionId),
+          codexMeta.projectNamesByPath
+        );
+        byId.set(enriched.sessionId, enriched);
+      }
+
+      const rows = Array.from(byId.values()).sort(
+        (a, b) => b.updatedAtMs - a.updatedAtMs || a.sessionId.localeCompare(b.sessionId)
+      );
+      this.codexHistoryCache = { at: Date.now(), rows };
+    }
+
+    const sessions = this.codexHistoryCache.rows.filter(
+      (s) =>
+        !q ||
+        [s.title, s.workspacePath, s.projectDisplayName, s.sessionId].some((field) =>
+          field?.toLowerCase().includes(q)
+        )
+    );
+    const page = sessions.slice(start, start + 30).map((s) => ({
+      ...s,
+      title: s.title.slice(0, 180),
+      lastSummary: "",
+      canContinue: s.canContinue && (!s.workspacePath || this.isAgyWorkspaceAvailable(s.workspacePath)),
+    }));
+    return { sessions: page, total: sessions.length, offset: start };
   }
 
   private enrichCodexSessionWithMeta(
@@ -3888,43 +4354,26 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   private readCodexSessionDetail(sessionId: string): AgentSessionDetailResult | null {
-    if (!fs.existsSync(this.codexSessionsDir)) return null;
-    let targetFile: { filePath: string; mtimeMs: number } | null = null;
-    const walk = (dir: string, depth: number) => {
-      if (depth > 4 || targetFile) return;
-      let entries: fs.Dirent[] = [];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const e of entries) {
-        const full = path.join(dir, e.name);
-        if (e.isDirectory()) walk(full, depth + 1);
-        else if (e.isFile() && e.name.includes(sessionId) && e.name.endsWith(".jsonl")) {
-          try {
-            targetFile = { filePath: full, mtimeMs: fs.statSync(full).mtimeMs };
-            return;
-          } catch {
-            // ignore
-          }
-        }
-      }
-    };
-    walk(this.codexSessionsDir, 0);
-    if (!targetFile) return null;
-    const detail = this.parseCodexRolloutFile(
-      (targetFile as { filePath: string; mtimeMs: number }).filePath,
-      (targetFile as { filePath: string; mtimeMs: number }).mtimeMs,
-      true
-    );
+    const rolloutPath = this.findCodexRolloutFilePath(sessionId);
+    if (!rolloutPath) return null;
+    let mtimeMs = Date.now();
+    try {
+      mtimeMs = fs.statSync(rolloutPath).mtimeMs;
+    } catch {
+      return null;
+    }
+    const detail = this.parseCodexRolloutFile(rolloutPath, mtimeMs, true);
     if (!detail) return null;
     const codexMeta = this.loadCodexIndexMetadata();
+    const meta = codexMeta.threadsById.get(detail.session.sessionId);
     detail.session = this.enrichCodexSessionWithMeta(
       detail.session,
-      codexMeta.threadsById.get(detail.session.sessionId),
+      meta,
       codexMeta.projectNamesByPath
     );
+    if (meta?.archived) {
+      detail.session.canContinue = false;
+    }
     return detail;
   }
 
@@ -3948,8 +4397,7 @@ export class AgentSessionHub extends EventEmitter {
         includeSteps ? 4096 * 1024 : 384 * 1024,
         includeSteps
       );
-      const fileMatch = path.basename(filePath).match(/([0-9a-f]{8}-[0-9a-f-]{27})/i);
-      let sessionId = fileMatch ? fileMatch[1] : path.basename(filePath, ".jsonl");
+      let sessionId = this.extractCodexSessionIdFromFileName(path.basename(filePath));
       let workspacePath = this.defaultWorkspacePath;
       let title = "";
       let lastSummary = "";
@@ -4166,8 +4614,46 @@ export class AgentSessionHub extends EventEmitter {
   }
 
   private hasAgyDatabase(id: string): boolean {
-    return [path.dirname(this.agyBrainDir), this.agyCliDir].some(root =>
-      fs.existsSync(path.join(root, "conversations", `${id}.db`)));
+    return [path.dirname(this.agyBrainDir), this.agyCliDir].some((root) =>
+      fs.existsSync(path.join(root, "conversations", `${id}.db`)) ||
+      fs.existsSync(path.join(root, "conversations", `${id}.pb`))
+    );
+  }
+
+  private extractAgyWorkspaceFromDb(conversationId: string): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(conversationId)) return "";
+    const candidates = [
+      path.join(path.dirname(this.agyBrainDir), "conversations", `${conversationId}.db`),
+      path.join(this.agyCliDir, "conversations", `${conversationId}.db`),
+    ];
+    for (const dbPath of candidates) {
+      if (!fs.existsSync(dbPath)) continue;
+      try {
+        const db = this.openSqliteReadonlyWithWal(dbPath);
+        try {
+          const row = db
+            .query("SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1")
+            .get() as { data?: Uint8Array | null } | null;
+          if (!row?.data) continue;
+          const raw = Buffer.from(row.data).toString("utf8");
+          const matches = raw.match(/file:\/\/\/[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+/g);
+          if (!matches) continue;
+          for (const uri of matches) {
+            try {
+              const p = path.normalize(fileURLToPath(uri)).replace(/\/+$/, "") || "/";
+              if (this.isAgyWorkspaceAvailable(p)) return p;
+            } catch {
+              // ignore malformed URI fragment
+            }
+          }
+        } finally {
+          db.close();
+        }
+      } catch {
+        // ignore sqlite read issues
+      }
+    }
+    return "";
   }
 
   private scanAgySessions(maxCount: number, history = false): AgentSessionSummary[] {
@@ -4222,10 +4708,11 @@ export class AgentSessionHub extends EventEmitter {
       // Avoid parsing every transcript when the index already identifies the project.
       if (history && meta && (!c.transcriptPath || (meta.workspacePath &&
           (meta.title || this.readAgyAnnotationTitle(path.dirname(this.agyBrainDir), c.convId))))) {
+        const ws = meta.workspacePath || this.extractAgyWorkspaceFromDb(c.convId);
         out.push(this.enrichAgySessionWithMeta({
           sessionId: c.convId, backend: "agy", origin: "desktop", title: meta.title,
-          workspacePath: meta.workspacePath, status: meta.status, lastSummary: "",
-          updatedAtMs: c.mtimeMs, canContinue: Boolean(meta.workspacePath),
+          workspacePath: ws, status: meta.status, lastSummary: "",
+          updatedAtMs: c.mtimeMs, canContinue: Boolean(ws),
         }, meta));
         continue;
       }
@@ -4257,9 +4744,16 @@ export class AgentSessionHub extends EventEmitter {
 
       const summary = this.enrichAgySessionWithMeta(baseSummary, meta);
       if (history && !meta?.workspacePath && !baseSummary.workspacePath) {
-        summary.workspacePath = "";
-        summary.projectDisplayName = "未归属工作区";
-        summary.canContinue = false;
+        const recoveredWs = this.extractAgyWorkspaceFromDb(c.convId);
+        if (recoveredWs) {
+          summary.workspacePath = recoveredWs;
+          summary.projectDisplayName = path.basename(recoveredWs) || recoveredWs;
+          summary.canContinue = true;
+        } else {
+          summary.workspacePath = "";
+          summary.projectDisplayName = "未归属工作区";
+          summary.canContinue = false;
+        }
       }
       out.push(summary);
     }
@@ -4334,11 +4828,12 @@ export class AgentSessionHub extends EventEmitter {
       if (!this.hasAgyDatabase(conversationId)) return null;
       const meta = this.loadAgySummaryMetadata().get(conversationId);
       if (!meta || meta.killed || meta.nestingDepth > 0) return null;
+      const ws = meta.workspacePath || this.extractAgyWorkspaceFromDb(conversationId);
       return {
         session: this.enrichAgySessionWithMeta({
           sessionId: conversationId, backend: "agy", origin: "desktop", title: meta.title,
-          workspacePath: meta.workspacePath, status: meta.status, lastSummary: meta.preview,
-          updatedAtMs: meta.updatedAtMs, canContinue: true,
+          workspacePath: ws, status: meta.status, lastSummary: meta.preview,
+          updatedAtMs: meta.updatedAtMs, canContinue: Boolean(ws),
         }, meta),
         steps: [],
       };

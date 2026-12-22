@@ -1,6 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { apiGet, apiPost, deviceStatus, getWorkbenchSummary } from "../src/workbench/ui/scripts/api.js";
 import { renderSettingsView } from "../src/workbench/ui/scripts/views/settings.js";
+import {
+  buildMonthGridDays,
+  createMonthSwipeController,
+  shiftDateYmd,
+  shiftMonth,
+} from "../src/workbench/ui/scripts/views/calendar.js";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; });
@@ -211,11 +217,58 @@ test("live screen probe rejects stale, missing and changed routes before dispatc
   expect(sent).toBe(0);
 });
 
-test("locked and noninteractive phones wait, resume once, and never replay after cancel, timeout or route change", async () => {
+test("locked or screen-off phone automatically wakes/unlocks first and then executes the business action without manual prompt", async () => {
+  const originalDocument = globalThis.document;
+  const errors = [];
+  const notices = [];
+  const actions = [];
+  let click, notice;
+  let phoneUnlocked = false;
+  globalThis.document = {
+    getElementById: id => id === "toastHost" ? {appendChild(el) { notice = el; }} : null,
+    createElement: () => ({
+      setAttribute() {},
+      appendChild(el) { this.button = el; },
+      remove() { notice = null; },
+      set textContent(v) { this._t = v; notices.push(v); },
+      get textContent() { return this._t || ""; },
+    }),
+  };
+  globalThis.fetch = async (path, options) => {
+    if (path.endsWith("/summary")) return Response.json({ok:true, contacts:{老婆:{number:"18356106150",sim:"2"}}});
+    if (path.endsWith("/phone-screen")) {
+      return Response.json({ok:true, route:"lan", locked:!phoneUnlocked, interactive:phoneUnlocked});
+    }
+    const body = JSON.parse(options.body);
+    expect(body.screenRoute).toBe("lan");
+    actions.push(body);
+    if (body.params?.action === "unlock_screen") {
+      phoneUnlocked = true;
+      return Response.json({ok:true, result:{ok:true, action:"unlock_screen", unlocked:true, screenLocked:false, screenInteractive:true}});
+    }
+    return Response.json({ok:true, result:{ok:true, action:"call_phone", dialedOnly:true}});
+  };
+  try {
+    await renderOverviewView({isCurrent:()=>true, setContent(){}, bindClickHandler(fn){click=fn;},
+      toast(message, error){if (error) errors.push(message);}});
+    await click({dataset:{ov:"dial", number:"18356106150", sim:"2"}, textContent:"打开拨号盘"});
+    expect(errors).toEqual([]);
+    expect(actions.map(a => a.params?.action)).toEqual(["unlock_screen", "dial"]);
+    expect(notices.some(t => t.includes("正在自动亮屏解锁"))).toBe(true);
+    expect(notices.some(t => t.includes("请在手机上亮屏并解锁"))).toBe(false);
+    expect(notice).toBeNull();
+  } finally {
+    cancelScreenWait();
+    if (originalDocument === undefined) delete globalThis.document;
+    else globalThis.document = originalDocument;
+  }
+});
+
+test("when auto-unlock does not finish, falls back once to manual unlock wait and never replays after cancel, timeout or route change", async () => {
   const originalDocument = globalThis.document;
   const now = Date.now;
   const errors = [];
-  let click, notice, sent = 0, checks = 0;
+  let click, notice, businessSent = 0, unlockSent = 0, checks = 0;
   let mode = "resume";
   globalThis.document = {
     getElementById: id => id === "toastHost" ? {appendChild(el) { notice = el; }} : null,
@@ -230,8 +283,13 @@ test("locked and noninteractive phones wait, resume once, and never replay after
       return Response.json({ok:true, route:!first && mode === "changed" ? "new" : "old",
         locked:first && mode !== "changed", interactive:!first});
     }
-    expect(JSON.parse(options.body).screenRoute).toBe("old");
-    sent++;
+    const body = JSON.parse(options.body);
+    expect(body.screenRoute).toBe("old");
+    if (body.params?.action === "unlock_screen") {
+      unlockSent++;
+      return Response.json({ok:true, result:{ok:false, unlocked:false, error:"未配置解锁图案"}});
+    }
+    businessSent++;
     return Response.json({ok:true, result:{ok:true, screenLocked:mode === "relocked"}});
   };
   try {
@@ -240,17 +298,19 @@ test("locked and noninteractive phones wait, resume once, and never replay after
     const launch = () => click({dataset:{ov:"ctrl",ctrlAction:"launch_app",app:"wechat"}});
     const first = launch();
     await Bun.sleep(20);
-    expect(sent).toBe(0);
-    expect(notice.textContent).toContain("解锁");
+    expect(unlockSent).toBe(1);
+    expect(businessSent).toBe(0);
+    expect(notice.textContent).toContain("请在手机上亮屏并解锁");
     await first;
-    expect(sent).toBe(1);
+    expect(unlockSent).toBe(1);
+    expect(businessSent).toBe(1);
     expect(notice).toBeNull();
     checks = 0;
     const cancelled = launch();
     await Bun.sleep(20);
     notice.button.onclick();
     await cancelled;
-    expect(sent).toBe(1);
+    expect(businessSent).toBe(1);
     mode = "changed";
     checks = 0;
     await launch();
@@ -259,11 +319,11 @@ test("locked and noninteractive phones wait, resume once, and never replay after
     await launch();
     Date.now = now;
     expect(errors.at(-1)).toContain("超时");
-    expect(sent).toBe(1);
+    expect(businessSent).toBe(1);
     mode = "relocked";
     await launch();
     expect(errors.at(-1)).toContain("无法确认");
-    expect(sent).toBe(2);
+    expect(businessSent).toBe(2);
   } finally {
     cancelScreenWait();
     Date.now = now;
@@ -271,3 +331,63 @@ test("locked and noninteractive phones wait, resume once, and never replay after
     else globalThis.document = originalDocument;
   }
 }, 10000);
+
+test("calendar helpers and swipe gesture controller switch months once per flick or drag", async () => {
+  expect(shiftMonth("2026-12", 1)).toBe("2027-01");
+  expect(shiftMonth("2026-01", -1)).toBe("2025-12");
+  expect(shiftDateYmd("2026-12-31", 1)).toBe("2027-01-01");
+  expect(shiftDateYmd("2024-02-28", 1)).toBe("2024-02-29");
+
+  const grid = buildMonthGridDays("2026-12");
+  expect(grid.length).toBe(42);
+  expect(grid[0]?.ymd).toBe("2026-11-30");
+  expect(grid[0]?.inMonth).toBe(false);
+  expect(grid.find((c) => c.ymd === "2026-12-05")?.isWeekend).toBe(true);
+  expect(grid.find((c) => c.ymd === "2026-12-06")?.isWeekend).toBe(true);
+  expect(grid.find((c) => c.ymd === "2026-12-07")?.isWeekend).toBe(false);
+
+  const deltas = [];
+  const ctrl = createMonthSwipeController((d) => deltas.push(d), {
+    wheelThreshold: 40,
+    dragThreshold: 50,
+    cooldownMs: 30,
+    idleResetMs: 25,
+  });
+
+  try {
+    let prevented = false;
+    expect(ctrl.handleWheel({ deltaX: 4, deltaY: 32, preventDefault: () => { prevented = true; } })).toBe(false);
+    expect(prevented).toBe(false);
+    expect(deltas).toEqual([]);
+
+    // Horizontal trackpad flick + inertia tail triggers exactly ONCE
+    for (const dx of [18, 28, 22, 16, 12, 8]) {
+      expect(ctrl.handleWheel({ deltaX: dx, deltaY: 2, preventDefault: () => { prevented = true; } })).toBe(true);
+    }
+    expect(prevented).toBe(true);
+    expect(deltas).toEqual([1]);
+
+    // After idle reset + cooldown, swiping right switches to previous month (-1)
+    await Bun.sleep(45);
+    ctrl.handleWheel({ deltaX: -50, deltaY: 0, preventDefault: () => {} });
+    expect(deltas).toEqual([1, -1]);
+
+    // Pointer drag left -> next month (+1) and suppresses trailing click
+    const fakePreview = { style: { transform: "", transition: "" } };
+    ctrl.handlePointerDown({ pointerId: 1, pointerType: "mouse", button: 0, clientX: 200, clientY: 100 });
+    ctrl.handlePointerMove({ pointerId: 1, clientX: 120, clientY: 104 }, fakePreview);
+    expect(fakePreview.style.transform).toContain("translateX(");
+    expect(ctrl.handlePointerEnd({ pointerId: 1 }, fakePreview)).toBe(true);
+    expect(fakePreview.style.transform).toBe("");
+    expect(deltas).toEqual([1, -1, 1]);
+    expect(ctrl.shouldSuppressClick()).toBe(true);
+
+    // Short tap does not swipe
+    ctrl.handlePointerDown({ pointerId: 2, pointerType: "mouse", button: 0, clientX: 100, clientY: 100 });
+    ctrl.handlePointerMove({ pointerId: 2, clientX: 104, clientY: 101 }, fakePreview);
+    expect(ctrl.handlePointerEnd({ pointerId: 2 }, fakePreview)).toBe(false);
+    expect(deltas).toEqual([1, -1, 1]);
+  } finally {
+    ctrl.dispose();
+  }
+});

@@ -1735,6 +1735,9 @@ private fun ProactiveChiefSettingsPane(coordinator: CockpitRuntimeCoordinator) {
     val palette = OmsTheme.colors
     val config by coordinator.proactiveConfigFlow.collectAsState()
     val driveInfo by coordinator.proactiveDriveInfoFlow.collectAsState()
+    val personalSchedules by coordinator.personalSchedulesFlow.collectAsState()
+    val workflows by coordinator.workflowsFlow.collectAsState()
+    val workflowRoutines by coordinator.workflowRoutinesFlow.collectAsState()
     val isSyncing by coordinator.isSyncingProactiveConfigFlow.collectAsState()
     val activeTier by (OmsApplication.instance?.transportClient?.activeTierFlow?.collectAsState()
         ?: remember { mutableStateOf("DISCONNECTED") })
@@ -1956,7 +1959,540 @@ private fun ProactiveChiefSettingsPane(coordinator: CockpitRuntimeCoordinator) {
             }
         }
 
-        // 5. Quiet Hours
+        // 5. Prepare-then-Approve Background Pre-Processing & Open-Loop Tracker (v5.1)
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Text("后台预加工与未闭环追踪", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingSwitchRow(
+                    title = "会前自动预生成 1 页简报",
+                    subtitle = "会前提醒触发时自动串联邮件、知识库与待办生成要点，推到手机即看（只读不改文件）",
+                    checked = config.autoPreBriefEnabled,
+                    onCheckedChange = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(autoPreBriefEnabled = on))
+                    }
+                )
+                SettingSwitchRow(
+                    title = "重点邮件自动预起草回复",
+                    subtitle = "收到需回复邮件时在后台先备好草稿预览，绝不自动发送，点「审阅并发送」二次确认后才发出",
+                    checked = config.autoMailDraftEnabled,
+                    onCheckedChange = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(autoMailDraftEnabled = on))
+                    }
+                )
+                ProactiveTimeToggleRow(
+                    title = "承诺与日历手账闭环追踪",
+                    subtitle = "临期 60 分钟提醒 + 每日定时汇总超过 48h 未闭环承诺与往日未完成手账",
+                    enabled = config.openLoopTrackerEnabled,
+                    timeText = config.openLoopReviewTime,
+                    onToggle = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(openLoopTrackerEnabled = on))
+                    },
+                    onPickTime = {
+                        pickTime(config.openLoopReviewTime, 17, 30) { t ->
+                            coordinator.updateProactiveConfig(config.copy(openLoopReviewTime = t))
+                        }
+                    }
+                )
+            }
+        }
+
+        // 6. LLM Heartbeat Autonomous Patrol & Sleep Catch-Up Window
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Text("自主巡检（Heartbeat）与休眠补发", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingSwitchRow(
+                    title = "开启跨通道静默巡检",
+                    subtitle = "定时综合扫描未回急件、逾期待办、未闭环承诺与 Mac 异常任务，无高优事项时零打扰静默通过",
+                    checked = config.heartbeatEnabled,
+                    onCheckedChange = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(heartbeatEnabled = on))
+                    }
+                )
+                if (config.heartbeatEnabled) {
+                    SettingSwitchRow(
+                        title = "仅工作日巡检",
+                        subtitle = "关闭后周末同样按计划时段静默巡检",
+                        checked = config.heartbeatWeekdaysOnly,
+                        onCheckedChange = { on ->
+                            coordinator.vibrateTick()
+                            coordinator.updateProactiveConfig(config.copy(heartbeatWeekdaysOnly = on))
+                        }
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("每日巡检推送上限", color = palette.textSecondary, fontSize = 13.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(1, 2, 3).forEach { cap ->
+                                val selected = config.heartbeatMaxDailyCards == cap
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) palette.accent else palette.subtleSurface)
+                                        .border(
+                                            1.dp,
+                                            if (selected) palette.accent else palette.hairline,
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .omsBounceClick {
+                                            coordinator.vibrateTick()
+                                            coordinator.updateProactiveConfig(config.copy(heartbeatMaxDailyCards = cap))
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "${cap}条",
+                                        color = if (selected) Color.White else palette.textSecondary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text("巡检时间点（点击可改时）", color = palette.textSecondary, fontSize = 12.5.sp)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        config.heartbeatTimes.take(3).forEachIndexed { index, hhmm ->
+                            ProactiveTimeChip(
+                                label = hhmm,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    val fallbackH = when (index) {
+                                        0 -> 10
+                                        1 -> 15
+                                        else -> 21
+                                    }
+                                    pickTime(hhmm, fallbackH, if (index == 2) 0 else 30) { picked ->
+                                        val nextTimes = config.heartbeatTimes.toMutableList()
+                                        if (index < nextTimes.size) {
+                                            nextTimes[index] = picked
+                                            coordinator.updateProactiveConfig(config.copy(heartbeatTimes = nextTimes.distinct()))
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text("Mac 休眠补发窗口", color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("合盖休眠错过整点后，在窗口内醒来仍会补发一次", color = palette.textTertiary, fontSize = 11.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(30, 90, 180).forEach { mins ->
+                            val selected = config.catchUpGraceMinutes == mins
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) palette.accent else palette.subtleSurface)
+                                    .border(
+                                        1.dp,
+                                        if (selected) palette.accent else palette.hairline,
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .omsBounceClick {
+                                        coordinator.vibrateTick()
+                                        coordinator.updateProactiveConfig(config.copy(catchUpGraceMinutes = mins))
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = "${mins}分",
+                                    color = if (selected) Color.White else palette.textSecondary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                SettingSwitchRow(
+                    title = "注意力预算与负反馈自学习",
+                    subtitle = "超出每日预算的低优卡片自动折叠进早晚摘要；连续跳过同主题例会后自动静默（可在记忆中心随时恢复）",
+                    checked = config.attentionLearningEnabled,
+                    onCheckedChange = { on ->
+                        coordinator.vibrateTick()
+                        coordinator.updateProactiveConfig(config.copy(attentionLearningEnabled = on))
+                    }
+                )
+                if (config.attentionLearningEnabled) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("每日非紧急推送上限", color = palette.textSecondary, fontSize = 13.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(5, 8, 12).forEach { cap ->
+                                val selected = config.dailyNonUrgentBudget == cap
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) palette.accent else palette.subtleSurface)
+                                        .border(
+                                            1.dp,
+                                            if (selected) palette.accent else palette.hairline,
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .omsBounceClick {
+                                            coordinator.vibrateTick()
+                                            coordinator.updateProactiveConfig(config.copy(dailyNonUrgentBudget = cap))
+                                        }
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "${cap}条",
+                                        color = if (selected) Color.White else palette.textSecondary,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Personal Scheduled Tasks & Watchers
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "个人定时与条件盯办 (${personalSchedules.size})",
+                        color = palette.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (macConnected) {
+                        Text(
+                            text = "刷新",
+                            color = palette.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .omsBounceClick {
+                                    coordinator.vibrateTick()
+                                    coordinator.refreshPersonalSchedules()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "可直接在「随行助理」对话中用自然语言创建（如“每周五16点总结本周邮件与待办”或“帮我盯着某网页更新”）",
+                    color = palette.textTertiary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
+                )
+                if (personalSchedules.isEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = if (macConnected) "暂无已配置的个人定时或监控任务" else "连接 Mac 后查看你的个人定时任务",
+                        color = palette.textTertiary,
+                        fontSize = 12.sp
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        personalSchedules.take(12).forEach { sched ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.subtleSurface)
+                                    .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(
+                                                text = sched.title,
+                                                color = palette.textPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = listOfNotNull(
+                                                    sched.scheduleSummary.ifBlank { sched.kind },
+                                                    sched.lastSummary.takeIf { it.isNotBlank() }
+                                                ).joinToString(" · "),
+                                                color = palette.textTertiary,
+                                                fontSize = 11.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Switch(
+                                            checked = sched.enabled,
+                                            onCheckedChange = { on ->
+                                                coordinator.vibrateTick()
+                                                coordinator.togglePersonalScheduleEnabled(sched.id, on)
+                                            }
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "立即运行",
+                                            color = palette.accent,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .omsBounceClick {
+                                                    coordinator.vibrateTick()
+                                                    coordinator.runPersonalScheduleNow(sched.id)
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "删除",
+                                            color = palette.danger,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .omsBounceClick {
+                                                    coordinator.vibrateTick()
+                                                    coordinator.deletePersonalSchedule(sched.id)
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8. Durable Personal Workflows & Saved Routines (v5.3)
+        item {
+            OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "个人工作流与常用模板 (${workflows.size} / ${workflowRoutines.size})",
+                        color = palette.textPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (macConnected) {
+                        Text(
+                            text = "刷新",
+                            color = palette.accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .omsBounceClick {
+                                    coordinator.vibrateTick()
+                                    coordinator.refreshWorkflows()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "持久化异步执行、支持跨重启断点拍板；成功流程可另存为常用模板一键复用",
+                    color = palette.textTertiary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
+                )
+                if (workflows.isEmpty() && workflowRoutines.isEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = if (macConnected) "暂无进行中的个人工作流或模板" else "连接 Mac 后管理持久化工作流",
+                        color = palette.textTertiary,
+                        fontSize = 12.sp
+                    )
+                } else {
+                    if (workflows.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            workflows.take(6).forEach { wf ->
+                                val statusText = when (wf.status) {
+                                    "waiting_user" -> "待你拍板"
+                                    "running" -> "推进中"
+                                    "completed" -> "已完成"
+                                    "cancelled" -> "已取消"
+                                    "failed" -> "异常"
+                                    else -> wf.status
+                                }
+                                val statusColor = when (wf.status) {
+                                    "waiting_user" -> Color(0xFFF59E0B)
+                                    "completed" -> Color(0xFF10B981)
+                                    "failed" -> palette.danger
+                                    else -> palette.accent
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.subtleSurface)
+                                        .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = wf.title,
+                                                color = palette.textPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                            )
+                                            Text(
+                                                text = "$statusText · ${minOf(wf.currentStepIndex + 1, wf.totalSteps)}/${wf.totalSteps}",
+                                                color = statusColor,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (wf.status == "waiting_user") {
+                                                Text(
+                                                    text = "批准继续",
+                                                    color = palette.accent,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .omsBounceClick {
+                                                            coordinator.vibrateTick()
+                                                            coordinator.performWorkflowAction("approve", workflowId = wf.workflowId)
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                                Text(
+                                                    text = "取消",
+                                                    color = palette.danger,
+                                                    fontSize = 11.5.sp,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .omsBounceClick {
+                                                            coordinator.vibrateTick()
+                                                            coordinator.performWorkflowAction("cancel", workflowId = wf.workflowId)
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                            if (wf.status == "completed") {
+                                                Text(
+                                                    text = "存为模板",
+                                                    color = palette.accent,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .omsBounceClick {
+                                                            coordinator.vibrateTick()
+                                                            coordinator.performWorkflowAction("save_routine", workflowId = wf.workflowId, routineName = wf.title)
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (workflowRoutines.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text("常用流程模板", color = palette.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            workflowRoutines.take(6).forEach { rtn ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(palette.subtleSurface)
+                                        .border(1.dp, palette.hairline, RoundedCornerShape(9.dp))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                        Text(rtn.name, color = palette.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text("${rtn.stepCount} 步 · 已复用 ${rtn.runCount} 次", color = palette.textTertiary, fontSize = 11.sp)
+                                    }
+                                    Text(
+                                        text = "立即运行",
+                                        color = palette.accent,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .omsBounceClick {
+                                                coordinator.vibrateTick()
+                                                coordinator.performWorkflowAction("run_routine", routineId = rtn.routineId)
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 9. Quiet Hours
         item {
             OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text("夜间免打扰静默时段", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
@@ -1996,13 +2532,13 @@ private fun ProactiveChiefSettingsPane(coordinator: CockpitRuntimeCoordinator) {
             }
         }
 
-        // 6. One-Tap Live Test Push
+        // 8. One-Tap Live Test Push
         item {
             OmsSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text("即时体验与测试", color = palette.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "立即让 Mac 向「随行助理」推送一条测试卡片，验证通知与交互按钮",
+                    text = "立即让 Mac 向「随行助理」推送一条测试卡片，验证通知、自主巡检与交互按钮",
                     color = palette.textTertiary,
                     fontSize = 12.sp
                 )
@@ -2036,6 +2572,39 @@ private fun ProactiveChiefSettingsPane(coordinator: CockpitRuntimeCoordinator) {
                         onClick = {
                             coordinator.vibrateTick()
                             coordinator.triggerProactiveTestCard("mail")
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OmsSecondaryButton(
+                        label = "测巡检",
+                        height = 34.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            coordinator.vibrateTick()
+                            coordinator.triggerProactiveTestCard("heartbeat")
+                        }
+                    )
+                    OmsSecondaryButton(
+                        label = "测闭环",
+                        height = 34.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            coordinator.vibrateTick()
+                            coordinator.triggerProactiveTestCard("open_loop")
+                        }
+                    )
+                    OmsSecondaryButton(
+                        label = "测工作流",
+                        height = 34.dp,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            coordinator.vibrateTick()
+                            coordinator.triggerProactiveTestCard("workflow")
                         }
                     )
                 }

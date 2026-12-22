@@ -20,7 +20,8 @@ export async function handleWorkbenchCalendarRequest(
 
   if (url.pathname === "/api/workbench/calendar/month" && req.method === "GET") {
     const month = url.searchParams.get("month") || formatLocalDateYmd().slice(0, 7);
-    const overview = daemon.calendarJournal.getMonthOverview(month);
+    const includeAdjacent = url.searchParams.get("includeAdjacent") === "1";
+    const overview = daemon.calendarJournal.getMonthOverview(month, { includeAdjacent });
     return jsonResponse({ ok: true, ...overview });
   }
 

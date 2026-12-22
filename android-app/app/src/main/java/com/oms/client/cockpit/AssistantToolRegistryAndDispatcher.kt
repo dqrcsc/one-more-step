@@ -347,8 +347,180 @@ object AssistantToolCatalog {
                     "refreshRadar" to boolProp("是否同时刷新 HuggingFace 榜单")
                 )
             )
+        ),
+        AssistantToolSpec(
+            name = "chief_schedule_manage",
+            description = "管理用户通过自然语言设定的个人定时提醒、周期 Cron 任务（如每周五下午4点汇总、每天早9点提醒）以及条件监控盯办（网页更新监控 url_watch、指定发件人或关键词邮件盯办 mail_watch）。支持列出、创建、更新、暂停、恢复、删除和立即执行。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "action" to stringProp("list | create | update | pause | resume | delete | run_now"),
+                    "id" to stringProp("操作已有任务时的任务 ID（update/pause/resume/delete/run_now 必填）"),
+                    "title" to stringProp("简短清晰的任务标题，如「周五复盘本周工作」「盯紧某网页发布更新」"),
+                    "kind" to stringProp("once（一次性定时）| cron（周期计划）| watcher（周期条件监控）"),
+                    "cronExpr" to stringProp("标准 5 段 Cron 表达式（分 时 日 月 周），如每周五16:00为 '0 16 * * 5'，工作日9:00为 '0 9 * * 1-5'"),
+                    "runAtIso" to stringProp("一次性任务的 ISO-8601 本地或带时区触发时间，如 '2026-12-23T15:00:00+08:00'"),
+                    "delayMinutes" to intProp("一次性任务相对当前时间的延迟分钟数（如两小时后填 120）"),
+                    "intervalMinutes" to intProp("条件监控（watcher）的轮询间隔分钟数（15~1440，默认 60）"),
+                    "actionKind" to stringProp("reminder（直接提醒）| chief_prompt（定时生成综合摘要）| agent_dispatch（定时派 Mac Agent 执行）| url_watch（网页变化监控）| mail_watch（邮件条件盯办）"),
+                    "message" to stringProp("提醒正文内容"),
+                    "prompt" to stringProp("定时执行或生成摘要时的具体指令"),
+                    "url" to stringProp("url_watch 监控的公网 http/https 网址"),
+                    "keyword" to stringProp("url_watch 或 mail_watch 关注的关键词"),
+                    "sender" to stringProp("mail_watch 关注的发件人姓名或邮箱"),
+                    "projectQuery" to stringProp("agent_dispatch 可选的目标 Mac 项目名或路径"),
+                    "backend" to stringProp("agent_dispatch 可选执行引擎：agy | codex"),
+                    "quietPolicy" to stringProp("respect（默认遵守夜间免打扰）| urgent_bypass（重要提醒突破静默）")
+                ),
+                required = listOf("action")
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_heartbeat_run",
+            description = "立即执行一次跨通道主动参谋巡检（Heartbeat Patrol），综合扫描超18小时未回复的重要邮件、钉钉逾期待办、未闭环承诺和 Mac 后台异常/卡住任务，并给出高价值行动建议。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "emitCard" to boolProp("是否同时作为主动卡片推送到通知栏，对话中直接回复时传 false（默认 false）")
+                )
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_commitment_action",
+            description = "管理和闭环用户的个人承诺/未闭环事项（SecretaryCore commitments）：列出开放承诺、标记完成(done)、顺延提醒(snooze)、放弃删除(dismiss)或转派 Mac 后台智能体推进(dispatch)。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "action" to stringProp("list | done | snooze | dismiss | dispatch"),
+                    "commitmentId" to stringProp("目标承诺 ID（done/snooze/dismiss/dispatch 必填）"),
+                    "snoozeHours" to intProp("顺延小时数（1~168，默认 24）"),
+                    "includeDone" to boolProp("list 时是否包含已完成承诺，默认 false"),
+                    "prompt" to stringProp("dispatch 时附加给 Mac Agent 的具体推进指令"),
+                    "backend" to stringProp("dispatch 可选执行引擎：agy | codex")
+                ),
+                required = listOf("action")
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_journal_done",
+            description = "对 Mac 端同步的日历手账条目执行闭环操作：标记完成/未完成，或顺延到明天/指定日期。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "entryId" to stringProp("日历手账条目 ID"),
+                    "done" to boolProp("true 标为完成，false 恢复未完成（默认 true）"),
+                    "snoozeToTomorrow" to boolProp("传 true 将该手账顺延至明天"),
+                    "snoozeToDate" to stringProp("顺延到指定日期 YYYY-MM-DD")
+                ),
+                required = listOf("entryId")
+            )
+        ),
+
+        // Domain 7 (v5.3): On-Demand Mac Skill/MCP Discovery & Durable Multi-Step Workflows
+        AssistantToolSpec(
+            name = "mac_skill_search",
+            description = "按需检索家里 Mac 上已安装的 Codex Skills、外部 MCP 服务和长尾参谋能力（如百度地图/高德/微信读书/3D打印/YouTube字幕/翻译/HuggingFace/Drive 等），返回 Top-K 可调用工具 ID 与参数提示。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "query" to stringProp("能力需求或关键词，如「微信读书」「翻译」「高德地图」「HuggingFace」「论文」"),
+                    "limit" to intProp("返回条数上限，默认 5")
+                ),
+                required = listOf("query")
+            )
+        ),
+        AssistantToolSpec(
+            name = "mac_skill_invoke",
+            description = "调用通过 mac_skill_search 发现的 Mac Skill、MCP 工具或长尾参谋能力。涉及对外写入的工具必须先获用户确认再传 confirmed=true。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "toolId" to stringProp("由 mac_skill_search 返回的工具 ID，如 'skill:weread-skills' / 'chief:chief_hf_radar' / 'mcp:xxx'"),
+                    "argsJson" to stringProp("可选 JSON 对象字符串形式的调用参数"),
+                    "prompt" to stringProp("调用 Skill 时的自然语言任务需求"),
+                    "confirmed" to boolProp("仅当该工具为 write_confirm 且用户已明确确认时传 true")
+                ),
+                required = listOf("toolId")
+            )
+        ),
+        AssistantToolSpec(
+            name = "chief_workflow_manage",
+            description = "管理 Mac 持久化多步异步工作流（支持跨重启断点续跑、发手机审批卡等待拍板、以及将成功流程另存为个人常用模板 Saved Routine）。适合跨多步或需中途人工拍板的复杂私人事务。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "action" to stringProp("list | create | approve | cancel | resume | save_routine | list_routines | run_routine"),
+                    "workflowId" to stringProp("已有工作流 ID（approve/cancel/resume/save_routine 必填）"),
+                    "title" to stringProp("工作流标题（create 时填）"),
+                    "goal" to stringProp("工作流总目标描述（create 时填）"),
+                    "stepsJson" to stringProp("可选 JSON 数组定义步骤：[{\"name\":\"...\",\"kind\":\"chief_tool|skill_invoke|llm_synthesize|user_approval|mac_agent\",\"toolName\":\"...\",\"prompt\":\"...\",\"approvalQuestion\":\"...\"}]"),
+                    "decisionNote" to stringProp("批准或取消时的补充意见"),
+                    "routineName" to stringProp("另存常用模板时的名称"),
+                    "routineId" to stringProp("run_routine 时的模板 ID")
+                ),
+                required = listOf("action")
+            )
         )
     )
+
+    /**
+     * v5.3 Lean always-on core tool set (12 tools) cutting default prompt tool schema size by >= 40%.
+     * Long-tail local tools auto-mount on intent keywords, while Mac Skills/MCP/long-tail Chief tools
+     * are discovered on demand via `mac_skill_search` + `mac_skill_invoke`.
+     */
+    val CORE_TOOL_NAMES: Set<String> = linkedSetOf(
+        "vault_and_chisu_search",
+        "memory_manage",
+        "todo_manage",
+        "phone_launch_app",
+        "phone_call_contact",
+        "mac_agent_dispatch",
+        "chief_check_mail",
+        "chief_check_schedule",
+        "chief_schedule_manage",
+        "mac_skill_search",
+        "mac_skill_invoke",
+        "chief_workflow_manage"
+    )
+
+    val CORE_TOOLS: List<AssistantToolSpec> = ALL_TOOLS.filter { it.name in CORE_TOOL_NAMES }
+
+    private val TOOLS_BY_NAME: Map<String, AssistantToolSpec> = ALL_TOOLS.associateBy { it.name }
+
+    fun selectToolsForTurn(userMessage: String): List<AssistantToolSpec> {
+        val text = userMessage.trim().lowercase()
+        if (text.isBlank()) return CORE_TOOLS
+
+        val selected = LinkedHashMap<String, AssistantToolSpec>()
+        for (t in CORE_TOOLS) selected[t.name] = t
+
+        fun add(vararg names: String) {
+            for (n in names) TOOLS_BY_NAME[n]?.let { selected[n] = it }
+        }
+
+        if (Regex("(闹钟|叫醒|定时响)").containsMatchIn(text)) add("alarm_set")
+        if (Regex("(日历|日程|安排|手账|记一下|记在|记事|行程)").containsMatchIn(text)) {
+            add("calendar_query", "calendar_add", "calendar_journal_add", "calendar_journal_list", "chief_journal_done")
+        }
+        if (Regex("(导航|路线|怎么去|高德|地图)").containsMatchIn(text)) add("phone_navigate_map")
+        if (Regex("(https?://|youtube|github|网址|网页|伴读)").containsMatchIn(text)) add("phone_open_webapp")
+        if (Regex("(视频|短片|vlog|mv|拍片|分镜)").containsMatchIn(text)) add("studio_plan_video")
+        if (Regex("(写歌|作曲|编曲|配乐|背景音乐|歌词)").containsMatchIn(text)) add("studio_plan_song")
+        if (Regex("(邮件|草稿|回复|归档|发信|已读|mail)").containsMatchIn(text)) add("chief_mail_action")
+        if (Regex("(会议|会前|备会|提纲|开会)").containsMatchIn(text)) add("chief_prepare_meeting")
+        if (Regex("(huggingface|hf|开源模型|热门模型|新模型)").containsMatchIn(text)) add("chief_hf_radar")
+        if (Regex("(drive|google|论文|调研|换一篇|精读)").containsMatchIn(text)) add("chief_drive_radar", "chief_drive_search")
+        if (Regex("(简报|晨报|晚报|今日安排|汇总)").containsMatchIn(text)) add("chief_daily_brief")
+        if (Regex("(巡检|漏掉|遗漏|全局检查)").containsMatchIn(text)) add("chief_heartbeat_run")
+        if (Regex("(承诺|未闭环|顺延|清账|逾期)").containsMatchIn(text)) add("chief_commitment_action", "chief_journal_done")
+        if (Regex("(路由|分工|主力|默认派给|绑定项目|配额)").containsMatchIn(text)) add("routing_policy_manage")
+        if (Regex("(项目|工作区|diff|进度|锁屏|点亮|解锁|防休眠|盯办|mac)").containsMatchIn(text)) {
+            add("mac_list_workspaces", "mac_agent_inspect_diff", "mac_device_control", "assistant_watch_task")
+        }
+
+        return selected.values.toList()
+    }
+
+    fun estimateSchemaChars(tools: List<AssistantToolSpec>): Int {
+        var total = 0
+        for (t in tools) {
+            total += t.name.length + t.description.length + t.parametersSchema.toString().length
+        }
+        return total
+    }
 
     /**
      * Fuzzy matches a natural-language project reference (e.g. "oms", "one more step", "青简")

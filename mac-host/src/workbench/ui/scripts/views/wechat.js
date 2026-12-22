@@ -20,6 +20,14 @@ function getCurrentDocText() {
   return d.article?.short_summary || d.article?.digest || "";
 }
 
+function getCurrentDocHtml() {
+  const d = wxState.articleDetail;
+  if (!d) return "";
+  if (wxState.docMode === "source") return d.sourceHtml || "";
+  if (wxState.docMode === "note") return d.noteHtml || "";
+  return d.summaryHtml || "";
+}
+
 export async function renderWeChatView(ctx, params = {}) {
   const overview = await apiGet("/api/wechat/overview").catch(() => ({ ok: false, offline: true }));
   if (!ctx.isCurrent()) return;
@@ -96,7 +104,7 @@ export async function renderWeChatView(ctx, params = {}) {
                 (t) => `
               <div class="list-item">
                 <div style="font-weight:600;font-size:12.5px;">${escapeHtml(t.user_text || "速记对话")}</div>
-                <div class="muted" style="font-size:12px;margin-top:5px;white-space:pre-wrap;">${escapeHtml(String(t.assistant_reply || "").slice(0, 280))}</div>
+                <div class="md-compact" style="margin-top:6px;">${renderMarkdown(String(t.assistant_reply || "").slice(0, 600), { showFrontmatter: false })}</div>
               </div>`
               )
               .join("") || `<div class="empty-state">暂无速记与对话</div>`
@@ -114,6 +122,7 @@ export async function renderWeChatView(ctx, params = {}) {
               .join("") || `<div class="empty-state">暂无定时提醒与早报</div>`;
 
     const docText = getCurrentDocText();
+    const docHtml = getCurrentDocHtml();
     const articleTitle = wxState.articleDetail?.article?.title || wxState.articleDetail?.title || wxState.articles.find((a) => a.id === wxState.selectedArticleId)?.title || "选择左侧文章开始阅读";
 
     const readerHtml =
@@ -139,10 +148,12 @@ export async function renderWeChatView(ctx, params = {}) {
               <button class="btn btn-ghost btn-sm" data-wx="toggle-raw">${wxState.rawMode ? "切换富文本阅读" : "查看 Markdown 源码"}</button>
             </div>
             ${
-              loading ? "正在读取文章…" : loadError ? `<div role="alert">${escapeHtml(loadError)} <button class="btn btn-sm" data-wx="retry">重试</button></div>` : docText
+              loading ? "正在读取文章…" : loadError ? `<div role="alert">${escapeHtml(loadError)} <button class="btn btn-sm" data-wx="retry">重试</button></div>` : (docText || docHtml)
                 ? wxState.rawMode
-                  ? `<pre class="mono" style="white-space:pre-wrap;font-size:12px;background:var(--bg-surface-2);padding:12px;border-radius:8px;">${escapeHtml(docText)}</pre>`
-                  : renderMarkdown(docText)
+                  ? `<pre class="mono" style="white-space:pre-wrap;font-size:12px;background:var(--bg-surface-2);padding:12px;border-radius:8px;overflow-x:auto;">${escapeHtml(docText)}</pre>`
+                  : docHtml
+                    ? `<div class="md-body">${docHtml}</div>`
+                    : renderMarkdown(docText)
                 : `<div class="empty-state">当前模式暂无内容</div>`
             }
           </div>

@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
+import com.oms.client.cockpit.EntityMemoryUi
 import com.oms.client.cockpit.LivingMemoryEntryUi
 import com.oms.client.cockpit.MemoryDimensionUi
 import com.oms.client.ui.theme.OmsCircleIconButton
@@ -77,6 +78,8 @@ fun MemoryCenterModal(
     var editorText by remember { mutableStateOf("") }
     var editorDimension by remember { mutableStateOf(MemoryDimensionUi.WORKFLOW) }
     var editorPinned by remember { mutableStateOf(false) }
+    var aliasTargetEntity by remember { mutableStateOf<EntityMemoryUi?>(null) }
+    var aliasInputText by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit, macConnected) {
         coordinator.refreshMemoryCenter()
@@ -98,6 +101,21 @@ fun MemoryCenterModal(
     val vaultCount = snapshot.vaultAnchors.size
     val pinnedCount = remember(snapshot) {
         snapshot.profileEntries.count { it.pinned }
+    }
+    val entityCount = snapshot.entities.size
+    val attentionRulesCount = remember(snapshot.attentionSnapshot) {
+        val a = snapshot.attentionSnapshot
+        if (a == null) 0 else a.mutedMeetings.size + a.throttledKinds.size
+    }
+    val filteredEntities = remember(snapshot.entities, searchQuery) {
+        val q = searchQuery.trim().lowercase(Locale.ROOT)
+        if (q.isEmpty()) snapshot.entities
+        else snapshot.entities.filter { e ->
+            e.canonicalName.lowercase(Locale.ROOT).contains(q) ||
+                e.aliases.any { it.lowercase(Locale.ROOT).contains(q) } ||
+                e.summary.lowercase(Locale.ROOT).contains(q) ||
+                e.topEdges.any { it.snippet.lowercase(Locale.ROOT).contains(q) }
+        }
     }
 
     val filteredList = remember(allCombined, filterTab, searchQuery) {
@@ -275,6 +293,8 @@ fun MemoryCenterModal(
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 OmsTogglePill("全部 (${allCombined.size})", filterTab == "ALL", onClick = { filterTab = "ALL" })
+                OmsTogglePill("人物与项目 ($entityCount)", filterTab == "ENTITIES", onClick = { filterTab = "ENTITIES" })
+                OmsTogglePill("主动自学习 ($attentionRulesCount)", filterTab == "ATTENTION", onClick = { filterTab = "ATTENTION" })
                 if (pinnedCount > 0) {
                     OmsTogglePill("核心置顶 ($pinnedCount)", filterTab == "PINNED", onClick = { filterTab = "PINNED" })
                 }
@@ -286,13 +306,128 @@ fun MemoryCenterModal(
                 OmsTogglePill("知识库 ($vaultCount)", filterTab == "VAULT", onClick = { filterTab = "VAULT" })
             }
 
-            // Memory List
+            // Memory List / Entity Graph / Attention Self-Learning Views
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
-                if (filteredList.isEmpty()) {
+                if (filterTab == "ENTITIES") {
+                    if (filteredEntities.isEmpty()) {
+                        item(key = "empty_entities") {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 44.dp, horizontal = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("暂未建立人物与项目关联图谱", color = palette.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = "连接 Mac 后会自动从邮件、钉钉会议、Mac 项目、待办承诺与 Vault 笔记中构建跨源实体关联，支持别名查询。",
+                                    color = palette.textTertiary,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                        }
+                    } else {
+                        items(items = filteredEntities, key = { "ent_${it.entityId}" }) { ent ->
+                            EntityMemoryCard(
+                                entity = ent,
+                                onAddAlias = {
+                                    aliasTargetEntity = ent
+                                    aliasInputText = ""
+                                },
+                                onDelete = {
+                                    coordinator.deleteMemoryEntity(ent.entityId)
+                                    OmsFeedbackController.show("已移除实体「${ent.canonicalName}」", OmsToastKind.INFO)
+                                }
+                            )
+                        }
+                    }
+                } else if (filterTab == "ATTENTION") {
+                    val att = snapshot.attentionSnapshot
+                    item(key = "attention_budget_summary") {
+                        OmsSurfaceCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+                            Text("今日主动注意力预算", color = palette.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = if (att != null) {
+                                    "今日非紧急卡片已用 ${att.todayNonUrgentUsed} / ${att.dailyNonUrgentBudget} 条 · 当前折叠待汇总 ${att.foldedCount} 条"
+                                } else {
+                                    "连上 Mac 后可查看今日非紧急推送预算与自动学习规则"
+                                },
+                                color = palette.textSecondary,
+                                fontSize = 12.5.sp
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "紧急邮件与你显式设定的定时任务不占预算；超出预算的低优卡片会自动折叠进早晚摘要，绝不刷屏。",
+                                color = palette.textTertiary,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.5.sp
+                            )
+                        }
+                    }
+                    if (att == null || (att.mutedMeetings.isEmpty() && att.throttledKinds.isEmpty())) {
+                        item(key = "attention_empty_rules") {
+                            OmsSurfaceCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+                                Text("暂无自动静默或降频规则", color = palette.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "当你对同一周期性例会连续 2 次点击「不用准备」，或某类非紧急卡片连续 4 次超过 6 小时未理会，系统会自动收敛并在这里透明展示，随时可一键恢复。",
+                                    color = palette.textTertiary,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.5.sp
+                                )
+                            }
+                        }
+                    } else {
+                        items(items = att.mutedMeetings, key = { "muted_${it.pattern}" }) { muted ->
+                            OmsSurfaceCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(13.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                        Text("已静默例会：${muted.titleSample}", color = palette.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(muted.reason, color = palette.textTertiary, fontSize = 11.5.sp)
+                                    }
+                                    OmsSecondaryButton(
+                                        label = "恢复提醒",
+                                        height = 30.dp,
+                                        onClick = {
+                                            coordinator.unmuteAttentionMeeting(muted.pattern)
+                                            OmsFeedbackController.show("已恢复「${muted.titleSample}」会前提醒", OmsToastKind.SUCCESS)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        items(items = att.throttledKinds, key = { "throt_${it.kind}" }) { throt ->
+                            OmsSurfaceCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(13.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                        Text("已折叠类别：${throt.kind}", color = palette.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(throt.reason, color = palette.textTertiary, fontSize = 11.5.sp)
+                                    }
+                                    OmsSecondaryButton(
+                                        label = "恢复直推",
+                                        height = 30.dp,
+                                        onClick = {
+                                            coordinator.unthrottleAttentionKind(throt.kind)
+                                            OmsFeedbackController.show("已恢复「${throt.kind}」正常推送", OmsToastKind.SUCCESS)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (filteredList.isEmpty()) {
                     item(key = "empty_memory") {
                         Column(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 48.dp, horizontal = 24.dp),
@@ -358,6 +493,63 @@ fun MemoryCenterModal(
                 }
             }
         }
+    }
+
+    val aliasEnt = aliasTargetEntity
+    if (aliasEnt != null) {
+        AlertDialog(
+            onDismissRequest = { aliasTargetEntity = null },
+            containerColor = palette.composer,
+            title = {
+                Text(
+                    text = "为「${aliasEnt.canonicalName}」添加别名",
+                    color = palette.textPrimary,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "添加常用称呼或缩写后（如「老王」「OMS」），提问时会自动跨邮件/会议/项目/知识库召回关联内容。",
+                        color = palette.textTertiary,
+                        fontSize = 12.sp
+                    )
+                    BasicTextField(
+                        value = aliasInputText,
+                        onValueChange = { aliasInputText = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = palette.textPrimary, fontSize = 13.5.sp),
+                        cursorBrush = SolidColor(palette.accent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.subtleSurface)
+                            .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val clean = aliasInputText.trim()
+                        if (clean.isNotEmpty()) {
+                            coordinator.addMemoryEntityAlias(aliasEnt.entityId, clean)
+                            OmsFeedbackController.show("已添加别名「$clean」", OmsToastKind.SUCCESS)
+                        }
+                        aliasTargetEntity = null
+                    }
+                ) {
+                    Text("保存", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { aliasTargetEntity = null }) {
+                    Text("取消", color = palette.textTertiary)
+                }
+            }
+        )
     }
 
     if (showAddOrEditDialog) {
@@ -617,6 +809,116 @@ private fun MemoryEntryCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun EntityMemoryCard(
+    entity: EntityMemoryUi,
+    onAddAlias: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val palette = OmsTheme.colors
+    val typeLabel = when (entity.type) {
+        "person" -> "人物"
+        "project" -> "项目"
+        "organization" -> "组织"
+        else -> "主题"
+    }
+    val typeTint = when (entity.type) {
+        "person" -> palette.accent
+        "project" -> palette.success
+        else -> palette.textSecondary
+    }
+    OmsSurfaceCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(13.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    text = typeLabel,
+                    color = typeTint,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(typeTint.copy(alpha = 0.14f))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+                Text(
+                    text = entity.canonicalName,
+                    color = palette.textPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${entity.edgeCount} 条关联",
+                    color = palette.textTertiary,
+                    fontSize = 11.sp
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                OmsSecondaryButton(label = "加别名", height = 26.dp, onClick = onAddAlias)
+                OmsCircleIconButton(
+                    icon = OmsIcons.Trash,
+                    contentDescription = "删除实体",
+                    size = 26.dp,
+                    iconSize = 13.dp,
+                    contentColor = palette.danger,
+                    onClick = onDelete
+                )
+            }
+        }
+        if (entity.aliases.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = "别名：${entity.aliases.take(6).joinToString(" · ")}",
+                color = palette.textTertiary,
+                fontSize = 11.5.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (entity.summary.isNotBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = entity.summary,
+                color = palette.textSecondary,
+                fontSize = 12.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (entity.topEdges.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                entity.topEdges.take(3).forEach { edge ->
+                    val relLabel = when (edge.relation) {
+                        "sent_mail" -> "邮件"
+                        "attended_meeting" -> "会议"
+                        "owns_project" -> "项目"
+                        "mentioned_in_vault" -> "知识库"
+                        "has_commitment" -> "待办"
+                        else -> edge.relation
+                    }
+                    Text(
+                        text = "· [$relLabel] ${edge.snippet}",
+                        color = palette.textTertiary,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }

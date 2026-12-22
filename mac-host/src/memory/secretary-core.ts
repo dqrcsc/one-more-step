@@ -848,13 +848,42 @@ export class SecretaryCore {
     };
   }
 
-  public listCommitments(includeDone = true): SecretaryCommitmentItem[] {
+  public listCommitments(includeDone = true, nowMs = Date.now()): SecretaryCommitmentItem[] {
     const all = this.loadState().commitments;
-    const filtered = includeDone ? all : all.filter((c) => c.status === "open");
+    const isActionableOpen = (c: SecretaryCommitmentItem) =>
+      c.status === "open" ||
+      (c.status === "snoozed" && typeof c.snoozedUntilMs === "number" && c.snoozedUntilMs <= nowMs);
+    const filtered = includeDone ? all : all.filter(isActionableOpen);
     return filtered.sort((a, b) => {
-      if ((a.status === "open") !== (b.status === "open")) return a.status === "open" ? -1 : 1;
+      const aOpen = isActionableOpen(a);
+      const bOpen = isActionableOpen(b);
+      if (aOpen !== bOpen) return aOpen ? -1 : 1;
       return b.updatedAtMs - a.updatedAtMs;
     });
+  }
+
+  public setCommitmentStatus(
+    id: string,
+    status: "open" | "done" | "snoozed",
+    opts?: { snoozedUntilMs?: number; dueHint?: string; nowMs?: number }
+  ): SecretaryCommitmentItem | null {
+    const state = this.loadState();
+    const idx = state.commitments.findIndex((c) => c.id === id);
+    if (idx < 0) return null;
+    const prev = state.commitments[idx]!;
+    const now = opts?.nowMs ?? Date.now();
+    const updated: SecretaryCommitmentItem = {
+      ...prev,
+      status,
+      ...(status === "snoozed"
+        ? { snoozedUntilMs: opts?.snoozedUntilMs ?? now + 24 * 3600_000 }
+        : { snoozedUntilMs: undefined }),
+      ...(opts?.dueHint !== undefined ? { dueHint: opts.dueHint.trim() || undefined } : {}),
+      updatedAtMs: now,
+    };
+    state.commitments[idx] = updated;
+    this.saveState(state);
+    return updated;
   }
 
   public upsertCommitment(params: {

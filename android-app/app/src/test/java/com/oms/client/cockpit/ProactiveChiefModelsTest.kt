@@ -137,4 +137,208 @@ class ProactiveChiefModelsTest {
         assertEquals("随行助理", migrated.title)
         repo.close()
     }
+
+    @Test
+    fun parsesV5ScheduleWatcherAndHeartbeatCardsAndExtendedConfig() {
+        val cases = listOf(
+            "custom_schedule" to "chief_custom_schedule",
+            "watcher_alert" to "chief_watcher_alert",
+            "heartbeat_insight" to "chief_heartbeat_insight"
+        )
+        for ((wireKind, richKind) in cases) {
+            val payload = ProactiveChiefParser.parsePayload(
+                JSONObject()
+                    .put("cardId", "test:$wireKind:1")
+                    .put("kind", wireKind)
+                    .put("title", "测试标题 $wireKind")
+                    .put("subtitle", "副标题")
+                    .put("assistantMarkdown", "测试内容")
+            )
+            assertNotNull(payload)
+            assertEquals(richKind, payload!!.toRichCardKind())
+            assertTrue(ProactiveChiefParser.isProactiveRichCardKind(richKind))
+        }
+
+        val cfg = ProactiveChiefConfigUi(
+            catchUpGraceMinutes = 120,
+            heartbeatEnabled = true,
+            heartbeatTimes = listOf("09:45", "16:00"),
+            heartbeatWeekdaysOnly = false,
+            heartbeatMaxDailyCards = 3
+        )
+        val roundTripped = ProactiveChiefConfigUi.fromJson(cfg.toJson())
+        assertEquals(cfg, roundTripped)
+        assertEquals(120, roundTripped.catchUpGraceMinutes)
+        assertEquals(listOf("09:45", "16:00"), roundTripped.heartbeatTimes)
+        assertFalse(roundTripped.heartbeatWeekdaysOnly)
+        assertEquals(3, roundTripped.heartbeatMaxDailyCards)
+
+        val schedArr = JSONArray().put(
+            JSONObject()
+                .put("id", "sched_a1b2")
+                .put("title", "周五复盘本周邮件")
+                .put("kind", "cron")
+                .put("scheduleSummary", "每周五 16:00")
+                .put("cronExpr", "0 16 * * 5")
+                .put("actionKind", "chief_prompt")
+                .put("enabled", true)
+                .put("runCount", 4)
+        )
+        val parsedList = PersonalScheduleUi.listFromJsonArray(schedArr)
+        assertEquals(1, parsedList.size)
+        assertEquals("sched_a1b2", parsedList[0].id)
+        assertEquals("每周五 16:00", parsedList[0].scheduleSummary)
+        assertEquals(4, parsedList[0].runCount)
+    }
+
+    @Test
+    fun parsesV51DraftPreviewPreBriefOpenLoopCardAndConfig() {
+        val mailRaw = JSONObject()
+            .put("cardId", "mail:m_100")
+            .put("kind", "mail_alert")
+            .put("title", "⚡ 紧急邮件：方案确认")
+            .put("subtitle", "发件人：王总 · 已备好草稿")
+            .put("assistantMarkdown", "已预起草回复")
+            .put(
+                "actions",
+                JSONArray().put(
+                    JSONObject()
+                        .put("id", "confirm_send_draft")
+                        .put("label", "审阅并发送草稿")
+                        .put("style", "primary")
+                        .put("mode", "confirm_draft_send")
+                        .put("toolName", "chief_mail_action")
+                        .put("toolArgs", JSONObject().put("action", "send_draft").put("draftId", "dr_100").put("confirmed", true))
+                )
+            )
+            .put(
+                "metadata",
+                JSONObject().put(
+                    "draftPreview",
+                    JSONObject()
+                        .put("draftId", "dr_100")
+                        .put("to", JSONArray().put("wang@partner.com"))
+                        .put("subject", "Re: 方案确认")
+                        .put("bodyPreview", "王总您好，方案已确认。")
+                )
+            )
+
+        val mailPayload = ProactiveChiefParser.parsePayload(mailRaw)!!
+        assertEquals("confirm_draft_send", mailPayload.actions[0].mode)
+        assertNotNull(mailPayload.draftPreview)
+        assertEquals("dr_100", mailPayload.draftPreview!!.draftId)
+
+        val mailRich = mailPayload.toRichCardModel()
+        val decodedDraft = ProactiveChiefParser.decodeDraftPreviewFromExtra(mailRich.extra)
+        assertNotNull(decodedDraft)
+        assertEquals(listOf("wang@partner.com"), decodedDraft!!.to)
+        assertEquals("王总您好，方案已确认。", decodedDraft.bodyPreview)
+
+        val meetingRaw = JSONObject()
+            .put("cardId", "meeting:ev_1:pre_90m")
+            .put("kind", "meeting_prep_ask")
+            .put("title", "📋 会前简报已备好：架构评审")
+            .put("assistantMarkdown", "简报要点")
+            .put(
+                "metadata",
+                JSONObject().put(
+                    "preBrief",
+                    JSONObject()
+                        .put("bullets", JSONArray().put("要点一").put("要点二"))
+                        .put("generatedBy", "llm")
+                )
+            )
+        val meetingRich = ProactiveChiefParser.parsePayload(meetingRaw)!!.toRichCardModel()
+        val decodedBrief = ProactiveChiefParser.decodePreBriefFromExtra(meetingRich.extra)
+        assertNotNull(decodedBrief)
+        assertEquals(listOf("要点一", "要点二"), decodedBrief!!.bullets)
+        assertEquals("llm", decodedBrief.generatedBy)
+
+        val loopPayload = ProactiveChiefParser.parsePayload(
+            JSONObject()
+                .put("cardId", "open_loop:review:2026-12-22")
+                .put("kind", "open_loop_review")
+                .put("title", "🔄 未闭环事项清理")
+                .put("assistantMarkdown", "请确认 2 项未闭环事项")
+        )!!
+        assertEquals("chief_open_loop_review", loopPayload.toRichCardKind())
+        assertTrue(ProactiveChiefParser.isProactiveRichCardKind("chief_open_loop_review"))
+
+        val cfg = ProactiveChiefConfigUi(
+            autoPreBriefEnabled = false,
+            autoMailDraftEnabled = true,
+            openLoopTrackerEnabled = true,
+            openLoopReviewTime = "18:15",
+            dailyNonUrgentBudget = 12,
+            attentionLearningEnabled = false
+        )
+        val parsedCfg = ProactiveChiefConfigUi.fromJson(cfg.toJson())
+        assertEquals(cfg, parsedCfg)
+        assertFalse(parsedCfg.autoPreBriefEnabled)
+        assertEquals("18:15", parsedCfg.openLoopReviewTime)
+        assertEquals(12, parsedCfg.dailyNonUrgentBudget)
+        assertFalse(parsedCfg.attentionLearningEnabled)
+    }
+
+    @Test
+    fun verifiesV53OnDemandToolReductionAndWorkflowModels() {
+        val fullChars = AssistantToolCatalog.estimateSchemaChars(AssistantToolCatalog.ALL_TOOLS)
+        val coreChars = AssistantToolCatalog.estimateSchemaChars(AssistantToolCatalog.CORE_TOOLS)
+        val reductionRatio = 1.0 - (coreChars.toDouble() / fullChars.toDouble())
+        // Roadmap v5.3 acceptance: always-on tool schema tokens reduced by >= 40%
+        assertTrue(
+            "Expected >= 40% reduction, got ${(reductionRatio * 100).toInt()}% (core=$coreChars, full=$fullChars)",
+            reductionRatio >= 0.40
+        )
+
+        // Default generic turn stays lean on CORE_TOOLS
+        val genericTools = AssistantToolCatalog.selectToolsForTurn("帮我整理一下思路")
+        assertEquals(AssistantToolCatalog.CORE_TOOLS.size, genericTools.size)
+        assertTrue(genericTools.any { it.name == "mac_skill_search" })
+        assertTrue(genericTools.any { it.name == "mac_skill_invoke" })
+        assertTrue(genericTools.any { it.name == "chief_workflow_manage" })
+
+        // Intent-specific turn mounts matching long-tail tools dynamically
+        val videoTools = AssistantToolCatalog.selectToolsForTurn("帮我拍一个关于咖啡馆的短片视频")
+        assertTrue(videoTools.any { it.name == "studio_plan_video" })
+        assertFalse(videoTools.any { it.name == "studio_plan_song" })
+
+        // Workflow checkpoint card & summary parsing
+        val ckptPayload = ProactiveChiefParser.parsePayload(
+            JSONObject()
+                .put("cardId", "workflow:ckpt:wf_1:s1")
+                .put("kind", "workflow_checkpoint")
+                .put("title", "🧩 工作流待拍板：周报整理")
+                .put("assistantMarkdown", "请批准继续")
+        )!!
+        assertEquals("chief_workflow_checkpoint", ckptPayload.toRichCardKind())
+        assertTrue(ProactiveChiefParser.isProactiveRichCardKind("chief_workflow_checkpoint"))
+
+        val wfList = DurableWorkflowUi.listFromJsonArray(
+            JSONArray().put(
+                JSONObject()
+                    .put("workflowId", "wf_abc")
+                    .put("title", "调研并起草邮件")
+                    .put("status", "waiting_user")
+                    .put("currentStepIndex", 1)
+                    .put("totalSteps", 3)
+            )
+        )
+        assertEquals(1, wfList.size)
+        assertEquals("waiting_user", wfList[0].status)
+        assertEquals(3, wfList[0].totalSteps)
+
+        val rtnList = WorkflowRoutineUi.listFromJsonArray(
+            JSONArray().put(
+                JSONObject()
+                    .put("routineId", "rtn_1")
+                    .put("name", "每日拍板模板")
+                    .put("stepCount", 3)
+                    .put("runCount", 2)
+            )
+        )
+        assertEquals(1, rtnList.size)
+        assertEquals("每日拍板模板", rtnList[0].name)
+        assertEquals(2, rtnList[0].runCount)
+    }
 }

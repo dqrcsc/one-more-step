@@ -24,8 +24,29 @@ export function cancelScreenWait() {
 
 async function runOnScreen(ctx, payload, label) {
   if (pendingScreenWait) throw new Error("已有指令在等待手机，请先完成或取消");
-  const wait = { deadline: Date.now() + 30000 };
+  const wait = {
+    deadline: Date.now() + 30000,
+    unlockAttempted: false,
+    unlockFallbackMsg: "",
+    postUnlockChecks: 0,
+  };
   pendingScreenWait = wait;
+  const showNotice = (text) => {
+    if (!wait.notice) {
+      const notice = document.createElement("div");
+      notice.className = "toast";
+      notice.setAttribute("role", "status");
+      const cancel = document.createElement("button");
+      cancel.className = "btn btn-sm";
+      cancel.textContent = "取消";
+      cancel.onclick = cancelScreenWait;
+      wait.notice = notice;
+      wait.cancel = cancel;
+      document.getElementById("toastHost")?.appendChild(notice);
+    }
+    wait.notice.textContent = text;
+    wait.notice.appendChild(wait.cancel);
+  };
   try {
     while (pendingScreenWait === wait && ctx.isCurrent()) {
       if (Date.now() >= wait.deadline) throw new Error("等待手机解锁超时，未发送指令");
@@ -45,19 +66,54 @@ async function runOnScreen(ctx, payload, label) {
         }
         return response;
       }
-      if (!wait.notice) {
-        const notice = document.createElement("div");
-        notice.className = "toast";
-        notice.setAttribute("role", "status");
-        notice.textContent = "请在手机上亮屏并解锁，30 秒内将继续「" + label + "」 ";
-        const cancel = document.createElement("button");
-        cancel.className = "btn btn-sm";
-        cancel.textContent = "取消";
-        cancel.onclick = cancelScreenWait;
-        notice.appendChild(cancel);
-        document.getElementById("toastHost").appendChild(notice);
-        wait.notice = notice;
+
+      // Automatically wake & unlock the phone once before prompting for manual unlock
+      if (!wait.unlockAttempted) {
+        wait.unlockAttempted = true;
+        showNotice("手机未亮屏解锁，正在自动亮屏解锁并执行「" + label + "」 ");
+        try {
+          const unlockDeadline = Math.min(wait.deadline, Date.now() + 15000);
+          const unlockRes = await callInboxAction({
+            action: "phone_control",
+            params: { action: "unlock_screen", deadlineMs: unlockDeadline },
+            screenRoute: state.route,
+          });
+          if (pendingScreenWait !== wait || !ctx.isCurrent() || document.hidden) break;
+          const u = unlockRes?.result;
+          if (u && u.unlocked === true && u.screenLocked !== true && u.screenInteractive !== false) {
+            // Re-probe live screen state right away (short settle pause on real devices if needed)
+            continue;
+          }
+          wait.unlockFallbackMsg = u?.error || u?.hint || "自动亮屏解锁未完成";
+        } catch (err) {
+          if (pendingScreenWait !== wait || !ctx.isCurrent() || document.hidden) break;
+          const msg = String(err?.message || "");
+          if (/连接已变化|手机未连接|ERR_SESSION_REVOKED|ERR_USER_INTERRUPTED|ERR_GUI_DEADLINE/i.test(msg)) {
+            throw err;
+          }
+          wait.unlockFallbackMsg = msg || "自动亮屏解锁未完成";
+        }
+        showNotice(
+          (wait.unlockFallbackMsg ? wait.unlockFallbackMsg + "；" : "") +
+            "请在手机上亮屏并解锁，30 秒内将继续「" + label + "」 "
+        );
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        continue;
       }
+
+      if (!wait.unlockFallbackMsg) {
+        wait.postUnlockChecks += 1;
+        if (wait.postUnlockChecks <= 2) {
+          showNotice("手机已解锁，正在等待屏幕就绪以继续「" + label + "」 ");
+          await new Promise(resolve => setTimeout(resolve, 250));
+          continue;
+        }
+        wait.unlockFallbackMsg = "自动解锁后手机仍处于锁屏状态";
+      }
+
+      showNotice(
+        wait.unlockFallbackMsg + "；请在手机上亮屏并解锁，30 秒内将继续「" + label + "」 "
+      );
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
     throw new DOMException("等待已取消", "AbortError");

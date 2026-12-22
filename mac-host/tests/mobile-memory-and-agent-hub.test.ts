@@ -1328,4 +1328,369 @@ describe("Milestone 2 & 3: MobileMemoryMirror + AgentSessionHub", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Older session continuation regressions: Antigravity WAL/pb/sentinel/gitFolder/blob-workspace & Codex zst/guardian/1MB-line-tailing", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { pathToFileURL } = await import("node:url");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "oms-older-sessions-"));
+    const omsHome = path.join(tmpDir, "oms");
+    const codexRoot = path.join(tmpDir, "codex");
+    const codexSessDir = path.join(codexRoot, "sessions", "2026", "05", "13");
+    const codexRecentDir = path.join(codexRoot, "sessions", "2026", "12", "21");
+    const geminiRoot = path.join(tmpDir, "gemini");
+    const agyDesktopRoot = path.join(geminiRoot, "antigravity");
+    const agyDesktopBrain = path.join(agyDesktopRoot, "brain");
+    const agyDesktopConv = path.join(agyDesktopRoot, "conversations");
+    const agyCliRoot = path.join(geminiRoot, "antigravity-cli");
+    const projectsConfigDir = path.join(geminiRoot, "config", "projects");
+    const chineseWorkspace = path.join(tmpDir, "儿童兴趣学习");
+    const gitWorkspace = path.join(tmpDir, "git_repo");
+
+    for (const d of [
+      omsHome,
+      codexSessDir,
+      codexRecentDir,
+      agyDesktopBrain,
+      agyDesktopConv,
+      agyCliRoot,
+      projectsConfigDir,
+      chineseWorkspace,
+      gitWorkspace,
+    ]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    // 1. Seed Antigravity closed WAL-mode `.db` + stale destination `-wal`/`-shm`
+    const closedWalDbPath = path.join(agyDesktopConv, "agy-closed-wal.db");
+    const wdb = new Database(closedWalDbPath);
+    wdb.exec("PRAGMA journal_mode = WAL;");
+    wdb.exec("CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY);");
+    wdb.exec("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);");
+    wdb.run("INSERT INTO trajectory_meta VALUES ('agy-closed-wal')");
+    wdb.run(
+      "INSERT INTO trajectory_metadata_blob VALUES ('main', ?)",
+      [Buffer.from(`prefix ${pathToFileURL(gitWorkspace).href} suffix`, "utf8")]
+    );
+    wdb.close();
+    // Ensure cleanly closed WAL (no -wal/-shm sidecars)
+    for (const sfx of ["-wal", "-shm"]) {
+      if (fs.existsSync(closedWalDbPath + sfx)) fs.unlinkSync(closedWalDbPath + sfx);
+    }
+    // Plant stale sidecars in CLI destination to verify snapshotSqliteDatabaseSafely cleans them
+    fs.mkdirSync(path.join(agyCliRoot, "conversations"), { recursive: true });
+    fs.writeFileSync(path.join(agyCliRoot, "conversations", "agy-closed-wal.db-wal"), "CORRUPT_STALE_WAL");
+    fs.writeFileSync(path.join(agyCliRoot, "conversations", "agy-closed-wal.db-shm"), "CORRUPT_STALE_SHM");
+
+    // 2. Seed legacy `.pb` Antigravity conversation (no `.db`)
+    fs.writeFileSync(path.join(agyDesktopConv, "agy-legacy-pb.pb"), Buffer.from("PROTOBUF_TRAJECTORY_BYTES"));
+
+    // 3. Seed Antigravity `conversation_summaries.db` with:
+    //    - `agy-closed-wal`: empty `workspace_uris` (must recover from DB blob!) + sentinel `0001-01-01` RUNNING status (must NOT block resume!)
+    //    - `agy-legacy-pb`: valid workspace + `.pb` only (must have `canContinue: true`!)
+    const sdb = new Database(path.join(agyDesktopRoot, "conversation_summaries.db"));
+    sdb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        preview TEXT NOT NULL,
+        workspace_uris TEXT NOT NULL,
+        status TEXT NOT NULL,
+        nesting_depth INTEGER NOT NULL DEFAULT 0,
+        killed NUMERIC NOT NULL DEFAULT 0,
+        last_modified_time DATETIME NOT NULL,
+        project_id TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    sdb.run("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+      "agy-closed-wal",
+      "旧版 WAL 会话",
+      "preview",
+      "[]",
+      "CASCADE_RUN_STATUS_RUNNING",
+      0,
+      0,
+      "0001-01-01 00:00:00+00:00",
+      "proj-git-001",
+    ]);
+    sdb.run("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+      "agy-legacy-pb",
+      "早期 PB 格式会话",
+      "pb preview",
+      JSON.stringify([pathToFileURL(chineseWorkspace).href]),
+      "CASCADE_RUN_STATUS_IDLE",
+      0,
+      0,
+      "2026-06-08 02:42:26+00:00",
+      "",
+    ]);
+    sdb.close();
+
+    // Seed Antigravity project configs using `gitFolder.folderUri` and Chinese path URI
+    fs.writeFileSync(
+      path.join(projectsConfigDir, "proj-git-001.json"),
+      JSON.stringify({
+        id: "proj-git-001",
+        name: "git_repo",
+        projectResources: {
+          resources: [{ gitFolder: { folderUri: pathToFileURL(gitWorkspace).href } }],
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(projectsConfigDir, "proj-cn-002.json"),
+      JSON.stringify({
+        id: "proj-cn-002",
+        name: "儿童兴趣学习",
+        projectResources: {
+          resources: [{ folderUri: pathToFileURL(chineseWorkspace).href.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase()) }],
+        },
+      })
+    );
+
+    // 4. Seed Codex `state_5.sqlite` with 200 Guardian review rows + 1 old `.jsonl.zst` real thread + 1 archived thread + 1 live `.jsonl` thread
+    const oldCodexId = "019e1f45-1111-7222-8333-444455556666";
+    const archivedCodexId = "019e1f45-aaaa-7bbb-8ccc-dddd55556666";
+    const bigLineCodexId = "01a28702-040e-7b92-8fc2-acb160e2b302";
+    const cdb = new Database(path.join(codexRoot, "state_5.sqlite"));
+    cdb.exec(`
+      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE project_roots (project_id TEXT NOT NULL, path TEXT NOT NULL);
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        title TEXT,
+        cwd TEXT,
+        preview TEXT,
+        updated_at INTEGER,
+        archived INTEGER DEFAULT 0,
+        agent_role TEXT DEFAULT ''
+      );
+    `);
+    cdb.run("INSERT INTO projects VALUES ('p_git', '核心工程')");
+    cdb.run("INSERT INTO project_roots VALUES ('p_git', ?)", [gitWorkspace]);
+    cdb.transaction(() => {
+      for (let i = 0; i < 200; i++) {
+        const gid = `01a99999-0000-7000-8000-${String(i).padStart(12, "0")}`;
+        cdb.run("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+          gid,
+          `Guardian review ${i}`,
+          `Guardian review: check command ${i}`,
+          gitWorkspace,
+          "",
+          1798000000 + i,
+          0,
+          "guardian",
+        ]);
+        // Also write matching Guardian rollout files with newer mtimes to verify scanCodexSessions isn't starved!
+        if (i < 50) {
+          fs.writeFileSync(
+            path.join(codexRecentDir, `rollout-2026-12-21T10-00-${String(i).padStart(2, "0")}-${gid}.jsonl`),
+            JSON.stringify({ type: "session_meta", payload: { id: gid, cwd: gitWorkspace } }) + "\n"
+          );
+        }
+      }
+      cdb.run("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+        oldCodexId,
+        "压缩历史论文整理",
+        "原始压缩会话",
+        gitWorkspace,
+        "预览",
+        1778630400,
+        0,
+        "",
+      ]);
+      cdb.run("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+        archivedCodexId,
+        "已归档旧会话",
+        "已归档",
+        gitWorkspace,
+        "",
+        1778630300,
+        1,
+        "",
+      ]);
+      cdb.run("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+        bigLineCodexId,
+        "超长图片输出会话",
+        "超长图片输出",
+        gitWorkspace,
+        "",
+        1797900000,
+        0,
+        "",
+      ]);
+    })();
+    cdb.close();
+
+    // Write real zstd-compressed `.jsonl.zst` Codex rollout
+    const oldCodexRaw =
+      [
+        JSON.stringify({ timestamp: "2026-05-13T01:00:00Z", type: "session_meta", payload: { id: oldCodexId, cwd: gitWorkspace } }),
+        JSON.stringify({ timestamp: "2026-05-13T01:00:02Z", type: "event_msg", payload: { type: "user_message", message: "整理五月论文笔记" } }),
+        JSON.stringify({ timestamp: "2026-05-13T01:00:10Z", type: "event_msg", payload: { type: "agent_message", message: "已完成 zstd 归档会话中的论文整理。" } }),
+      ].join("\n") + "\n";
+    const oldZstPath = path.join(codexSessDir, `rollout-2026-05-13T09-00-00-${oldCodexId}.jsonl.zst`);
+    fs.writeFileSync(oldZstPath, Bun.zstdCompressSync(Buffer.from(oldCodexRaw, "utf8")));
+    fs.utimesSync(oldZstPath, new Date("2026-05-13T01:00:10Z"), new Date("2026-05-13T01:00:10Z"));
+
+    const bigLineRolloutPath = path.join(codexRecentDir, `rollout-2026-12-21T08-00-00-${bigLineCodexId}.jsonl`);
+    fs.writeFileSync(
+      bigLineRolloutPath,
+      JSON.stringify({ timestamp: "2026-12-21T08:00:00Z", type: "session_meta", payload: { id: bigLineCodexId, cwd: gitWorkspace } }) + "\n"
+    );
+
+    const spawnedSpecs: SpawnedCliSpec[] = [];
+    const hub = new AgentSessionHub({
+      omsHomeDir: omsHome,
+      codexSessionsDir: path.join(codexRoot, "sessions"),
+      agyBrainDir: agyDesktopBrain,
+      agyCliDir: agyCliRoot,
+      defaultWorkspacePath: gitWorkspace,
+      cliSpawner: (spec) => {
+        spawnedSpecs.push(spec);
+        const emitter = new EventEmitter() as ChildProcess;
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        (emitter as any).stdout = stdout;
+        (emitter as any).stderr = stderr;
+        (emitter as any).kill = () => true;
+        queueMicrotask(() => {
+          stdout.write(JSON.stringify({ type: "PLANNER_RESPONSE", content: "ok" }) + "\n");
+          stdout.end();
+          emitter.emit("close", 0);
+        });
+        return emitter;
+      },
+      appServerSpawner: () => {
+        const emitter = new EventEmitter() as ChildProcess;
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        (emitter as any).stdin = stdin;
+        (emitter as any).stdout = stdout;
+        (emitter as any).stderr = stderr;
+        (emitter as any).kill = () => {
+          stdout.end();
+          emitter.emit("close", 0);
+          return true;
+        };
+        let buf = "";
+        stdin.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          const lines = buf.split("\n");
+          buf = lines.pop() || "";
+          for (const l of lines) {
+            if (!l.trim()) continue;
+            const req = JSON.parse(l);
+            if (req.method === "initialize") {
+              stdout.write(JSON.stringify({ id: req.id, result: {} }) + "\n");
+            } else if (req.method === "thread/resume") {
+              stdout.write(
+                JSON.stringify({ id: req.id, error: { code: -32600, message: "already has an active writer" } }) + "\n"
+              );
+            } else if (req.method === "thread/queue/add") {
+              stdout.write(JSON.stringify({ id: req.id, result: { queuedSubmission: { id: "q-big-line" } } }) + "\n");
+              setTimeout(() => {
+                // Append a >1.2MB single JSONL line (simulating base64 image output) followed by task_complete
+                const hugeLine = JSON.stringify({
+                  type: "response_item",
+                  payload: { type: "function_call_output", output: "A".repeat(1_250_000) },
+                });
+                const doneLine = JSON.stringify({
+                  type: "event_msg",
+                  payload: { type: "task_complete", last_agent_message: "跳过 1.2MB 大行后正常完结！" },
+                });
+                fs.appendFileSync(bigLineRolloutPath, hugeLine + "\n" + doneLine + "\n");
+              }, 80);
+            }
+          }
+        });
+        return emitter;
+      },
+    });
+
+    try {
+      // A. Antigravity: closed WAL snapshot succeeds & cleans stale destination -wal/-shm; legacy `.pb` mirrors cleanly
+      hub.prepareAgySessionForCliResume("agy-closed-wal");
+      const dstWalDb = path.join(agyCliRoot, "conversations", "agy-closed-wal.db");
+      expect(fs.existsSync(dstWalDb)).toBe(true);
+      expect(fs.existsSync(`${dstWalDb}-wal`)).toBe(false);
+      expect(fs.existsSync(`${dstWalDb}-shm`)).toBe(false);
+      const checkSnap = new Database(`${pathToFileURL(dstWalDb).href}?immutable=1`, { readonly: true });
+      const snapRow = checkSnap.query("SELECT trajectory_id FROM trajectory_meta").get() as any;
+      checkSnap.close();
+      expect(snapRow?.trajectory_id).toBe("agy-closed-wal");
+
+      hub.prepareAgySessionForCliResume("agy-legacy-pb");
+      expect(fs.existsSync(path.join(agyCliRoot, "conversations", "agy-legacy-pb.pb"))).toBe(true);
+
+      // B. Antigravity project matching handles `gitFolder.folderUri`, lowercase-encoded Chinese URIs, and preferredProjectId without duplicates
+      expect(hub.resolveOrCreateAgyProjectForWorkspace(gitWorkspace)).toBe("proj-git-001");
+      expect(hub.resolveOrCreateAgyProjectForWorkspace(chineseWorkspace)).toBe("proj-cn-002");
+      expect(hub.resolveOrCreateAgyProjectForWorkspace(gitWorkspace, "proj-git-001")).toBe("proj-git-001");
+      expect(fs.readdirSync(projectsConfigDir).filter((f) => f.endsWith(".json"))).toHaveLength(2);
+
+      // C. Antigravity history recovers workspace from DB blob, includes `.pb`-only sessions, and ignores `0001-01-01` sentinel RUNNING
+      const agyHist = hub.listAgyHistory("", 0);
+      const walRow = agyHist.sessions.find((s) => s.sessionId === "agy-closed-wal");
+      const pbRow = agyHist.sessions.find((s) => s.sessionId === "agy-legacy-pb");
+      expect(walRow?.workspacePath).toBe(gitWorkspace);
+      expect(walRow?.canContinue).toBe(true);
+      expect(walRow?.status).toBe("idle");
+      expect(pbRow?.canContinue).toBe(true);
+      // Must NOT throw "正在 Mac 桌面端执行中" on sentinel timestamp!
+      const resumedWal = hub.continueSession({
+        clientRequestId: "req_sentinel_ok",
+        backend: "agy",
+        sessionId: "agy-closed-wal",
+        workspacePath: gitWorkspace,
+        prompt: "测试旧 WAL 接续",
+      });
+      expect(resumedWal.status).toBe("running");
+
+      // D. Codex: Guardian reviews do NOT starve catalog, `.jsonl.zst` loads cleanly in catalog, detail & listCodexHistory
+      const list = hub.listSessions(60);
+      const oldCodexInList = list.find((s) => s.backend === "codex" && s.sessionId === oldCodexId);
+      expect(oldCodexInList).toBeDefined();
+      expect(oldCodexInList?.title).toBe("压缩历史论文整理");
+      expect(oldCodexInList?.projectDisplayName).toBe("核心工程");
+
+      const oldCodexDetail = hub.getSessionDetail("codex", oldCodexId);
+      expect(oldCodexDetail.steps.some((st) => st.detail.includes("zstd 归档会话中的论文整理"))).toBe(true);
+
+      const codexHist = hub.listCodexHistory("论文");
+      expect(codexHist.total).toBe(1);
+      expect(codexHist.sessions[0]?.sessionId).toBe(oldCodexId);
+      expect(codexHist.sessions[0]?.canContinue).toBe(true);
+
+      // Archived Codex session fails fast with actionable message
+      expect(() =>
+        hub.continueSession({
+          clientRequestId: "req_arch",
+          backend: "codex",
+          sessionId: archivedCodexId,
+          workspacePath: gitWorkspace,
+          prompt: "尝试接续已归档会话",
+        })
+      ).toThrow("已归档");
+
+      // E. Codex live tailer skips >1MB single JSONL line without deadlocking and finalizes on `task_complete`
+      const events: any[] = [];
+      hub.on("session_event", (ev) => events.push(ev));
+      hub.continueSession({
+        clientRequestId: "req_bigline",
+        backend: "codex",
+        sessionId: bigLineCodexId,
+        workspacePath: gitWorkspace,
+        prompt: "查看大截图并总结",
+      });
+      await new Promise((r) => setTimeout(r, 700));
+      const doneEvt = events.find((e) => e.sessionId === bigLineCodexId && e.status === "completed");
+      expect(doneEvt).toBeDefined();
+      expect(doneEvt?.finalSummary).toContain("跳过 1.2MB 大行后正常完结");
+    } finally {
+      hub.stopAll();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -199,10 +199,54 @@ data class LivingMemoryEntryUi(
     val lastSeenAtMs: Long = 0L
 )
 
+data class EntityEdgeUi(
+    val relation: String,
+    val targetName: String = "",
+    val evidenceRef: String = "",
+    val snippet: String = "",
+    val updatedAtMs: Long = 0L
+)
+
+data class EntityMemoryUi(
+    val entityId: String,
+    val type: String = "topic",
+    val canonicalName: String,
+    val aliases: List<String> = emptyList(),
+    val summary: String = "",
+    val lastSeenMs: Long = 0L,
+    val edgeCount: Int = 0,
+    val topEdges: List<EntityEdgeUi> = emptyList()
+)
+
+data class AttentionMutedMeetingUi(
+    val pattern: String,
+    val titleSample: String,
+    val mutedAtMs: Long = 0L,
+    val reason: String = ""
+)
+
+data class AttentionThrottledKindUi(
+    val kind: String,
+    val throttledAtMs: Long = 0L,
+    val consecutiveIgnores: Int = 0,
+    val reason: String = ""
+)
+
+data class AttentionSnapshotUi(
+    val dateKey: String = "",
+    val todayNonUrgentUsed: Int = 0,
+    val dailyNonUrgentBudget: Int = 8,
+    val foldedCount: Int = 0,
+    val mutedMeetings: List<AttentionMutedMeetingUi> = emptyList(),
+    val throttledKinds: List<AttentionThrottledKindUi> = emptyList()
+)
+
 data class MemoryCenterSnapshotUi(
     val profileEntries: List<LivingMemoryEntryUi> = emptyList(),
     val workingEntries: List<LivingMemoryEntryUi> = emptyList(),
     val vaultAnchors: List<LivingMemoryEntryUi> = emptyList(),
+    val entities: List<EntityMemoryUi> = emptyList(),
+    val attentionSnapshot: AttentionSnapshotUi? = null,
     val forgottenCount: Int = 0,
     val updatedAtMs: Long = 0L
 )
@@ -317,6 +361,15 @@ class CockpitRuntimeCoordinator(
 
     private val _isSyncingProactiveConfigFlow = MutableStateFlow(false)
     val isSyncingProactiveConfigFlow: StateFlow<Boolean> = _isSyncingProactiveConfigFlow
+
+    private val _personalSchedulesFlow = MutableStateFlow<List<PersonalScheduleUi>>(emptyList())
+    val personalSchedulesFlow: StateFlow<List<PersonalScheduleUi>> = _personalSchedulesFlow
+
+    private val _workflowsFlow = MutableStateFlow<List<DurableWorkflowUi>>(emptyList())
+    val workflowsFlow: StateFlow<List<DurableWorkflowUi>> = _workflowsFlow
+
+    private val _workflowRoutinesFlow = MutableStateFlow<List<WorkflowRoutineUi>>(emptyList())
+    val workflowRoutinesFlow: StateFlow<List<WorkflowRoutineUi>> = _workflowRoutinesFlow
 
     private val _streamingFlow = MutableStateFlow(StreamingTurnState())
     val streamingFlow: StateFlow<StreamingTurnState> = _streamingFlow
@@ -818,6 +871,10 @@ class CockpitRuntimeCoordinator(
             append("\n  · 问 HuggingFace 今天有哪些流行/最新/值得关注的模型 → 立即调用 `chief_hf_radar`。")
             append("\n  · 问 Google Drive 里的论文雷达/调研今日推荐、或要求「换一篇」 → 立即调用 `chief_drive_radar`（换一篇传 `next=true`）；搜索 Drive 里的论文/笔记 → 立即调用 `chief_drive_search`。")
             append("\n  · 问今天整体安排/早晚报 → 立即调用 `chief_daily_brief`。")
+            append("\n  · 用户要求「每周五下午4点帮我总结…」「两小时后提醒我…」「帮我盯着某网页/某发件人邮件有更新通知我」「查看/暂停/删除我的定时任务」 → 立即调用 `chief_schedule_manage` 在 Mac 后台创建或管理个人定时与盯办任务。")
+            append("\n  · 用户要求「帮我做一次全局巡检 / 看看有没有漏掉的重要事」 → 立即调用 `chief_heartbeat_run`。")
+            append("\n  · 用户要清理/完成/顺延/转派未闭环承诺或日历手账 → 调用 `chief_commitment_action` 或 `chief_journal_done`。")
+            append("\n  · 【v5.3 按需能力发现与持久化工作流】：若当前常驻工具未覆盖用户所需长尾能力（如微信读书、百度/高德地图、YouTube 字幕、翻译、3D 打印、HuggingFace、外部 MCP 等），先调 `mac_skill_search` 找到对应 `toolId`，再调 `mac_skill_invoke` 执行；若任务包含多阶段步骤且中途需要等你拍板确认，调 `chief_workflow_manage` 创建持久化异步工作流。")
             append("\n- 【端侧直解 vs Mac 派单边界（支持隐式意图识别，无需用户显式说“让电脑/让 Antigravity”）】：")
             append("\n  1. 留在手机端直接完成：日常问答/深度思考/联网搜索/文案或思路草稿、手机原生操作（日历/闹钟/待办/打开App/导航/打电话）、只读检索知识库或尺素（`vault_and_chisu_search`）、轻量查看 Mac 项目/Diff 或锁屏唤醒（`mac_list_workspaces` / `mac_agent_inspect_diff` / `mac_device_control`）。")
             append("\n  2. 自动派发给 Mac Agent（调用 `mac_agent_dispatch`）：凡涉及读写本地代码仓库、修 Bug/加功能/跑测试/构建打包、**青简/OMS 自身问题诊断与自我进化**、向个人知识库 Vault **写入/整理笔记**、调用 Mac 本地文件/钉钉 CLI(`dws`)/3D硬件/专属 Skill 或长耗时后台重活——即使用户没提“电脑”或具体 Agent 名字，也要主动识别并派单。")
@@ -1041,11 +1098,14 @@ class CockpitRuntimeCoordinator(
         var completedEvent: AssistantLoopEvent.Completed? = null
 
         try {
+            val turnTools = AssistantToolCatalog.selectToolsForTurn(
+                turns.lastOrNull { it.role == "user" }?.content.orEmpty()
+            )
             assistantAgentLoop.runTurn(
                 intent = intent,
                 developerPrompt = devPrompt,
                 turns = turns,
-                tools = AssistantToolCatalog.ALL_TOOLS,
+                tools = turnTools,
                 forceWebSearch = forceWebSearch
             ) { inv ->
                 executeAssistantToolInvocation(
@@ -2009,7 +2069,14 @@ class CockpitRuntimeCoordinator(
             "chief_drive_radar",
             "chief_drive_search",
             "chief_proactive_dismiss",
-            "chief_daily_brief" -> {
+            "chief_daily_brief",
+            "chief_schedule_manage",
+            "chief_heartbeat_run",
+            "chief_commitment_action",
+            "chief_journal_done",
+            "mac_skill_search",
+            "mac_skill_invoke",
+            "chief_workflow_manage" -> {
                 val resObj = executeChiefToolOnMac(inv.name, args)
                 val ok = resObj.optBoolean("ok", false)
                 val badge = when (inv.name) {
@@ -2022,10 +2089,29 @@ class CockpitRuntimeCoordinator(
                     "chief_drive_search" -> if (ok) "已检索 Google Drive 论文与笔记" else "Drive 检索暂不可用"
                     "chief_proactive_dismiss" -> if (ok) "已标记提醒状态" else "提醒状态更新失败"
                     "chief_daily_brief" -> if (ok) "已汇总今日随身总管简报" else "综合简报暂不可用"
+                    "chief_schedule_manage" -> if (ok) "已更新个人定时与盯办任务" else "定时任务操作失败"
+                    "chief_heartbeat_run" -> if (ok) "已完成跨通道主动巡检" else "主动巡检暂不可用"
+                    "chief_commitment_action" -> if (ok) "已更新未闭环承诺状态" else "承诺更新失败"
+                    "chief_journal_done" -> if (ok) "已更新日历手账状态" else "手账状态更新失败"
+                    "mac_skill_search" -> if (ok) "已按需发现 Mac 技能与 MCP" else "技能目录暂不可用"
+                    "mac_skill_invoke" -> if (ok) "已通过 Mac 网关调用能力" else "能力调用待确认或失败"
+                    "chief_workflow_manage" -> if (ok) "已更新持久化个人工作流" else "工作流操作失败"
                     else -> inv.name
                 }
                 if (ok && (inv.name == "chief_check_mail" || inv.name == "chief_mail_action")) {
                     runCatching { refreshMailOverview() }
+                }
+                if (ok && inv.name == "chief_schedule_manage") {
+                    runCatching { refreshPersonalSchedules() }
+                }
+                if (ok && inv.name == "chief_commitment_action") {
+                    runCatching { refreshSecretaryBrief() }
+                }
+                if (ok && inv.name == "chief_journal_done") {
+                    runCatching { syncCalendarJournal() }
+                }
+                if (ok && inv.name == "chief_workflow_manage") {
+                    runCatching { refreshWorkflows() }
                 }
                 AssistantToolExecutionResult(
                     callId = inv.callId,
@@ -2141,21 +2227,44 @@ class CockpitRuntimeCoordinator(
             return localRecall
         }
         val remoteBlock = runCatching {
-            val resp = transportClient.callHostRpc(
-                "memory.search_vault",
+            // v5.2: Prefer Mac cross-channel Entity Graph + Hybrid Semantic Recall first
+            val hybridResp = transportClient.callHostRpc(
+                "memory.hybrid_search",
                 JSONObject().put("query", query).put("limit", 5),
-                4000L
+                4500L
             )
-            val hits = resp?.optJSONArray("hits")
-            if (hits != null && hits.length() > 0) {
+            if (hybridResp?.optBoolean("ok", false) == true) {
+                val formatted = hybridResp.optString("formattedSummary", "").trim()
+                val vaultHits = hybridResp.optJSONArray("vaultHits")
                 buildString {
-                    appendLine("- Mac 实时知识库命中：")
-                    for (i in 0 until hits.length()) {
-                        val h = hits.optJSONObject(i) ?: continue
-                        appendLine("  * [${h.optString("title")}] (${h.optString("pathOrRef")}): ${h.optString("snippet")}")
+                    if (formatted.isNotBlank()) {
+                        appendLine(formatted)
                     }
-                }
-            } else ""
+                    if (vaultHits != null && vaultHits.length() > 0) {
+                        appendLine("- Mac 实时知识库 FTS 命中：")
+                        for (i in 0 until vaultHits.length()) {
+                            val h = vaultHits.optJSONObject(i) ?: continue
+                            appendLine("  * [${h.optString("title")}] (${h.optString("pathOrRef")}): ${h.optString("snippet")}")
+                        }
+                    }
+                }.trim()
+            } else {
+                val resp = transportClient.callHostRpc(
+                    "memory.search_vault",
+                    JSONObject().put("query", query).put("limit", 5),
+                    4000L
+                )
+                val hits = resp?.optJSONArray("hits")
+                if (hits != null && hits.length() > 0) {
+                    buildString {
+                        appendLine("- Mac 实时知识库命中：")
+                        for (i in 0 until hits.length()) {
+                            val h = hits.optJSONObject(i) ?: continue
+                            appendLine("  * [${h.optString("title")}] (${h.optString("pathOrRef")}): ${h.optString("snippet")}")
+                        }
+                    }.trim()
+                } else ""
+            }
         }.getOrDefault("")
         return if (remoteBlock.isNotBlank()) "$localRecall\n$remoteBlock" else localRecall
     }
@@ -3440,17 +3549,29 @@ class CockpitRuntimeCoordinator(
     // Milestone 3: Mac Heavy-Brain Hub (Codex & Antigravity Monitor / Dispatch / Resume)
     // =========================================================================
 
-    suspend fun loadAgyHistory(query: String, offset: Int): Pair<List<RemoteAgentSessionUi>, Int> {
+    suspend fun loadAgentHistory(
+        backend: String,
+        query: String,
+        offset: Int
+    ): Pair<List<RemoteAgentSessionUi>, Int> {
+        val normBackend = if (backend == "codex") "codex" else "agy"
+        val rpcMethod = if (normBackend == "codex") "agent.codex.history" else "agent.agy.history"
         val ticket = macScope.ticket()
-        val result = transportClient.callHostRpc(
-            "agent.agy.history", JSONObject().put("query", query).put("offset", offset), 15_000L, ticket.macId
-        ) ?: error("未收到 Mac 回复，请检查连接后重试")
+        val result = transportClient.callHostRpcOrThrow(
+            rpcMethod,
+            JSONObject().put("query", query).put("offset", offset),
+            20_000L,
+            ticket.macId
+        )
         check(accepts(ticket)) { "已切换 Mac，请重新打开历史会话" }
         val rows = result.optJSONArray("sessions") ?: error("历史会话不可用，请确认 Mac 服务已更新")
         val sessions = List(rows.length()) { parseSessionJson(rows.getJSONObject(it)) }
-        check(result.getInt("offset") == offset && sessions.all { it.backend == "agy" && it.sessionId.isNotBlank() })
+        check(result.getInt("offset") == offset && sessions.all { it.backend == normBackend && it.sessionId.isNotBlank() })
         return sessions to result.getInt("total")
     }
+
+    suspend fun loadAgyHistory(query: String, offset: Int): Pair<List<RemoteAgentSessionUi>, Int> =
+        loadAgentHistory("agy", query, offset)
 
     fun refreshAgentSessions() {
         if (transportClient.activeTierFlow.value == "DISCONNECTED") return
@@ -3926,10 +4047,10 @@ class CockpitRuntimeCoordinator(
             if (titleHint.isNotBlank()) put("titleHint", titleHint.trim())
         }
         val ticket = macScope.ticket()
-        val resp = transportClient.callHostRpc("agent.session.start", req, 10_000L, ticket.macId)
+        val resp = transportClient.callHostRpcOrThrow("agent.session.start", req, 25_000L, ticket.macId)
         check(accepts(ticket)) { "已切换 Mac，请检查原电脑上的任务状态" }
-        val sObj = resp?.optJSONObject("session")
-            ?: error(resp?.optJSONObject("error")?.optString("message") ?: "未收到派单回执，请先核对任务状态")
+        val sObj = resp.optJSONObject("session")
+            ?: error(resp.optJSONObject("error")?.optString("message") ?: "未收到派单回执，请先核对任务状态")
         val created = parseSessionJson(sObj)
         vibrateConfirm()
         refreshAgentSessions()
@@ -3951,10 +4072,10 @@ class CockpitRuntimeCoordinator(
             if (workspacePath.isNotBlank()) put("workspacePath", workspacePath.trim())
         }
         val ticket = macScope.ticket()
-        val resp = transportClient.callHostRpc("agent.session.continue", req, 10_000L, ticket.macId)
+        val resp = transportClient.callHostRpcOrThrow("agent.session.continue", req, 25_000L, ticket.macId)
         check(accepts(ticket)) { "已切换 Mac，请检查原电脑上的任务状态" }
-        val sObj = resp?.optJSONObject("session")
-            ?: error(resp?.optJSONObject("error")?.optString("message") ?: "未收到接续回执，请先核对原会话")
+        val sObj = resp.optJSONObject("session")
+            ?: error(resp.optJSONObject("error")?.optString("message") ?: "未收到接续回执，请先核对原会话")
         val resumed = parseSessionJson(sObj)
         vibrateConfirm()
         refreshAgentSessions()
@@ -4081,8 +4202,173 @@ class CockpitRuntimeCoordinator(
                         }
                     }
                 }
+                val schedResp = runCatching {
+                    transportClient.callHostRpc("chief.schedules.list", JSONObject(), 10_000L)
+                }.getOrNull()
+                if (schedResp?.optBoolean("ok", false) == true) {
+                    _personalSchedulesFlow.value = PersonalScheduleUi.listFromJsonArray(schedResp.optJSONArray("items"))
+                }
+                val wfResp = runCatching {
+                    transportClient.callHostRpc("chief.workflow.list", JSONObject(), 10_000L)
+                }.getOrNull()
+                if (wfResp?.optBoolean("ok", false) == true) {
+                    _workflowsFlow.value = DurableWorkflowUi.listFromJsonArray(wfResp.optJSONArray("workflows"))
+                    _workflowRoutinesFlow.value = WorkflowRoutineUi.listFromJsonArray(wfResp.optJSONArray("routines"))
+                }
             } finally {
                 _isSyncingProactiveConfigFlow.value = false
+            }
+        }
+    }
+
+    fun refreshWorkflows() {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") return@launch
+            val resp = runCatching {
+                transportClient.callHostRpc("chief.workflow.list", JSONObject(), 10_000L)
+            }.getOrNull()
+            if (resp?.optBoolean("ok", false) == true) {
+                _workflowsFlow.value = DurableWorkflowUi.listFromJsonArray(resp.optJSONArray("workflows"))
+                _workflowRoutinesFlow.value = WorkflowRoutineUi.listFromJsonArray(resp.optJSONArray("routines"))
+            }
+        }
+    }
+
+    fun performWorkflowAction(
+        action: String,
+        workflowId: String? = null,
+        routineId: String? = null,
+        routineName: String? = null
+    ) {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "Mac 当前未连接，无法操作工作流",
+                        com.oms.client.ui.theme.OmsToastKind.WARNING
+                    )
+                }
+                return@launch
+            }
+            val payload = JSONObject().put("action", action)
+            if (!workflowId.isNullOrBlank()) payload.put("workflowId", workflowId)
+            if (!routineId.isNullOrBlank()) payload.put("routineId", routineId)
+            if (!routineName.isNullOrBlank()) payload.put("routineName", routineName)
+            val resp = runCatching {
+                transportClient.callHostRpc("chief.workflow.action", payload, 25_000L)
+            }.getOrNull()
+            if (resp?.optBoolean("ok", false) == true) {
+                _workflowsFlow.value = DurableWorkflowUi.listFromJsonArray(resp.optJSONArray("workflows"))
+                _workflowRoutinesFlow.value = WorkflowRoutineUi.listFromJsonArray(resp.optJSONArray("routines"))
+                val summary = resp.optString("spokenSummary", "工作流状态已更新")
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        summary.take(68),
+                        com.oms.client.ui.theme.OmsToastKind.SUCCESS
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshPersonalSchedules() {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") return@launch
+            val resp = runCatching {
+                transportClient.callHostRpc("chief.schedules.list", JSONObject(), 10_000L)
+            }.getOrNull()
+            if (resp?.optBoolean("ok", false) == true) {
+                _personalSchedulesFlow.value = PersonalScheduleUi.listFromJsonArray(resp.optJSONArray("items"))
+            }
+        }
+    }
+
+    fun togglePersonalScheduleEnabled(scheduleId: String, enabled: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "Mac 当前未连接，无法修改定时任务",
+                        com.oms.client.ui.theme.OmsToastKind.WARNING
+                    )
+                }
+                return@launch
+            }
+            val resp = runCatching {
+                transportClient.callHostRpc(
+                    "chief.schedules.upsert",
+                    JSONObject().put("id", scheduleId).put("enabled", enabled),
+                    10_000L
+                )
+            }.getOrNull()
+            if (resp?.optBoolean("ok", false) == true) {
+                _personalSchedulesFlow.value = PersonalScheduleUi.listFromJsonArray(resp.optJSONArray("items"))
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        if (enabled) "已恢复该定时任务" else "已暂停该定时任务",
+                        com.oms.client.ui.theme.OmsToastKind.SUCCESS
+                    )
+                }
+            }
+        }
+    }
+
+    fun deletePersonalSchedule(scheduleId: String) {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") return@launch
+            val resp = runCatching {
+                transportClient.callHostRpc(
+                    "chief.schedules.delete",
+                    JSONObject().put("id", scheduleId),
+                    10_000L
+                )
+            }.getOrNull()
+            if (resp?.optBoolean("ok", false) == true) {
+                _personalSchedulesFlow.value = PersonalScheduleUi.listFromJsonArray(resp.optJSONArray("items"))
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "已删除定时任务",
+                        com.oms.client.ui.theme.OmsToastKind.SUCCESS
+                    )
+                }
+            }
+        }
+    }
+
+    fun runPersonalScheduleNow(scheduleId: String) {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "Mac 当前未连接，无法立即触发任务",
+                        com.oms.client.ui.theme.OmsToastKind.WARNING
+                    )
+                }
+                return@launch
+            }
+            val resp = runCatching {
+                transportClient.callHostRpc(
+                    "chief.schedules.run_now",
+                    JSONObject().put("id", scheduleId),
+                    20_000L
+                )
+            }.getOrNull()
+            if (resp?.optBoolean("ok", false) == true) {
+                _personalSchedulesFlow.value = PersonalScheduleUi.listFromJsonArray(resp.optJSONArray("items"))
+                val summary = resp.optString("summary", "已立即执行")
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        summary.take(64),
+                        com.oms.client.ui.theme.OmsToastKind.SUCCESS
+                    )
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "立即执行失败，请检查 Mac 端连接",
+                        com.oms.client.ui.theme.OmsToastKind.WARNING
+                    )
+                }
             }
         }
     }
@@ -4199,18 +4485,104 @@ class CockpitRuntimeCoordinator(
         return true
     }
 
+    fun reportProactiveCardFeedback(
+        cardId: String,
+        kind: String,
+        title: String,
+        outcome: String
+    ) {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        val wireKind = when (kind) {
+            "chief_mail_alert" -> "mail_alert"
+            "chief_mail_digest" -> "mail_digest"
+            "chief_meeting_prep" -> "meeting_prep_ask"
+            "chief_drive_daily" -> "drive_daily"
+            "chief_custom_schedule" -> "custom_schedule"
+            "chief_watcher_alert" -> "watcher_alert"
+            "chief_heartbeat_insight" -> "heartbeat_insight"
+            "chief_open_loop_review" -> "open_loop_review"
+            "chief_workflow_checkpoint" -> "workflow_checkpoint"
+            else -> kind
+        }
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                transportClient.callHostRpc(
+                    "chief.proactive.feedback",
+                    JSONObject()
+                        .put("cardId", cardId)
+                        .put("kind", wireKind)
+                        .put("title", title)
+                        .put("outcome", outcome),
+                    5_000L
+                )
+            }
+        }
+    }
+
     fun executeProactiveCardAction(
         threadId: String,
         messageId: String,
         card: AssistantRichCardModel,
         action: ProactiveCardActionUi,
-        onLaunchLiveVoice: ((String) -> Unit)? = null
+        onLaunchLiveVoice: ((String) -> Unit)? = null,
+        draftSendConfirmed: Boolean = false
     ) {
+        val isDismiss = action.toolName == "chief_proactive_dismiss" || action.id.contains("dismiss") || action.id.contains("skip")
+        if (action.mode != "confirm_draft_send" || draftSendConfirmed) {
+            reportProactiveCardFeedback(
+                cardId = card.cardId,
+                kind = card.kind,
+                title = card.title,
+                outcome = if (isDismiss) "dismissed" else "acted"
+            )
+        }
         when (action.mode) {
             "live_voice" -> {
                 val ctx = action.prompt.ifBlank { "${card.title}：${card.subtitle}" }
                 setLiveVoiceInitialContext(ctx)
                 onLaunchLiveVoice?.invoke(ctx)
+            }
+            "confirm_draft_send" -> {
+                if (!draftSendConfirmed) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "外发邮件前请先在确认框中核对正文并点击确认发送",
+                        com.oms.client.ui.theme.OmsToastKind.WARNING
+                    )
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    val argsMap = runCatching {
+                        val obj = JSONObject(action.toolArgsJson.ifBlank { "{}" })
+                        val out = LinkedHashMap<String, Any?>()
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            out[k] = obj.opt(k)
+                        }
+                        out["confirmed"] = true
+                        out
+                    }.getOrElse { linkedMapOf("action" to "send_draft", "confirmed" to true) }
+                    val resp = executeChiefToolOnMac(action.toolName.ifBlank { "chief_mail_action" }, argsMap)
+                    val ok = resp.optBoolean("ok", false)
+                    val summary = resp.optString("spokenSummary", "").trim()
+                    if (ok) {
+                        val updatedExtra = ProactiveChiefParser.withResolvedLabelInExtra(card.extra, action.resolvedLabel)
+                        chatRepo.updateRichCardInMessage(
+                            threadId = threadId,
+                            messageId = messageId,
+                            cardId = card.cardId,
+                            newStatus = "RESOLVED",
+                            newExtra = updatedExtra
+                        )
+                        runCatching { refreshMailOverview() }
+                    }
+                    withContext(Dispatchers.Main) {
+                        com.oms.client.ui.theme.OmsFeedbackController.show(
+                            summary.ifBlank { if (ok) "回复邮件已发送" else "邮件发送失败，请检查 Mac 邮箱连接" }.take(70),
+                            if (ok) com.oms.client.ui.theme.OmsToastKind.SUCCESS else com.oms.client.ui.theme.OmsToastKind.WARNING
+                        )
+                    }
+                }
             }
             "chief_tool" -> {
                 val updatedExtra = ProactiveChiefParser.withResolvedLabelInExtra(card.extra, action.resolvedLabel)
@@ -4234,6 +4606,13 @@ class CockpitRuntimeCoordinator(
                             out
                         }.getOrElse { emptyMap() }
                         val resp = executeChiefToolOnMac(action.toolName, argsMap)
+                        when (action.toolName) {
+                            "chief_schedule_manage" -> runCatching { refreshPersonalSchedules() }
+                            "chief_mail_action" -> runCatching { refreshMailOverview() }
+                            "chief_commitment_action" -> runCatching { refreshSecretaryBrief() }
+                            "chief_journal_done" -> runCatching { syncCalendarJournal() }
+                            "chief_workflow_manage" -> runCatching { refreshWorkflows() }
+                        }
                         val summary = resp.optString("spokenSummary", "").trim()
                         if (summary.isNotBlank()) {
                             withContext(Dispatchers.Main) {
@@ -4497,13 +4876,154 @@ class CockpitRuntimeCoordinator(
                 )
             }
         }
+        val entities = ArrayList<EntityMemoryUi>()
+        val entArr = o.optJSONArray("entities")
+        if (entArr != null) {
+            for (i in 0 until entArr.length()) {
+                val e = entArr.optJSONObject(i) ?: continue
+                val eid = e.optString("entityId", "").trim()
+                val name = e.optString("canonicalName", "").trim()
+                if (eid.isBlank() || name.isBlank()) continue
+                val aliases = ArrayList<String>()
+                e.optJSONArray("aliases")?.let { arr ->
+                    for (j in 0 until arr.length()) {
+                        val a = arr.optString(j, "").trim()
+                        if (a.isNotBlank()) aliases.add(a)
+                    }
+                }
+                val edges = ArrayList<EntityEdgeUi>()
+                e.optJSONArray("topEdges")?.let { arr ->
+                    for (j in 0 until arr.length()) {
+                        val ed = arr.optJSONObject(j) ?: continue
+                        edges.add(
+                            EntityEdgeUi(
+                                relation = ed.optString("relation", ""),
+                                targetName = ed.optString("targetName", ""),
+                                evidenceRef = ed.optString("evidenceRef", ""),
+                                snippet = ed.optString("snippet", ""),
+                                updatedAtMs = ed.optLong("updatedAtMs", 0L)
+                            )
+                        )
+                    }
+                }
+                entities.add(
+                    EntityMemoryUi(
+                        entityId = eid,
+                        type = e.optString("type", "topic"),
+                        canonicalName = name,
+                        aliases = aliases,
+                        summary = e.optString("summary", ""),
+                        lastSeenMs = e.optLong("lastSeenMs", 0L),
+                        edgeCount = e.optInt("edgeCount", edges.size),
+                        topEdges = edges
+                    )
+                )
+            }
+        }
+        val attentionSnapshot = o.optJSONObject("attentionSnapshot")?.let { a ->
+            val muted = ArrayList<AttentionMutedMeetingUi>()
+            a.optJSONArray("mutedMeetings")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    muted.add(
+                        AttentionMutedMeetingUi(
+                            pattern = m.optString("pattern", ""),
+                            titleSample = m.optString("titleSample", ""),
+                            mutedAtMs = m.optLong("mutedAtMs", 0L),
+                            reason = m.optString("reason", "")
+                        )
+                    )
+                }
+            }
+            val throttled = ArrayList<AttentionThrottledKindUi>()
+            a.optJSONArray("throttledKinds")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val t = arr.optJSONObject(i) ?: continue
+                    throttled.add(
+                        AttentionThrottledKindUi(
+                            kind = t.optString("kind", ""),
+                            throttledAtMs = t.optLong("throttledAtMs", 0L),
+                            consecutiveIgnores = t.optInt("consecutiveIgnores", 0),
+                            reason = t.optString("reason", "")
+                        )
+                    )
+                }
+            }
+            AttentionSnapshotUi(
+                dateKey = a.optString("dateKey", ""),
+                todayNonUrgentUsed = a.optInt("todayNonUrgentUsed", 0),
+                dailyNonUrgentBudget = a.optInt("dailyNonUrgentBudget", 8),
+                foldedCount = a.optInt("foldedCount", 0),
+                mutedMeetings = muted,
+                throttledKinds = throttled
+            )
+        }
         return MemoryCenterSnapshotUi(
             profileEntries = parseList("profileEntries", "profile"),
             workingEntries = mergedWorking,
             vaultAnchors = parseList("vaultAnchors", "vault"),
+            entities = entities,
+            attentionSnapshot = attentionSnapshot,
             forgottenCount = o.optInt("forgottenCount", 0),
             updatedAtMs = o.optLong("updatedAtMs", System.currentTimeMillis())
         )
+    }
+
+    fun unmuteAttentionMeeting(pattern: String) {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                transportClient.callHostRpc(
+                    "chief.attention.unmute",
+                    JSONObject().put("meetingPattern", pattern),
+                    8_000L
+                )
+            }
+            refreshMemoryCenter()
+        }
+    }
+
+    fun unthrottleAttentionKind(kind: String) {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                transportClient.callHostRpc(
+                    "chief.attention.unmute",
+                    JSONObject().put("kind", kind),
+                    8_000L
+                )
+            }
+            refreshMemoryCenter()
+        }
+    }
+
+    fun addMemoryEntityAlias(entityId: String, alias: String) {
+        val clean = alias.trim()
+        if (clean.isEmpty() || transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                transportClient.callHostRpc(
+                    "memory.entity.upsert_alias",
+                    JSONObject().put("entityId", entityId).put("alias", clean),
+                    8_000L
+                )
+            }
+            refreshMemoryCenter()
+        }
+    }
+
+    fun deleteMemoryEntity(entityId: String) {
+        if (transportClient.activeTierFlow.value == "DISCONNECTED") return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                transportClient.callHostRpc(
+                    "memory.entity.delete",
+                    JSONObject().put("entityId", entityId),
+                    8_000L
+                )
+            }
+            refreshMemoryCenter()
+        }
     }
 
     private fun loadCachedMemoryCenter(): MemoryCenterSnapshotUi? = runCatching {

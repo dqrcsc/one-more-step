@@ -18,13 +18,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -45,6 +48,7 @@ import androidx.compose.ui.window.Dialog
 import com.oms.client.cockpit.AgentRoutingPolicy
 import com.oms.client.cockpit.AgentWorkspaceDiffUi
 import com.oms.client.cockpit.AssistantRichCardModel
+import com.oms.client.cockpit.ProactiveCardActionUi
 import com.oms.client.cockpit.ProactiveChiefParser
 import com.oms.client.cockpit.CockpitRuntimeCoordinator
 import com.oms.client.cockpit.OmsDiagnosticSnapshot
@@ -113,7 +117,12 @@ fun InlineAssistantRichCardView(
         "chief_mail_alert",
         "chief_mail_digest",
         "chief_meeting_prep",
-        "chief_drive_daily" -> InlineProactiveChiefCard(
+        "chief_drive_daily",
+        "chief_custom_schedule",
+        "chief_watcher_alert",
+        "chief_heartbeat_insight",
+        "chief_open_loop_review",
+        "chief_workflow_checkpoint" -> InlineProactiveChiefCard(
             threadId = threadId,
             messageId = messageId,
             card = card,
@@ -697,16 +706,26 @@ private fun InlineProactiveChiefCard(
 ) {
     val palette = OmsTheme.colors
     val actions = remember(card.extra) { ProactiveChiefParser.decodeActionsFromExtra(card.extra) }
+    val draftPreview = remember(card.extra) { ProactiveChiefParser.decodeDraftPreviewFromExtra(card.extra) }
+    val preBrief = remember(card.extra) { ProactiveChiefParser.decodePreBriefFromExtra(card.extra) }
     val resolvedText = remember(card.extra, card.status) {
         ProactiveChiefParser.decodeResolvedLabelFromExtra(card.extra).ifBlank { "已处理" }
     }
     val isResolved = card.status.equals("RESOLVED", ignoreCase = true)
+    var draftExpanded by remember(card.cardId) { mutableStateOf(false) }
+    var preBriefExpanded by remember(card.cardId) { mutableStateOf(true) }
+    var pendingConfirmDraftAction by remember(card.cardId) { mutableStateOf<ProactiveCardActionUi?>(null) }
 
     val (badgeLabel, badgeTint) = when (card.kind) {
         "chief_mail_alert" -> "重要邮件" to palette.warning
         "chief_mail_digest" -> "邮箱摘要" to palette.accent
         "chief_meeting_prep" -> "会前沟通" to Color(0xFF0EA5E9)
         "chief_drive_daily" -> "Drive 知识雷达" to Color(0xFF10B981)
+        "chief_custom_schedule" -> "个人定时任务" to Color(0xFF6366F1)
+        "chief_watcher_alert" -> "条件监控提醒" to Color(0xFFF59E0B)
+        "chief_heartbeat_insight" -> "参谋主动巡检" to Color(0xFF8B5CF6)
+        "chief_open_loop_review" -> "未闭环追踪" to Color(0xFFEC4899)
+        "chief_workflow_checkpoint" -> "工作流审批" to Color(0xFF4F46E5)
         else -> "随行助理" to palette.accent
     }
 
@@ -776,6 +795,95 @@ private fun InlineProactiveChiefCard(
             )
         }
 
+        if (draftPreview != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.subtleSurface)
+                    .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                    .clickable { draftExpanded = !draftExpanded }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "✍️ 已预起草回复（未发送）",
+                        color = palette.accent,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (draftExpanded) "收起" else "展开全文",
+                        color = palette.textTertiary,
+                        fontSize = 11.sp
+                    )
+                }
+                if (draftPreview.to.isNotEmpty()) {
+                    Text(
+                        text = "收件人：${draftPreview.to.joinToString("、")}",
+                        color = palette.textTertiary,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = draftPreview.bodyPreview,
+                    color = palette.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    maxLines = if (draftExpanded) 24 else 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (preBrief != null && preBrief.bullets.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(palette.subtleSurface)
+                    .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                    .clickable { preBriefExpanded = !preBriefExpanded }
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "📋 已预生成会前要点 (${preBrief.bullets.size})",
+                        color = Color(0xFF0EA5E9),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (preBriefExpanded) "收起" else "展开",
+                        color = palette.textTertiary,
+                        fontSize = 11.sp
+                    )
+                }
+                if (preBriefExpanded) {
+                    preBrief.bullets.take(6).forEach { bullet ->
+                        Text(
+                            text = "• $bullet",
+                            color = palette.textSecondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                }
+            }
+        }
+
         if (actions.isNotEmpty()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -807,13 +915,17 @@ private fun InlineProactiveChiefCard(
                             .then(borderMod)
                             .clickable {
                                 coordinator.vibrateTick()
-                                coordinator.executeProactiveCardAction(
-                                    threadId = threadId,
-                                    messageId = messageId,
-                                    card = card,
-                                    action = act,
-                                    onLaunchLiveVoice = onLaunchLiveVoice
-                                )
+                                if (act.mode == "confirm_draft_send") {
+                                    pendingConfirmDraftAction = act
+                                } else {
+                                    coordinator.executeProactiveCardAction(
+                                        threadId = threadId,
+                                        messageId = messageId,
+                                        card = card,
+                                        action = act,
+                                        onLaunchLiveVoice = onLaunchLiveVoice
+                                    )
+                                }
                             }
                             .padding(horizontal = 11.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center
@@ -831,5 +943,91 @@ private fun InlineProactiveChiefCard(
             }
         }
         }
+    }
+
+    val confirmAct = pendingConfirmDraftAction
+    if (confirmAct != null) {
+        AlertDialog(
+            onDismissRequest = { pendingConfirmDraftAction = null },
+            containerColor = palette.cardSurface,
+            title = {
+                Text(
+                    text = "确认发送这封回复草稿？",
+                    color = palette.textPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (draftPreview != null) {
+                        if (draftPreview.to.isNotEmpty()) {
+                            Text(
+                                text = "收件人：${draftPreview.to.joinToString("、")}",
+                                color = palette.textSecondary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        if (draftPreview.subject.isNotBlank()) {
+                            Text(
+                                text = "主题：${draftPreview.subject}",
+                                color = palette.textSecondary,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(palette.subtleSurface)
+                                .border(1.dp, palette.hairline, RoundedCornerShape(8.dp))
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = draftPreview.bodyPreview,
+                                color = palette.textPrimary,
+                                fontSize = 12.5.sp,
+                                lineHeight = 18.sp
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "确认后将通过你的 Mac 邮箱正式发送这封回复草稿。",
+                            color = palette.textSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingConfirmDraftAction = null
+                        coordinator.executeProactiveCardAction(
+                            threadId = threadId,
+                            messageId = messageId,
+                            card = card,
+                            action = confirmAct,
+                            onLaunchLiveVoice = onLaunchLiveVoice,
+                            draftSendConfirmed = true
+                        )
+                    }
+                ) {
+                    Text("确认发送", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingConfirmDraftAction = null }) {
+                    Text("取消", color = palette.textTertiary)
+                }
+            }
+        )
     }
 }

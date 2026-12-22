@@ -253,6 +253,15 @@ export async function renderSettingsView(ctx, params = {}) {
             </div>
             <div class="form-row">
               <div>
+                <div class="form-label">手机远程解锁图案（九宫格 1~9）</div>
+                <div class="form-hint">${s.unlockPatternConfigured ? "已安全保存（留空不变，输入新序列如 14789 将更新）" : "未配置（配置后 Mac 操控锁屏手机将自动亮屏并绘制图案解锁）"}</div>
+              </div>
+              <div class="form-control" style="min-width:240px;">
+                <input class="input mono" type="password" id="stUnlockPattern" placeholder="${s.unlockPatternConfigured ? "••••（留空不变）" : "如 14789"}" />
+              </div>
+            </div>
+            <div class="form-row">
+              <div>
                 <div class="form-label">手机远程解锁 PIN</div>
                 <div class="form-hint">${s.unlockPinConfigured ? "已安全保存（留空不变，输入新值将更新）" : "未配置"}</div>
               </div>
@@ -409,9 +418,11 @@ export async function renderSettingsView(ctx, params = {}) {
         ctx.toast(r.ok ? "音频与 TTS 设置已保存" : r.error || "保存失败", !r.ok);
         ctx.refresh();
       } else if (st === "save-phone") {
+        const pattern = document.getElementById("stUnlockPattern")?.value?.trim() || "";
         const pin = document.getElementById("stUnlockPin")?.value?.trim() || "";
         const r = await save({
           preferredSimSlot: document.getElementById("stSimSlot")?.value || "",
+          ...(pattern ? { unlockPattern: pattern } : {}),
           ...(pin ? { unlockPin: pin } : {}),
         });
         ctx.toast(r.ok ? "手机辅助设置已保存" : r.error || "保存失败", !r.ok);

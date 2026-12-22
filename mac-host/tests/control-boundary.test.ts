@@ -136,3 +136,73 @@ test("call with say forwards speech options, enables speaker by default, and use
   });
   expect(f.calls[0].timeout).toBeGreaterThan(25000);
 });
+
+test("PHONE_LOCKED triggers a single session-bound auto-unlock then executes the foreground action once", async () => {
+  let locked = true;
+  const f = fixture(async (method, params) => {
+    if (method === "sys.control" && params.action === "unlock_screen") {
+      locked = false;
+      return { ok: true, action: "unlock_screen", unlocked: true, screenLocked: false, screenInteractive: true };
+    }
+    if (locked) throw new Error("PHONE_LOCKED: 请先在手机上亮屏并解锁，再重试");
+    return { ok: true, action: params.action || method, text: "hello" };
+  });
+  (f.daemon as any).config = { unlockPattern: "14789" };
+  (f.daemon as any).refreshPhoneStatusLive = async () => {};
+
+  const launchRes = await f.daemon.handleIpcAction("phone_device_control", {
+    action: "launch_app",
+    packageOrAlias: "wechat",
+  });
+  expect(launchRes.ok).toBe(true);
+  expect(f.bindings()).toBe(1);
+  expect(f.calls.map((c) => `${c.method}:${c.params.action}`)).toEqual([
+    "sys.control:launch_app",
+    "sys.control:unlock_screen",
+    "sys.control:launch_app",
+  ]);
+  expect(f.calls[1].params.pattern).toBe("14789");
+
+  // Also works for dial and clipboard when phone is locked on an existing APK
+  locked = true;
+  f.calls.length = 0;
+  const dialRes = await f.daemon.handleIpcAction("phone_device_control", {
+    action: "dial",
+    number: "10086",
+  });
+  expect(dialRes.ok).toBe(true);
+  expect(f.calls.map((c) => `${c.method}:${c.params.action}`)).toEqual([
+    "sys.control:call_phone",
+    "sys.control:unlock_screen",
+    "sys.control:call_phone",
+  ]);
+
+  locked = true;
+  f.calls.length = 0;
+  const clipRes = await f.daemon.handleIpcAction("phone_clipboard_sync", {
+    action: "set_phone_clipboard",
+    textToSet: "hi",
+  });
+  expect(clipRes.ok).toBe(true);
+  expect(f.calls.map((c) => c.method === "sys.control" ? `sys.control:${c.params.action}` : c.method)).toEqual([
+    "clipboard.set",
+    "sys.control:unlock_screen",
+    "clipboard.set",
+  ]);
+});
+
+test("PHONE_LOCKED aborts immediately without retrying business action when auto-unlock fails", async () => {
+  const f = fixture(async (method, params) => {
+    if (method === "sys.control" && params.action === "unlock_screen") {
+      return { ok: false, action: "unlock_screen", unlocked: false, screenLocked: true, method: "swipe_bouncer" };
+    }
+    throw new Error("PHONE_LOCKED: 请先在手机上亮屏并解锁，再重试");
+  });
+  await expect(
+    f.daemon.handleIpcAction("phone_device_control", { action: "launch_app", packageOrAlias: "wechat" })
+  ).rejects.toThrow("ERR_UNLOCK_FAILED");
+  expect(f.calls.map((c) => `${c.method}:${c.params.action}`)).toEqual([
+    "sys.control:launch_app",
+    "sys.control:unlock_screen",
+  ]);
+});

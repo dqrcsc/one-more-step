@@ -1,6 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { OmsDaemon } from "../daemon/oms-daemon.js";
+
+const WORKBENCH_BOOT_ID = crypto.randomBytes(6).toString("hex");
 import { PhoneSessionManager } from "../transport/session-manager.js";
 import { handleWorkbenchAgentsRequest } from "./api-agents.js";
 import { handleWorkbenchFlowRequest } from "./api-flow.js";
@@ -155,7 +158,7 @@ export async function handleWorkbenchHttpRequest(
             cleanup();
           }
         };
-        safeEnqueue(`event: ready\ndata: {"ok":true}\n\n`);
+        safeEnqueue(`event: ready\ndata: ${JSON.stringify({ ok: true, bootId: WORKBENCH_BOOT_ID })}\n\n`);
         unsubscribe =
           daemon.subscribeWorkbenchEvents?.((evt) => {
             safeEnqueue(`event: workbench\ndata: ${JSON.stringify(evt)}\n\n`);
@@ -251,7 +254,7 @@ export async function handleWorkbenchHttpRequest(
           status: 304,
           headers: {
             ETag: etag,
-            "Cache-Control": "private, max-age=60, must-revalidate",
+            "Cache-Control": "no-cache",
           },
         });
       }
@@ -261,7 +264,7 @@ export async function handleWorkbenchHttpRequest(
       headers: {
         "Content-Type": mime,
         ...(etag ? { ETag: etag } : {}),
-        "Cache-Control": "private, max-age=60, must-revalidate",
+        "Cache-Control": "no-cache",
         "X-Content-Type-Options": "nosniff",
       },
     });

@@ -236,8 +236,34 @@ setTimeout(() => {}, 5000);
     expect(rendered.html).not.toContain("<script>alert");
     expect(rendered.html).toContain('<div class="wx-sec-num">01</div>');
     expect(rendered.html).toContain('<table class="wx-table">');
+    expect(rendered.html).toContain('data-action="lightbox"');
     expect(rendered.resolvedImages["source:assets/2026_11_19_demo/img_01_demo.webp"]).toBe(
       fs.realpathSync(imgWebp)
     );
+
+    // Extended GFM regression check: 1-dash tables without blank line, alignment, nested lists, task lists, non-italic math
+    const richMd = [
+      "计算 2 * 3 * 4 和 snake_case_name。",
+      "| A | B |",
+      "|:---|---:|",
+      "| `x | y` | **ok** |",
+      "",
+      "- 主项",
+      "  - 子项",
+      "- [x] 已完成",
+    ].join("\n");
+    const richRendered = renderWeChatMarkdownReaderHtml({
+      markdown: richMd,
+      docKind: "summary",
+      stripHeaderBlock: false,
+    });
+    expect(richRendered.html).toContain("2 * 3 * 4");
+    expect(richRendered.html).toContain("snake_case_name");
+    expect(richRendered.html).not.toContain("<em>");
+    expect(richRendered.html).toContain('style="text-align:left"');
+    expect(richRendered.html).toContain('style="text-align:right"');
+    expect(richRendered.html).toContain("x | y");
+    expect(richRendered.html).toContain('<ul class="wx-list"><li>子项</li></ul>');
+    expect(richRendered.html).toContain('type="checkbox" disabled checked');
   });
 });
