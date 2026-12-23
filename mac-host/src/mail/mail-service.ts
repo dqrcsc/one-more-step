@@ -5,6 +5,7 @@ import {
   type MailTransportAdapter,
 } from "./mail-client.js";
 import { MailStore } from "./mail-store.js";
+import { MacLlmClient } from "../llm/mac-llm-client.js";
 import {
   buildMailBriefing,
   createDefaultMailLlmInvoker,
@@ -66,6 +67,7 @@ export class MailSecretaryService {
   public readonly store: MailStore;
   private readonly transport: MailTransportAdapter;
   private readonly llmInvoker: MailLlmInvoker;
+  private readonly textLlmInvoker: MailLlmInvoker;
   private readonly hooks: MailSecretaryHooks;
 
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
@@ -75,12 +77,22 @@ export class MailSecretaryService {
   constructor(opts: {
     homeDir: string;
     transport?: MailTransportAdapter;
+    llmClient?: MacLlmClient;
     llmInvoker?: MailLlmInvoker;
+    textLlmInvoker?: MailLlmInvoker;
     hooks?: MailSecretaryHooks;
   }) {
     this.store = new MailStore(opts.homeDir);
     this.transport = opts.transport || new ImapSmtpMailClient();
-    this.llmInvoker = opts.llmInvoker || createDefaultMailLlmInvoker(opts.homeDir);
+    const sharedClient = opts.llmClient || new MacLlmClient({ homeDir: opts.homeDir });
+    this.llmInvoker = opts.llmInvoker || createDefaultMailLlmInvoker(opts.homeDir, sharedClient);
+    this.textLlmInvoker =
+      opts.textLlmInvoker ||
+      opts.llmInvoker ||
+      sharedClient.createTextInvoker(
+        "mail_reply_draft",
+        "你是用户的私人邮箱秘书，负责起草得体、简洁、可直接发送的中文或英文回复邮件纯文本正文。严禁输出 JSON 或 Markdown 代码块。"
+      );
     this.hooks = opts.hooks || {};
   }
 
@@ -638,7 +650,7 @@ export class MailSecretaryService {
       ]
         .filter(Boolean)
         .join("\n");
-      const generated = await this.llmInvoker(prompt).catch(() => null);
+      const generated = await this.textLlmInvoker(prompt).catch(() => null);
       bodyText =
         generated?.trim() ||
         (input.instruction?.trim()

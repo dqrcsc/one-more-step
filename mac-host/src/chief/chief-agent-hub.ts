@@ -7,6 +7,9 @@ import type {
 } from "@oms/shared-protocol";
 import type { MailSecretaryService } from "../mail/mail-service.js";
 import { createDefaultMailLlmInvoker, type MailLlmInvoker } from "../mail/mail-triage.js";
+import { MacLlmClient } from "../llm/mac-llm-client.js";
+import { ChiefAuditLedger } from "./audit-ledger.js";
+import { WakePulseNotifier } from "./wake-pulse-notifier.js";
 import { HuggingFaceRadarService, type HfRadarSnapshot } from "../radar/hf-radar.js";
 import { GoogleDriveRadarService } from "../radar/drive-radar.js";
 import { EntityMemoryIndex, type HybridEntityHit, type TextEmbedder } from "../memory/entity-memory-index.js";
@@ -123,10 +126,15 @@ export class ChiefAgentHub {
   public readonly openLoops: OpenLoopTrackerEngine;
   public readonly gateway: SkillMcpGateway;
   public readonly workflows: DurableWorkflowRunner;
+  public readonly auditLedger: ChiefAuditLedger;
+  public readonly llmClient: MacLlmClient;
+  public readonly wakePulse: WakePulseNotifier;
   private readonly homeDir: string;
   private readonly prepDir: string;
   private readonly mail: MailSecretaryService;
   private readonly llmInvoker: MailLlmInvoker;
+  private readonly textLlmInvoker: MailLlmInvoker;
+  private readonly effectiveTextEmbedder: TextEmbedder;
   private readonly hooks: ChiefAgentHooks;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private initialSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
@@ -139,7 +147,10 @@ export class ChiefAgentHub {
     dingtalk?: DingTalkWorkspaceBridge;
     hfRadar?: HuggingFaceRadarService;
     driveRadar?: GoogleDriveRadarService;
+    llmClient?: MacLlmClient;
+    auditLedger?: ChiefAuditLedger;
     llmInvoker?: MailLlmInvoker;
+    textLlmInvoker?: MailLlmInvoker;
     hooks?: ChiefAgentHooks;
   }) {
     this.homeDir = path.resolve(opts.homeDir);
@@ -147,20 +158,62 @@ export class ChiefAgentHub {
     fs.mkdirSync(this.prepDir, { recursive: true, mode: 0o700 });
     this.mail = opts.mail;
     this.dingtalk = opts.dingtalk || new DingTalkWorkspaceBridge();
-    this.llmInvoker = opts.llmInvoker || createDefaultMailLlmInvoker(this.homeDir);
+    this.hooks = opts.hooks || {};
+    this.auditLedger = opts.auditLedger || new ChiefAuditLedger(this.homeDir);
+    this.wakePulse = new WakePulseNotifier(this.homeDir, { onLog: this.hooks.onLog });
+    this.llmClient =
+      opts.llmClient ||
+      new MacLlmClient({
+        homeDir: this.homeDir,
+        onUsage: (evt) => {
+          this.auditLedger.record({
+            category: "llm_call",
+            action: evt.mode,
+            title: `${evt.caller} (${evt.model})`,
+            summary: evt.ok
+              ? `in:${evt.inputTokens} out:${evt.outputTokens} · ${evt.latencyMs}ms · $${evt.estimatedCostUsd.toFixed(5)}`
+              : evt.error || "LLM 调用失败",
+            status: evt.ok ? "ok" : "error",
+            caller: evt.caller,
+            provider: evt.provider,
+            model: evt.model,
+            inputTokens: evt.inputTokens,
+            outputTokens: evt.outputTokens,
+            estimatedCostUsd: evt.estimatedCostUsd,
+            latencyMs: evt.latencyMs,
+            createdAtMs: evt.createdAtMs,
+          });
+        },
+        onLog: this.hooks.onLog,
+      });
+
+    this.llmInvoker = opts.llmInvoker || createDefaultMailLlmInvoker(this.homeDir, this.llmClient);
+    this.textLlmInvoker =
+      opts.textLlmInvoker ||
+      opts.llmInvoker ||
+      this.llmClient.createTextInvoker(
+        "chief_text",
+        "你是用户的随身首席参谋，请用简洁、清晰、直接可行动的中文 Markdown 输出，不要输出 JSON。"
+      );
+    this.effectiveTextEmbedder =
+      this.hooks.textEmbedder ||
+      (async (text: string) => {
+        const vecs = await this.llmClient.embedTexts([text], { caller: "entity_embed" });
+        return vecs[0]?.length ? new Float32Array(vecs[0]) : null;
+      });
+
     this.hfRadar =
       opts.hfRadar ||
       new HuggingFaceRadarService({
         homeDir: this.homeDir,
-        llmInvoker: this.llmInvoker,
+        llmInvoker: opts.llmInvoker || this.llmClient.createJsonInvoker("hf_radar"),
       });
     this.driveRadar =
       opts.driveRadar ||
       new GoogleDriveRadarService({
         homeDir: this.homeDir,
-        llmInvoker: this.llmInvoker,
+        llmInvoker: opts.llmInvoker || this.llmClient.createJsonInvoker("drive_radar"),
       });
-    this.hooks = opts.hooks || {};
     this.attention = new AttentionGovernor(this.homeDir, {
       onLearnHabitMemory: this.hooks.learnHabitMemory,
       onLog: this.hooks.onLog,
@@ -171,7 +224,7 @@ export class ChiefAgentHub {
       mail: this.mail,
       dingtalk: this.dingtalk,
       driveRadar: this.driveRadar,
-      llmInvoker: this.llmInvoker,
+      llmInvoker: opts.llmInvoker || this.llmClient.createJsonInvoker("meeting_pre_brief"),
       getOpenCommitments: this.hooks.getOpenCommitments,
       searchVaultNotes: this.hooks.searchVaultNotes,
       attentionGovernor: this.attention,
@@ -181,19 +234,37 @@ export class ChiefAgentHub {
     });
     this.scheduler = new PersonalSchedulerService(this.homeDir, {
       mail: this.mail,
-      llmInvoker: this.llmInvoker,
+      llmInvoker:
+        opts.textLlmInvoker ||
+        opts.llmInvoker ||
+        this.llmClient.createTextInvoker(
+          "schedule_chief_prompt",
+          "你是用户的随身首席参谋，请按用户的定时指令结合当前实况，输出简洁可行动的中文 Markdown 简报。"
+        ),
       executeChiefTool: async (toolName, args) => {
         const res = await this.executeTool(toolName, args);
         return { ok: res.ok, spokenSummary: res.spokenSummary, markdown: res.markdown };
       },
       dispatchMacAgent: this.hooks.dispatchMacAgent,
-      deliverCard: (card) => this.proactive.deliverExternalCard(card, card.createdAtMs),
+      deliverCard: async (card) => {
+        const delivered = await this.proactive.deliverExternalCard(card, card.createdAtMs);
+        this.auditLedger.record({
+          category: "schedule",
+          action: card.kind,
+          title: card.title,
+          summary: card.notificationBody,
+          status: delivered ? "ok" : "folded",
+          caller: "personal_scheduler",
+          metadata: { cardId: card.cardId, deliveryHint: (card.metadata as any)?.deliveryHint },
+        });
+        return delivered;
+      },
       onLog: this.hooks.onLog,
     });
     this.heartbeat = new HeartbeatPatrolEngine({
       mail: this.mail,
       dingtalk: this.dingtalk,
-      llmInvoker: this.llmInvoker,
+      llmInvoker: opts.llmInvoker || this.llmClient.createJsonInvoker("heartbeat_patrol"),
       getOpenCommitments: this.hooks.getOpenCommitments,
       getAgentSessions: this.hooks.getAgentSessions,
       getActiveSchedules: () => this.scheduler.list(false),
@@ -219,11 +290,37 @@ export class ChiefAgentHub {
       },
       invokeGatewaySkill: async (toolId, args, opts) => {
         const res = await this.gateway.invoke(toolId, args, opts);
+        this.auditLedger.record({
+          category: "skill",
+          action: toolId,
+          title: `Skill 网关调用：${toolId}`,
+          summary: res.spokenSummary,
+          status: res.ok ? "ok" : "error",
+          caller: "workflow_runner",
+        });
         return { ok: res.ok, spokenSummary: res.spokenSummary, markdown: res.markdown, data: res.data, error: res.error };
       },
       dispatchMacAgent: this.hooks.dispatchMacAgent,
-      llmInvoker: this.llmInvoker,
-      deliverCard: (card) => this.proactive.deliverExternalCard(card, card.createdAtMs),
+      llmInvoker:
+        opts.textLlmInvoker ||
+        opts.llmInvoker ||
+        this.llmClient.createTextInvoker(
+          "workflow_synthesize",
+          "你是用户的随身首席参谋，请综合前置工作流步骤的产出，输出结构清晰、简洁可直接行动的中文 Markdown 汇报。"
+        ),
+      deliverCard: async (card) => {
+        const delivered = await this.proactive.deliverExternalCard(card, card.createdAtMs);
+        this.auditLedger.record({
+          category: "workflow",
+          action: card.kind,
+          title: card.title,
+          summary: card.notificationBody,
+          status: delivered ? "ok" : "folded",
+          caller: "workflow_runner",
+          metadata: { cardId: card.cardId },
+        });
+        return delivered;
+      },
       onLog: this.hooks.onLog,
     });
   }
@@ -257,8 +354,10 @@ export class ChiefAgentHub {
 
   public dispose(): void {
     this.stopScheduler();
+    this.gateway.dispose();
     this.entityMemory.close();
     this.workflows.close();
+    this.auditLedger.dispose();
   }
 
   public buildWorkflowTestCard(nowMs = Date.now()): ProactiveCard {
@@ -305,9 +404,7 @@ export class ChiefAgentHub {
       nowMs,
     });
     this.lastEntitySyncAtMs = nowMs;
-    if (this.hooks.textEmbedder) {
-      await this.entityMemory.indexEntityEmbeddings(this.hooks.textEmbedder, { limit: 16 }).catch(() => 0);
-    }
+    await this.entityMemory.indexEntityEmbeddings(this.effectiveTextEmbedder, { limit: 16 }).catch(() => 0);
     return res;
   }
 
@@ -325,7 +422,7 @@ export class ChiefAgentHub {
     }
     const entityHits = await this.entityMemory.hybridSearch(query, {
       limit,
-      embedder: this.hooks.textEmbedder,
+      embedder: this.effectiveTextEmbedder,
     });
     const vaultHits = this.hooks.searchVaultNotes ? this.hooks.searchVaultNotes(query, limit) : [];
 
@@ -658,8 +755,18 @@ export class ChiefAgentHub {
           return await this.handleCheckMail(args);
 
         case "chief_mail_action":
-        case "mail_action":
-          return await this.handleMailAction(args);
+        case "mail_action": {
+          const res = await this.handleMailAction(args);
+          this.auditLedger.record({
+            category: "mail",
+            action: String(args.action || "mail_action"),
+            title: `邮件动作：${String(args.action || "mail_action")}`,
+            summary: res.spokenSummary,
+            status: res.ok ? "ok" : "error",
+            caller: "chief_tool",
+          });
+          return res;
+        }
 
         case "chief_check_schedule":
         case "check_dingtalk_schedule":
@@ -731,28 +838,95 @@ export class ChiefAgentHub {
           return await this.handleScheduleManage(args);
 
         case "chief_heartbeat_run":
-        case "heartbeat_run":
-          return await this.handleHeartbeatRun(args);
+        case "heartbeat_run": {
+          const res = await this.handleHeartbeatRun(args);
+          this.auditLedger.record({
+            category: "heartbeat",
+            action: "manual_patrol",
+            title: "手动触发智能巡检",
+            summary: res.spokenSummary,
+            status: res.ok ? "ok" : "error",
+            caller: "chief_tool",
+          });
+          return res;
+        }
 
         case "chief_commitment_action":
-        case "commitment_action":
-          return await this.handleCommitmentAction(args);
+        case "commitment_action": {
+          const res = await this.handleCommitmentAction(args);
+          this.auditLedger.record({
+            category: "commitment",
+            action: String(args.action || "update"),
+            title: `开放承诺闭环：${String(args.action || "update")}`,
+            summary: res.spokenSummary,
+            status: res.ok ? "ok" : "error",
+            caller: "chief_tool",
+          });
+          return res;
+        }
 
         case "chief_journal_done":
         case "journal_done":
           return await this.handleJournalDone(args);
 
         case "mac_skill_search":
+        case "mac_skill_list":
         case "chief_tools_search":
           return await this.handleSkillSearch(args);
 
         case "mac_skill_invoke":
-        case "chief_tools_invoke":
-          return await this.handleSkillInvoke(args);
+        case "chief_tools_invoke": {
+          const res = await this.handleSkillInvoke(args);
+          this.auditLedger.record({
+            category: "skill",
+            action: String(args.toolId || args.id || "invoke"),
+            title: `技能调用：${String(args.toolId || args.id || "skill")}`,
+            summary: res.spokenSummary,
+            status: res.ok ? "ok" : "error",
+            caller: "chief_tool",
+          });
+          return res;
+        }
 
         case "chief_workflow_manage":
-        case "workflow_manage":
-          return await this.handleWorkflowManage(args);
+        case "workflow_manage": {
+          const res = await this.handleWorkflowManage(args);
+          this.auditLedger.record({
+            category: "workflow",
+            action: String(args.action || "list"),
+            title: `工作流操作：${String(args.action || "list")}`,
+            summary: res.spokenSummary,
+            status: res.ok ? "ok" : "error",
+            caller: "chief_tool",
+          });
+          return res;
+        }
+
+        case "chief_audit_summary":
+        case "audit_summary": {
+          const windowHours = Number(args.windowHours) > 0 ? Number(args.windowHours) : 24;
+          const summary = this.auditLedger.getSummary({ windowHours, recentLimit: 12 });
+          const mdLines = [
+            `# 🧾 随行助理后台行动与成本审计（近 ${summary.windowHours} 小时）`,
+            `- **总计自主事件**：${summary.totalEvents} 条（主动推送 ${summary.proactiveDelivered} · 降噪折叠 ${summary.proactiveFolded} · 定时触发 ${summary.schedulesFired} · 工作流 ${summary.workflowSteps} · 技能调用 ${summary.skillInvocations}）`,
+            `- **Mac 后台 LLM 调用**：${summary.llmCalls} 次（失败 ${summary.llmFailures} 次）`,
+            `- **Token 与估算费用**：输入 ${summary.totalInputTokens.toLocaleString()} / 输出 ${summary.totalOutputTokens.toLocaleString()} · 约 **$${summary.estimatedCostUsd.toFixed(4)}**`,
+          ];
+          if (summary.recentEvents.length > 0) {
+            mdLines.push("", "## 最近动态");
+            for (const ev of summary.recentEvents.slice(0, 8)) {
+              const t = new Date(ev.createdAtMs).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+              mdLines.push(`- \`${t}\` [${ev.category}/${ev.status}] **${ev.title}**${ev.summary ? ` — ${ev.summary.slice(0, 80)}` : ""}`);
+            }
+          }
+          return {
+            ok: true,
+            tool: "chief_audit_summary",
+            spokenSummary: `过去 ${summary.windowHours} 小时后台共执行 ${summary.totalEvents} 项动作：主动推送 ${summary.proactiveDelivered} 条、降噪折叠 ${summary.proactiveFolded} 条、后台 LLM 调用 ${summary.llmCalls} 次，估算费用约 ${summary.estimatedCostUsd.toFixed(4)} 美元。`,
+            markdown: mdLines.join("\n"),
+            data: summary as unknown as Record<string, unknown>,
+          };
+        }
 
         default:
           return {

@@ -371,6 +371,12 @@ class CockpitRuntimeCoordinator(
     private val _workflowRoutinesFlow = MutableStateFlow<List<WorkflowRoutineUi>>(emptyList())
     val workflowRoutinesFlow: StateFlow<List<WorkflowRoutineUi>> = _workflowRoutinesFlow
 
+    private val _chiefAuditSummaryFlow = MutableStateFlow<ChiefAuditSummaryUi?>(null)
+    val chiefAuditSummaryFlow: StateFlow<ChiefAuditSummaryUi?> = _chiefAuditSummaryFlow
+
+    private val _isRefreshingChiefHubFlow = MutableStateFlow(false)
+    val isRefreshingChiefHubFlow: StateFlow<Boolean> = _isRefreshingChiefHubFlow
+
     private val _streamingFlow = MutableStateFlow(StreamingTurnState())
     val streamingFlow: StateFlow<StreamingTurnState> = _streamingFlow
 
@@ -2076,7 +2082,8 @@ class CockpitRuntimeCoordinator(
             "chief_journal_done",
             "mac_skill_search",
             "mac_skill_invoke",
-            "chief_workflow_manage" -> {
+            "chief_workflow_manage",
+            "chief_audit_summary" -> {
                 val resObj = executeChiefToolOnMac(inv.name, args)
                 val ok = resObj.optBoolean("ok", false)
                 val badge = when (inv.name) {
@@ -2096,6 +2103,7 @@ class CockpitRuntimeCoordinator(
                     "mac_skill_search" -> if (ok) "已按需发现 Mac 技能与 MCP" else "技能目录暂不可用"
                     "mac_skill_invoke" -> if (ok) "已通过 Mac 网关调用能力" else "能力调用待确认或失败"
                     "chief_workflow_manage" -> if (ok) "已更新持久化个人工作流" else "工作流操作失败"
+                    "chief_audit_summary" -> if (ok) "已汇总后台行动与成本审计" else "审计账本暂不可用"
                     else -> inv.name
                 }
                 if (ok && (inv.name == "chief_check_mail" || inv.name == "chief_mail_action")) {
@@ -4234,6 +4242,81 @@ class CockpitRuntimeCoordinator(
         }
     }
 
+    fun refreshChiefAuditSummary(windowHours: Int = 24) {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") return@launch
+            val resp = runCatching {
+                transportClient.callHostRpc(
+                    "chief.audit.summary",
+                    JSONObject().put("windowHours", windowHours).put("recentLimit", 30),
+                    10_000L
+                )
+            }.getOrNull()
+            if (resp?.optBoolean("ok", false) == true) {
+                _chiefAuditSummaryFlow.value = ChiefAuditSummaryUi.fromJson(resp.optJSONObject("summary"))
+            }
+        }
+    }
+
+    fun refreshChiefHubOverview(windowHours: Int = 24) {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") return@launch
+            _isRefreshingChiefHubFlow.value = true
+            try {
+                val wfResp = runCatching {
+                    transportClient.callHostRpc("chief.workflow.list", JSONObject(), 10_000L)
+                }.getOrNull()
+                if (wfResp?.optBoolean("ok", false) == true) {
+                    _workflowsFlow.value = DurableWorkflowUi.listFromJsonArray(wfResp.optJSONArray("workflows"))
+                    _workflowRoutinesFlow.value = WorkflowRoutineUi.listFromJsonArray(wfResp.optJSONArray("routines"))
+                }
+                val schedResp = runCatching {
+                    transportClient.callHostRpc("chief.schedules.list", JSONObject(), 10_000L)
+                }.getOrNull()
+                if (schedResp?.optBoolean("ok", false) == true) {
+                    _personalSchedulesFlow.value = PersonalScheduleUi.listFromJsonArray(schedResp.optJSONArray("items"))
+                }
+                val auditResp = runCatching {
+                    transportClient.callHostRpc(
+                        "chief.audit.summary",
+                        JSONObject().put("windowHours", windowHours).put("recentLimit", 30),
+                        10_000L
+                    )
+                }.getOrNull()
+                if (auditResp?.optBoolean("ok", false) == true) {
+                    _chiefAuditSummaryFlow.value = ChiefAuditSummaryUi.fromJson(auditResp.optJSONObject("summary"))
+                }
+                refreshMemoryCenter()
+            } finally {
+                _isRefreshingChiefHubFlow.value = false
+            }
+        }
+    }
+
+    fun runHeartbeatPatrolFromHub() {
+        scope.launch(Dispatchers.IO) {
+            if (transportClient.activeTierFlow.value == "DISCONNECTED") {
+                withContext(Dispatchers.Main) {
+                    com.oms.client.ui.theme.OmsFeedbackController.show(
+                        "Mac 当前未连接，无法执行巡检",
+                        com.oms.client.ui.theme.OmsToastKind.WARNING
+                    )
+                }
+                return@launch
+            }
+            val res = executeChiefToolOnMac("chief_heartbeat_run", mapOf("emitCard" to true, "force" to true))
+            val summary = res.optString("spokenSummary", "巡检已完成")
+            withContext(Dispatchers.Main) {
+                com.oms.client.ui.theme.OmsFeedbackController.show(
+                    summary.take(68),
+                    if (res.optBoolean("ok", false)) com.oms.client.ui.theme.OmsToastKind.SUCCESS
+                    else com.oms.client.ui.theme.OmsToastKind.WARNING
+                )
+            }
+            refreshChiefAuditSummary()
+        }
+    }
+
     fun performWorkflowAction(
         action: String,
         workflowId: String? = null,
@@ -4473,8 +4556,11 @@ class CockpitRuntimeCoordinator(
         )
         chatRepo.upsertMessage(msg, autoTitleFromFirstUserTurn = false)
 
-        val quietNow = payload.respectQuietHours &&
-            (payload.silentByHostQuietHours || ProactiveQuietHours.isQuietForConfig(_proactiveConfigFlow.value))
+        val silentByDesktop = payload.silentByHostDesktopActive || payload.deliveryHint == "desktop_silent"
+        val quietNow = silentByDesktop || (
+            payload.respectQuietHours &&
+                (payload.silentByHostQuietHours || ProactiveQuietHours.isQuietForConfig(_proactiveConfigFlow.value))
+            )
         com.oms.client.capability.NotificationExecutor.showProactiveSecretaryNotification(
             context = appContext,
             title = payload.notificationTitle,

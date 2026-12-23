@@ -16,7 +16,17 @@ export type WorkflowStepKind =
   | "skill_invoke"
   | "llm_synthesize"
   | "user_approval"
-  | "mac_agent";
+  | "mac_agent"
+  | "wait_external";
+
+export interface WorkflowExternalWaitSpec {
+  kind: "mac_agent_done" | "mail_reply" | "webhook";
+  sessionId?: string;
+  sender?: string;
+  subjectContains?: string;
+  token?: string;
+  sinceMs?: number;
+}
 
 export interface WorkflowStepInput {
   name: string;
@@ -27,6 +37,14 @@ export interface WorkflowStepInput {
   prompt?: string;
   approvalQuestion?: string;
   backend?: "agy" | "codex";
+  /** v5.6: Wait for an external event before advancing to next step (e.g. Mac Agent completion or email reply) */
+  waitFor?: WorkflowExternalWaitSpec;
+  /** v5.6: Bounded step retry count (0..3) with exponential backoff */
+  maxRetries?: number;
+  /** v5.6: Step execution timeout in ms (default 60_000) */
+  timeoutMs?: number;
+  /** v5.6: Fault policy when step exhausts retries */
+  onError?: "fail" | "skip" | "ask_user";
 }
 
 export interface CreateWorkflowInput {
@@ -53,6 +71,7 @@ export interface DurableWorkflowHooks {
   }) => Promise<{ ok: boolean; backend?: string; sessionId?: string; message?: string }>;
   llmInvoker?: MailLlmInvoker;
   deliverCard?: (card: ProactiveCard) => Promise<boolean>;
+  sleepMs?: (ms: number) => Promise<void>;
   onLog?: (msg: string) => void;
 }
 
@@ -63,6 +82,7 @@ interface SqlWorkflowRow {
   status: string;
   current_step_index: number;
   context_json: string;
+  external_wait_json?: string | null;
   last_error: string | null;
   created_at_ms: number;
   updated_at_ms: number;
@@ -143,6 +163,7 @@ export class DurableWorkflowRunner {
         status TEXT NOT NULL,
         current_step_index INTEGER NOT NULL DEFAULT 0,
         context_json TEXT NOT NULL DEFAULT '{}',
+        external_wait_json TEXT,
         last_error TEXT,
         created_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL,
@@ -173,6 +194,10 @@ export class DurableWorkflowRunner {
         run_count INTEGER NOT NULL DEFAULT 0
       );
     `);
+    // Safe idempotent migration for pre-v5.6 SQLite files
+    try {
+      this.db.exec(`ALTER TABLE workflows ADD COLUMN external_wait_json TEXT`);
+    } catch {}
   }
 
   public close(): void {
@@ -285,7 +310,7 @@ export class DurableWorkflowRunner {
           .query(`SELECT * FROM workflows WHERE workflow_id = $id LIMIT 1`)
           .get({ $id: workflowId }) as SqlWorkflowRow | null;
         if (!row) throw new Error(`Workflow not found: ${workflowId}`);
-        if (["completed", "failed", "cancelled", "waiting_user"].includes(row.status)) {
+        if (["completed", "failed", "cancelled", "waiting_user", "waiting_external"].includes(row.status)) {
           return this.hydrateWorkflow(row);
         }
 
@@ -341,49 +366,135 @@ export class DurableWorkflowRunner {
           return pausedWf;
         }
 
+        // v5.6: Standalone event-driven wait step (`wait_external`)
+        if (nextStep.kind === "wait_external") {
+          const waitSpec: WorkflowExternalWaitSpec = {
+            ...(cfg.waitFor || { kind: "webhook" }),
+            sinceMs: cfg.waitFor?.sinceMs || Date.now(),
+          };
+          const waitLabel =
+            waitSpec.kind === "mac_agent_done"
+              ? `等待 Mac Agent 会话完成 (${waitSpec.sessionId || "任意匹配"})`
+              : waitSpec.kind === "mail_reply"
+                ? `等待邮件回复 (${waitSpec.sender || waitSpec.subjectContains || "匹配邮件"})`
+                : `等待外部触发 (${waitSpec.token || workflowId})`;
+          const pausedAt = Date.now();
+          this.db
+            .query(`UPDATE workflow_steps SET status = 'waiting_external', summary = $sum WHERE step_id = $sid`)
+            .run({ $sum: waitLabel.slice(0, 260), $sid: nextStep.step_id });
+          this.db
+            .query(`UPDATE workflows SET status = 'waiting_external', external_wait_json = $wait, updated_at_ms = $now WHERE workflow_id = $id`)
+            .run({ $wait: JSON.stringify(waitSpec), $now: pausedAt, $id: workflowId });
+          return this.getWorkflow(workflowId)!;
+        }
+
+        const maxRetries = Math.max(0, Math.min(3, Math.round(cfg.maxRetries ?? 0)));
+        const timeoutMs = Math.max(1000, Math.min(300_000, Math.round(cfg.timeoutMs ?? 60_000)));
+        const sleepFn = this.hooks.sleepMs || ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+
+        const runWithTimeout = async <T>(fn: () => Promise<T>): Promise<T> => {
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            return await Promise.race([
+              fn(),
+              new Promise<T>((_, reject) => {
+                timer = setTimeout(() => reject(new Error(`步骤超时 (${timeoutMs}ms)`)), timeoutMs);
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        };
+
         try {
           let stepSummary = "";
           let stepOutput: Record<string, unknown> = {};
+          let externalWaitAfterDispatch: WorkflowExternalWaitSpec | null = null;
+          let lastAttemptErr: any = null;
 
-          if (nextStep.kind === "chief_tool") {
-            if (!this.hooks.executeChiefTool) throw new Error("executeChiefTool not available");
-            const toolName = String(cfg.toolName || "").trim();
-            const args = interpolateArgs(cfg.args, vars);
-            const res = await this.hooks.executeChiefTool(toolName, args);
-            if (!res.ok) throw new Error(res.error || res.spokenSummary || `${toolName} failed`);
-            stepSummary = res.markdown || res.spokenSummary;
-            stepOutput = { spokenSummary: res.spokenSummary, data: res.data };
-          } else if (nextStep.kind === "skill_invoke") {
-            if (!this.hooks.invokeGatewaySkill) throw new Error("invokeGatewaySkill not available");
-            const toolId = String(cfg.toolId || cfg.toolName || "").trim();
-            const args = interpolateArgs(cfg.args, vars);
-            const res = await this.hooks.invokeGatewaySkill(toolId, args, { confirmed: Boolean(args.confirmed) });
-            if (!res.ok) throw new Error(res.error || res.spokenSummary || `${toolId} failed`);
-            stepSummary = res.markdown || res.spokenSummary;
-            stepOutput = { spokenSummary: res.spokenSummary, data: res.data };
-          } else if (nextStep.kind === "llm_synthesize") {
-            const prompt = interpolateTemplate(
-              cfg.prompt || `基于以下前置步骤结果，围绕目标「${row.goal}」整理一份精炼结论：\n${allPrevSummary}`,
-              vars
-            );
-            const llmOut = this.hooks.llmInvoker
-              ? await this.hooks.llmInvoker(`${prompt}\n\n前置产出：\n${allPrevSummary.slice(0, 2200)}`).catch(() => null)
-              : null;
-            stepSummary =
-              llmOut?.trim() ||
-              (allPrevSummary ? `已完成阶段整理：\n${allPrevSummary.slice(0, 400)}` : `已完成步骤「${nextStep.name}」`);
-            stepOutput = { synthesizedBy: llmOut ? "llm" : "fallback" };
-          } else if (nextStep.kind === "mac_agent") {
-            if (!this.hooks.dispatchMacAgent) throw new Error("dispatchMacAgent not available");
-            const prompt = interpolateTemplate(cfg.prompt || `${row.goal}\n${allPrevSummary}`, vars);
-            const res = await this.hooks.dispatchMacAgent({
-              prompt,
-              titleHint: `${row.title} · ${nextStep.name}`.slice(0, 40),
-              backend: cfg.backend,
-            });
-            if (!res.ok) throw new Error(res.message || "dispatchMacAgent failed");
-            stepSummary = `已派发 Mac Agent (${res.backend || "auto"} / ${res.sessionId || "ok"})`;
-            stepOutput = { ...res };
+          for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            try {
+              if (nextStep.kind === "chief_tool") {
+                if (!this.hooks.executeChiefTool) throw new Error("executeChiefTool not available");
+                const toolName = String(cfg.toolName || "").trim();
+                const args = interpolateArgs(cfg.args, vars);
+                const res = await runWithTimeout(() => this.hooks.executeChiefTool!(toolName, args));
+                if (!res.ok) throw new Error(res.error || res.spokenSummary || `${toolName} failed`);
+                stepSummary = res.markdown || res.spokenSummary;
+                stepOutput = { spokenSummary: res.spokenSummary, data: res.data };
+              } else if (nextStep.kind === "skill_invoke") {
+                if (!this.hooks.invokeGatewaySkill) throw new Error("invokeGatewaySkill not available");
+                const toolId = String(cfg.toolId || cfg.toolName || "").trim();
+                const args = interpolateArgs(cfg.args, vars);
+                const res = await runWithTimeout(() =>
+                  this.hooks.invokeGatewaySkill!(toolId, args, { confirmed: Boolean(args.confirmed) })
+                );
+                if (!res.ok) throw new Error(res.error || res.spokenSummary || `${toolId} failed`);
+                stepSummary = res.markdown || res.spokenSummary;
+                stepOutput = { spokenSummary: res.spokenSummary, data: res.data };
+              } else if (nextStep.kind === "llm_synthesize") {
+                const prompt = interpolateTemplate(
+                  cfg.prompt || `基于以下前置步骤结果，围绕目标「${row.goal}」整理一份精炼结论：\n${allPrevSummary}`,
+                  vars
+                );
+                const llmOut = this.hooks.llmInvoker
+                  ? await runWithTimeout(() =>
+                      this.hooks.llmInvoker!(`${prompt}\n\n前置产出：\n${allPrevSummary.slice(0, 2200)}`).catch(() => null)
+                    )
+                  : null;
+                stepSummary =
+                  llmOut?.trim() ||
+                  (allPrevSummary ? `已完成阶段整理：\n${allPrevSummary.slice(0, 400)}` : `已完成步骤「${nextStep.name}」`);
+                stepOutput = { synthesizedBy: llmOut ? "llm" : "fallback" };
+              } else if (nextStep.kind === "mac_agent") {
+                if (!this.hooks.dispatchMacAgent) throw new Error("dispatchMacAgent not available");
+                const prompt = interpolateTemplate(cfg.prompt || `${row.goal}\n${allPrevSummary}`, vars);
+                const res = await runWithTimeout(() =>
+                  this.hooks.dispatchMacAgent!({
+                    prompt,
+                    titleHint: `${row.title} · ${nextStep.name}`.slice(0, 40),
+                    backend: cfg.backend,
+                  })
+                );
+                if (!res.ok) throw new Error(res.message || "dispatchMacAgent failed");
+                stepSummary = `已派发 Mac Agent (${res.backend || "auto"} / ${res.sessionId || "ok"})`;
+                stepOutput = { ...res };
+                if (cfg.waitFor?.kind === "mac_agent_done") {
+                  externalWaitAfterDispatch = {
+                    kind: "mac_agent_done",
+                    sessionId: res.sessionId || cfg.waitFor.sessionId,
+                    sinceMs: Date.now(),
+                  };
+                }
+              }
+              lastAttemptErr = null;
+              break;
+            } catch (attemptErr: any) {
+              lastAttemptErr = attemptErr;
+              if (attempt < maxRetries) {
+                const backoffMs = Math.min(8000, 400 * Math.pow(2, attempt));
+                await sleepFn(backoffMs);
+              }
+            }
+          }
+
+          if (lastAttemptErr) {
+            throw lastAttemptErr;
+          }
+
+          if (externalWaitAfterDispatch) {
+            const pausedAt = Date.now();
+            this.db
+              .query(`UPDATE workflow_steps SET status = 'waiting_external', summary = $sum, output_json = $out WHERE step_id = $sid`)
+              .run({
+                $sum: `${stepSummary} · 等待完成后自动续跑`.slice(0, 800),
+                $out: JSON.stringify(stepOutput).slice(0, 4000),
+                $sid: nextStep.step_id,
+              });
+            this.db
+              .query(`UPDATE workflows SET status = 'waiting_external', external_wait_json = $wait, updated_at_ms = $now WHERE workflow_id = $id`)
+              .run({ $wait: JSON.stringify(externalWaitAfterDispatch), $now: pausedAt, $id: workflowId });
+            return this.getWorkflow(workflowId)!;
           }
 
           const doneMs = Date.now();
@@ -403,6 +514,27 @@ export class DurableWorkflowRunner {
         } catch (err: any) {
           const errMsg = err?.message || String(err);
           const failMs = Date.now();
+          if (cfg.onError === "skip") {
+            this.db
+              .query(`UPDATE workflow_steps SET status = 'completed', summary = $sum, completed_at_ms = $now WHERE step_id = $sid`)
+              .run({ $sum: `已跳过失败步骤 (${errMsg.slice(0, 140)})`, $now: failMs, $sid: nextStep.step_id });
+            this.db
+              .query(`UPDATE workflows SET updated_at_ms = $now WHERE workflow_id = $id`)
+              .run({ $now: failMs, $id: workflowId });
+            continue;
+          }
+          if (cfg.onError === "ask_user") {
+            const q = `步骤「${nextStep.name}」执行失败（${errMsg.slice(0, 120)}），是否跳过该步并继续后续流程？`;
+            this.db
+              .query(`UPDATE workflow_steps SET status = 'waiting_user', summary = $sum WHERE step_id = $sid`)
+              .run({ $sum: q.slice(0, 260), $sid: nextStep.step_id });
+            this.db
+              .query(`UPDATE workflows SET status = 'waiting_user', last_error = $err, updated_at_ms = $now WHERE workflow_id = $id`)
+              .run({ $err: errMsg.slice(0, 240), $now: failMs, $id: workflowId });
+            const pausedWf = this.getWorkflow(workflowId)!;
+            await this.emitApprovalCheckpointCard(pausedWf, nextStep.step_index, q, allPrevSummary);
+            return pausedWf;
+          }
           this.db
             .query(`UPDATE workflow_steps SET status = 'failed', summary = $sum, completed_at_ms = $now WHERE step_id = $sid`)
             .run({ $sum: `失败: ${errMsg.slice(0, 200)}`, $now: failMs, $sid: nextStep.step_id });
@@ -452,9 +584,135 @@ export class DurableWorkflowRunner {
       .query(`UPDATE workflows SET status = 'cancelled', last_error = $reason, updated_at_ms = $now WHERE workflow_id = $id`)
       .run({ $reason: reason.slice(0, 160), $now: now, $id: workflowId });
     this.db
-      .query(`UPDATE workflow_steps SET status = 'skipped' WHERE workflow_id = $id AND status IN ('pending', 'waiting_user')`)
+      .query(`UPDATE workflow_steps SET status = 'skipped' WHERE workflow_id = $id AND status IN ('pending', 'waiting_user', 'waiting_external')`)
+      .run({ $id: workflowId });
+    this.db
+      .query(`UPDATE workflows SET external_wait_json = NULL WHERE workflow_id = $id`)
       .run({ $id: workflowId });
     return this.getWorkflow(workflowId);
+  }
+
+  private async resumeExternalWorkflow(
+    workflowId: string,
+    summary: string,
+    output: Record<string, unknown>
+  ): Promise<DurableWorkflowSummary> {
+    const waitingStep = this.db
+      .query(
+        `SELECT * FROM workflow_steps WHERE workflow_id = $id AND status = 'waiting_external' ORDER BY step_index ASC LIMIT 1`
+      )
+      .get({ $id: workflowId }) as SqlStepRow | null;
+    const now = Date.now();
+    if (waitingStep) {
+      this.db
+        .query(
+          `UPDATE workflow_steps SET status = 'completed', summary = $sum, output_json = $out, completed_at_ms = $now WHERE step_id = $sid`
+        )
+        .run({
+          $sum: summary.slice(0, 800),
+          $out: JSON.stringify(output).slice(0, 4000),
+          $now: now,
+          $sid: waitingStep.step_id,
+        });
+    }
+    this.db
+      .query(
+        `UPDATE workflows SET status = 'running', external_wait_json = NULL, updated_at_ms = $now WHERE workflow_id = $id`
+      )
+      .run({ $now: now, $id: workflowId });
+    return await this.advanceWorkflow(workflowId);
+  }
+
+  /**
+   * v5.6 Event-Driven Resume: wakes `waiting_external` workflows waiting on a Mac Agent session completion.
+   */
+  public async onExternalMacAgentCompleted(evt: {
+    sessionId: string;
+    status: string;
+    summary?: string;
+    title?: string;
+  }): Promise<DurableWorkflowSummary[]> {
+    const rows = this.db
+      .query(`SELECT workflow_id, external_wait_json FROM workflows WHERE status = 'waiting_external'`)
+      .all() as Array<{ workflow_id: string; external_wait_json: string | null }>;
+    const resumed: DurableWorkflowSummary[] = [];
+    for (const r of rows) {
+      if (!r.external_wait_json) continue;
+      let spec: WorkflowExternalWaitSpec | null = null;
+      try {
+        spec = JSON.parse(r.external_wait_json);
+      } catch {}
+      if (!spec || spec.kind !== "mac_agent_done") continue;
+      if (spec.sessionId && spec.sessionId !== evt.sessionId) continue;
+      const sum = `Mac Agent (${evt.sessionId}) 已${evt.status}${evt.summary ? `：${evt.summary}` : ""}`;
+      const wf = await this.resumeExternalWorkflow(r.workflow_id, sum, { event: "mac_agent_done", ...evt });
+      resumed.push(wf);
+    }
+    return resumed;
+  }
+
+  /**
+   * v5.6 Event-Driven Resume: wakes `waiting_external` workflows waiting on an incoming email reply.
+   */
+  public async onExternalMailArrived(mail: {
+    mailId?: string;
+    fromEmail: string;
+    fromName?: string;
+    subject: string;
+    snippet?: string;
+    dateMs?: number;
+  }): Promise<DurableWorkflowSummary[]> {
+    const rows = this.db
+      .query(`SELECT workflow_id, external_wait_json FROM workflows WHERE status = 'waiting_external'`)
+      .all() as Array<{ workflow_id: string; external_wait_json: string | null }>;
+    const resumed: DurableWorkflowSummary[] = [];
+    const fromAll = `${mail.fromName || ""} ${mail.fromEmail || ""}`.toLowerCase();
+    const subjLow = String(mail.subject || "").toLowerCase();
+    for (const r of rows) {
+      if (!r.external_wait_json) continue;
+      let spec: WorkflowExternalWaitSpec | null = null;
+      try {
+        spec = JSON.parse(r.external_wait_json);
+      } catch {}
+      if (!spec || spec.kind !== "mail_reply") continue;
+      if (spec.sinceMs && mail.dateMs && mail.dateMs < spec.sinceMs) continue;
+      if (spec.sender && !fromAll.includes(spec.sender.toLowerCase())) continue;
+      if (spec.subjectContains && !subjLow.includes(spec.subjectContains.toLowerCase())) continue;
+      const sum = `收到回信（${mail.fromName || mail.fromEmail}）：${mail.subject}${mail.snippet ? ` — ${mail.snippet.slice(0, 120)}` : ""}`;
+      const wf = await this.resumeExternalWorkflow(r.workflow_id, sum, { event: "mail_reply", ...mail });
+      resumed.push(wf);
+    }
+    return resumed;
+  }
+
+  /**
+   * v5.6 Event-Driven Resume: wakes `waiting_external` workflows waiting on a matching webhook token.
+   */
+  public async onExternalWebhook(evt: {
+    token: string;
+    summary?: string;
+    payload?: Record<string, unknown>;
+  }): Promise<DurableWorkflowSummary[]> {
+    const cleanTok = String(evt.token || "").trim();
+    if (!cleanTok) return [];
+    const rows = this.db
+      .query(`SELECT workflow_id, external_wait_json FROM workflows WHERE status = 'waiting_external'`)
+      .all() as Array<{ workflow_id: string; external_wait_json: string | null }>;
+    const resumed: DurableWorkflowSummary[] = [];
+    for (const r of rows) {
+      if (!r.external_wait_json) continue;
+      let spec: WorkflowExternalWaitSpec | null = null;
+      try {
+        spec = JSON.parse(r.external_wait_json);
+      } catch {}
+      if (!spec || spec.kind !== "webhook") continue;
+      const expected = spec.token || r.workflow_id;
+      if (expected !== cleanTok) continue;
+      const sum = evt.summary || `外部事件触发 (${cleanTok})`;
+      const wf = await this.resumeExternalWorkflow(r.workflow_id, sum, { event: "webhook", payload: evt.payload || {} });
+      resumed.push(wf);
+    }
+    return resumed;
   }
 
   /**

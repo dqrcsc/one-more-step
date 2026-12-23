@@ -210,6 +210,7 @@ internal fun CockpitUnifiedDrawerSheet(
     onSelectTab: (CockpitTab) -> Unit,
     onOpenSpecimenGallery: () -> Unit,
     onOpenMemoryCenter: () -> Unit = {},
+    onOpenChiefHub: () -> Unit = {},
     onOpenCalendarJournal: () -> Unit = {},
     onOpenPersonalVault: () -> Unit = {},
     onOpenProactiveSecretary: () -> Unit = {},
@@ -399,13 +400,22 @@ internal fun CockpitUnifiedDrawerSheet(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                DrawerQuickNavPill(
-                    icon = OmsIcons.Sparkles,
-                    label = "随行助理",
-                    active = activeThreadId == com.oms.client.cockpit.ChatMemoryRepository.PROACTIVE_SECRETARY_THREAD_ID && currentTab == CockpitTab.CHAT,
-                    onClick = onOpenProactiveSecretary,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+                    DrawerQuickNavPill(
+                        icon = OmsIcons.Sparkles,
+                        label = "随行助理",
+                        active = activeThreadId == com.oms.client.cockpit.ChatMemoryRepository.PROACTIVE_SECRETARY_THREAD_ID && currentTab == CockpitTab.CHAT,
+                        onClick = onOpenProactiveSecretary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    DrawerQuickNavPill(
+                        icon = OmsIcons.Bolt,
+                        label = "主动参谋台",
+                        active = false,
+                        onClick = onOpenChiefHub,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
 
             // 3. Main Scroll Area: Search Results OR Everyday Assistant Dialogues (Top) + Collapsible Collaboration (Bottom)

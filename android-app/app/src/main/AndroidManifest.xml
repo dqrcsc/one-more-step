@@ -48,6 +48,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -229,6 +230,12 @@
                 <action android:name="com.oms.client.ACTION_STOP_TTS" />
             </intent-filter>
         </receiver>
+
+        <!-- 11. v5.6 Periodic WAN Mailbox Wake JobService (Anti-Doze / HyperOS Resilient) -->
+        <service
+            android:name=".transport.WanMailboxWakeJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
     </application>
 </manifest>

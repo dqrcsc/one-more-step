@@ -341,4 +341,97 @@ class ProactiveChiefModelsTest {
         assertEquals("每日拍板模板", rtnList[0].name)
         assertEquals(2, rtnList[0].runCount)
     }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun verifiesV54DeliveryHintLiveVoiceParityAndAuditTool() {
+        val desktopSilentPayload = ProactiveChiefParser.parsePayload(
+            JSONObject()
+                .put("cardId", "mail:desktop:1")
+                .put("kind", "mail_alert")
+                .put("title", "重要邮件")
+                .put("assistantMarkdown", "请查看")
+                .put("deliveryHint", "desktop_silent")
+                .put("silentByHostDesktopActive", true)
+        )!!
+        assertEquals("desktop_silent", desktopSilentPayload.deliveryHint)
+        assertTrue(desktopSilentPayload.silentByHostDesktopActive)
+
+        val commutePayload = ProactiveChiefParser.parsePayload(
+            JSONObject()
+                .put("cardId", "meet:commute:1")
+                .put("kind", "meeting_prep_ask")
+                .put("title", "会前提醒")
+                .put("assistantMarkdown", "还有 15 分钟开会")
+                .put("metadata", JSONObject().put("deliveryHint", "commute_audio"))
+        )!!
+        assertEquals("commute_audio", commutePayload.deliveryHint)
+        assertFalse(commutePayload.silentByHostDesktopActive)
+
+        val openAiUpdate = com.oms.core.ai.RealtimeVoiceSessionEngine.buildOpenAiSessionUpdatePayload(
+            instructions = "test",
+            voice = "alloy",
+            enableChiefTools = true
+        )
+        val openAiSession = openAiUpdate["session"] as Map<String, Any?>
+        val openAiTools = openAiSession["tools"] as List<Map<String, Any?>>
+        val openAiNames = openAiTools.mapNotNull { it["name"]?.toString() }.toSet()
+        for (requiredName in listOf(
+            "chief_schedule_manage",
+            "chief_heartbeat_run",
+            "chief_commitment_action",
+            "chief_workflow_manage",
+            "mac_skill_search",
+            "mac_skill_invoke",
+            "chief_audit_summary"
+        )) {
+            assertTrue("OpenAI Live Voice missing $requiredName", requiredName in openAiNames)
+        }
+        assertTrue(com.oms.core.ai.RealtimeVoiceSessionEngine.isLiveChiefOrSkillTool("mac_skill_invoke"))
+        assertTrue(com.oms.core.ai.RealtimeVoiceSessionEngine.isLiveChiefOrSkillTool("chief_workflow_manage"))
+        assertFalse(com.oms.core.ai.RealtimeVoiceSessionEngine.isLiveChiefOrSkillTool("web_search"))
+
+        val auditTools = AssistantToolCatalog.selectToolsForTurn("你今天在后台干了什么，花了多少钱？")
+        assertTrue(auditTools.any { it.name == "chief_audit_summary" })
+    }
+
+    @Test
+    fun verifiesV55ChiefAuditModelsParsing() {
+        val raw = JSONObject()
+            .put("windowHours", 24)
+            .put("totalEvents", 14)
+            .put("llmCalls", 6)
+            .put("llmFailures", 1)
+            .put("totalInputTokens", 4200)
+            .put("totalOutputTokens", 1300)
+            .put("estimatedCostUsd", 0.0021)
+            .put("proactiveDelivered", 4)
+            .put("proactiveFolded", 2)
+            .put("schedulesFired", 2)
+            .put("workflowSteps", 3)
+            .put("skillInvocations", 1)
+            .put(
+                "recentEvents",
+                JSONArray().put(
+                    JSONObject()
+                        .put("id", "aud_1")
+                        .put("category", "llm_call")
+                        .put("action", "text")
+                        .put("title", "schedule_chief_prompt (gpt-4o-mini)")
+                        .put("summary", "in:400 out:120")
+                        .put("status", "ok")
+                        .put("createdAtMs", 1735000000000L)
+                )
+            )
+        val parsed = ChiefAuditSummaryUi.fromJson(raw)!!
+        assertEquals(24, parsed.windowHours)
+        assertEquals(14, parsed.totalEvents)
+        assertEquals(6, parsed.llmCalls)
+        assertEquals(4200L, parsed.totalInputTokens)
+        assertEquals(4, parsed.proactiveDelivered)
+        assertEquals(2, parsed.proactiveFolded)
+        assertEquals(1, parsed.recentEvents.size)
+        assertEquals("aud_1", parsed.recentEvents[0].id)
+        assertEquals("llm_call", parsed.recentEvents[0].category)
+    }
 }

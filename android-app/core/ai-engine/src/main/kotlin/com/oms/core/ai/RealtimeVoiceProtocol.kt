@@ -658,8 +658,85 @@ class RealtimeVoiceSessionEngine(
                     "backend" to ("string" to "agy | codex (default agy)")
                 ),
                 required = listOf("prompt")
+            ),
+            VoiceToolSpec(
+                name = "chief_schedule_manage",
+                description = "Create, list, pause, resume, delete, or trigger personal scheduled reminders, recurring cron summaries, or URL/email watchers on Mac.",
+                properties = mapOf(
+                    "action" to ("string" to "list | create | pause | resume | delete | run_now"),
+                    "id" to ("string" to "Schedule ID for pause/resume/delete/run_now"),
+                    "title" to ("string" to "Short schedule title"),
+                    "kind" to ("string" to "once | cron | watcher"),
+                    "actionKind" to ("string" to "reminder | chief_prompt | agent_dispatch | url_watch | mail_watch"),
+                    "cronExpr" to ("string" to "5-field cron expression for recurring tasks, e.g. '0 16 * * 5'"),
+                    "delayMinutes" to ("integer" to "Minutes from now for one-shot reminders"),
+                    "intervalMinutes" to ("integer" to "Polling interval in minutes for watchers"),
+                    "prompt" to ("string" to "Instruction or reminder message"),
+                    "url" to ("string" to "Target URL for url_watch"),
+                    "sender" to ("string" to "Sender filter for mail_watch"),
+                    "keyword" to ("string" to "Keyword filter for watcher")
+                ),
+                required = listOf("action")
+            ),
+            VoiceToolSpec(
+                name = "chief_heartbeat_run",
+                description = "Run an on-demand Chief-of-Staff heartbeat patrol scanning urgent emails, DingTalk calendar/todos, open commitments, and Mac Agent sessions.",
+                properties = mapOf(
+                    "force" to ("boolean" to "Set true to bypass throttle and run patrol immediately")
+                )
+            ),
+            VoiceToolSpec(
+                name = "chief_commitment_action",
+                description = "List, mark done, snooze, or dismiss open commitments / action items tracked by the Personal Agent.",
+                properties = mapOf(
+                    "action" to ("string" to "list | done | snooze | dismiss"),
+                    "commitmentId" to ("string" to "Target commitment ID"),
+                    "snoozeHours" to ("integer" to "Hours to snooze when action=snooze")
+                ),
+                required = listOf("action")
+            ),
+            VoiceToolSpec(
+                name = "chief_workflow_manage",
+                description = "List, create, approve, reject, cancel, run, or save multi-step durable workflows and reusable routines on Mac.",
+                properties = mapOf(
+                    "action" to ("string" to "list | create | approve | reject | cancel | run_routine | save_routine"),
+                    "workflowId" to ("string" to "Workflow ID for approve/reject/cancel/save_routine"),
+                    "routineId" to ("string" to "Saved routine ID for run_routine"),
+                    "title" to ("string" to "Workflow title when creating"),
+                    "goal" to ("string" to "Workflow goal description"),
+                    "note" to ("string" to "Optional approval/rejection note")
+                ),
+                required = listOf("action")
+            ),
+            VoiceToolSpec(
+                name = "mac_skill_search",
+                description = "Search available skills and registered MCP tools on the user's Mac gateway.",
+                properties = mapOf(
+                    "query" to ("string" to "Optional search keyword to filter skills/MCP tools")
+                )
+            ),
+            VoiceToolSpec(
+                name = "mac_skill_invoke",
+                description = "Invoke a registered Mac skill or MCP gateway tool by toolId. Write-risk tools require explicit verbal confirmation with confirmed=true.",
+                properties = mapOf(
+                    "toolId" to ("string" to "Gateway tool ID from mac_skill_list"),
+                    "confirmed" to ("boolean" to "Set true ONLY after explicit user verbal confirmation for write/external actions")
+                ),
+                required = listOf("toolId")
+            ),
+            VoiceToolSpec(
+                name = "chief_audit_summary",
+                description = "Report what the Personal Agent did in the background recently (proactive alerts, folded noise, schedules, workflows, and Mac LLM token/USD cost).",
+                properties = mapOf(
+                    "windowHours" to ("integer" to "Lookback window in hours, default 24")
+                )
             )
         )
+
+        fun isLiveChiefOrSkillTool(name: String): Boolean {
+            val n = name.trim().lowercase()
+            return n.startsWith("chief_") || n.startsWith("mac_skill_")
+        }
 
         private fun buildOpenAiChiefTools(): List<Map<String, Any?>> = CHIEF_VOICE_TOOLS.map { spec ->
             val props = LinkedHashMap<String, Any?>()
@@ -706,6 +783,13 @@ class RealtimeVoiceSessionEngine(
             "chief_drive_search" -> "正在检索 Google Drive 里的论文与笔记…"
             "chief_daily_brief" -> "正在汇总今日日程、邮件与模型雷达…"
             "chief_dispatch_task" -> "正在派单给 Mac 后台智能体…"
+            "chief_schedule_manage" -> "正在管理个人定时与盯办任务…"
+            "chief_heartbeat_run" -> "正在执行全盘智能巡检…"
+            "chief_commitment_action" -> "正在处理开放承诺与待办闭环…"
+            "chief_workflow_manage" -> "正在同步或审批持久化工作流…"
+            "mac_skill_search", "mac_skill_list" -> "正在检索 Mac 技能与 MCP 网关…"
+            "mac_skill_invoke" -> "正在调用 Mac 技能/MCP 工具…"
+            "chief_audit_summary" -> "正在汇总助理后台行动与成本账本…"
             else -> "正在联动随行助理工具…"
         }
 
@@ -734,7 +818,7 @@ class RealtimeVoiceSessionEngine(
                 }
                 if (options.enableChiefTools) {
                     if (options.englishOnlyFluencyMode) {
-                        appendLine("You are also connected to the user's Mac Chief-of-Staff hub with live tools: `chief_check_mail` (email inbox), `chief_mail_action` (draft/archive/send mail — NEVER pass confirmed=true on send_draft without explicit verbal confirmation), `chief_check_schedule` (DingTalk meetings & todos), `chief_prepare_meeting` (meeting prep brief & deepPrep dispatch), `chief_hf_radar` (daily trending HuggingFace AI models), `chief_drive_radar` (daily Google Drive research/paper digest), `chief_drive_search` (search papers & research notes in Google Drive), `chief_daily_brief` (combined executive brief), and `chief_dispatch_task` (delegate heavy work to Mac Agent). Invoke these immediately when relevant and summarize results naturally like a phone call.")
+                        appendLine("You are also connected to the user's Mac Chief-of-Staff hub with live tools: `chief_check_mail` (email inbox), `chief_mail_action` (draft/archive/send mail — NEVER pass confirmed=true on send_draft without explicit verbal confirmation), `chief_check_schedule` (DingTalk meetings & todos), `chief_prepare_meeting` (meeting prep brief & deepPrep dispatch), `chief_hf_radar`, `chief_drive_radar`, `chief_drive_search`, `chief_daily_brief`, `chief_dispatch_task`, `chief_schedule_manage` (create/manage personal reminders, recurring cron summaries, URL/email watchers), `chief_heartbeat_run` (on-demand patrol), `chief_commitment_action` (close/snooze open commitments), `chief_workflow_manage` (approve/run multi-step workflows & saved routines), `mac_skill_search`/`mac_skill_invoke` (Mac Skills & MCP gateway — confirm write tools verbally first), and `chief_audit_summary` (recent background actions & LLM cost). Invoke these immediately when relevant and summarize results naturally like a phone call.")
                     } else {
                         appendLine("\n【随身首席秘书实时工具（已直连家里 Mac，随时可调）】：")
                         appendLine("- 问邮箱有没有要关注的/重要邮件/待发草稿 → 立即调用 `chief_check_mail`。")
@@ -744,6 +828,11 @@ class RealtimeVoiceSessionEngine(
                         appendLine("- 问 Google Drive 里今天有什么新论文/调研/推荐精读，或要求“换一篇” → 立即调用 `chief_drive_radar`（换一篇传 `next=true`）。")
                         appendLine("- 问 Google Drive 里某个主题/论文/开源项目调研写了什么 → 立即调用 `chief_drive_search`。")
                         appendLine("- 问今天整体安排/来个早报或总览 → 立即调用 `chief_daily_brief`。")
+                        appendLine("- 要求设提醒、周期汇报、盯网页或盯某人邮件 → 立即调用 `chief_schedule_manage`。")
+                        appendLine("- 要求现在巡检一下全局事项 → 立即调用 `chief_heartbeat_run`；完成/推迟未闭环承诺 → 调用 `chief_commitment_action`。")
+                        appendLine("- 要求查看、批准、驳回工作流或运行保存的例程 → 立即调用 `chief_workflow_manage`。")
+                        appendLine("- 要求查询或调用 Mac 技能/MCP 工具 → 先调 `mac_skill_search` 再调 `mac_skill_invoke`（高风险写操作须先口头确认）。")
+                        appendLine("- 问「你今天后台干了什么/花了多少钱」 → 立即调用 `chief_audit_summary`。")
                         appendLine("- 要求回复邮件 → 先调 `chief_mail_action(action=\"draft_reply\")` 起草并口头复述要点；**未经用户明确口头确认「确认发送」，严禁调用 `send_draft(confirmed=true)`**！")
                         appendLine("- 涉及写代码、写长文、深度调研等重活 → 立即调用 `chief_dispatch_task` 派给家里 Mac 后台执行，并简洁告知已开始。")
                     }
@@ -999,7 +1088,7 @@ class RealtimeVoiceSessionEngine(
                     }
                     sendOpenAiToolOutput(myGen, webSocket, fnReq.callId, output, listener)
                 }
-            } else if (fnReq.name.startsWith("chief_")) {
+            } else if (isLiveChiefOrSkillTool(fnReq.name)) {
                 val executor = chiefToolExecutor ?: return@parseOpenAiServerEvent
                 listener.onStatusHint(friendlyStatusHintForChiefTool(fnReq.name))
                 engineScope.launch {

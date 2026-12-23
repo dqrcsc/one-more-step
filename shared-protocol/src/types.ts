@@ -799,8 +799,8 @@ export interface WorkflowStepSummary {
   stepId: string;
   stepIndex: number;
   name: string;
-  kind: "chief_tool" | "skill_invoke" | "llm_synthesize" | "user_approval" | "mac_agent";
-  status: "pending" | "running" | "waiting_user" | "completed" | "failed" | "skipped";
+  kind: "chief_tool" | "skill_invoke" | "llm_synthesize" | "user_approval" | "mac_agent" | "wait_external";
+  status: "pending" | "running" | "waiting_user" | "waiting_external" | "completed" | "failed" | "skipped";
   summary: string;
   startedAtMs?: number;
   completedAtMs?: number;

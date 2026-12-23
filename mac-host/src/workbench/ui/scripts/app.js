@@ -2,6 +2,7 @@ import { getWorkbenchSummary, deviceStatus, escapeHtml } from "./api.js";
 import { renderOverviewView, overviewStatus, stopInlineMirror, cancelScreenWait } from "./views/overview.js";
 import { renderInboxView } from "./views/inbox.js";
 import { renderAgentsView } from "./views/agents.js";
+import { renderChiefView } from "./views/chief.js";
 import { renderWeChatView } from "./views/wechat.js";
 import { renderMailView } from "./views/mail.js";
 import { renderKnowledgeView } from "./views/knowledge.js";
@@ -15,6 +16,7 @@ const ROUTES = {
   mirror: { title: "手机镜像", subtitle: "手动开始共享，离开本页结束当前观看", render: renderMirrorView },
   inbox: { title: "收件箱", subtitle: "验证码、文件投递流、语音转写与浏览器直传", render: renderInboxView },
   agents: { title: "智能体与路由", subtitle: "四端智能体会话、Git Diff 与可视化路由策略", render: renderAgentsView },
+  chief: { title: "主动参谋台", subtitle: "持久化工作流、个人定时与盯办、技能/MCP 网关、注意力图谱与审计账本", render: renderChiefView },
   wechat: { title: "微信尺素", subtitle: "公众号文章伴读、速记对话与定时早报", render: renderWeChatView },
   mail: { title: "邮箱助理", subtitle: "163/126/QQ 智能分诊、早晚简报、通勤播报与审批发信", render: renderMailView },
   knowledge: { title: "记忆与知识", subtitle: "今日简报、待办承诺、活记忆 V2、Vault 与 EPUB", render: renderKnowledgeView },
@@ -28,6 +30,7 @@ const COMMANDS = [
   { label: "前往：总览与手机", route: "overview" },
   { label: "前往：收件箱", route: "inbox" },
   { label: "前往：智能体与路由", route: "agents" },
+  { label: "前往：主动参谋台（工作流/定时/MCP/审计）", route: "chief" },
   { label: "前往：微信尺素", route: "wechat" },
   { label: "前往：邮箱助理", route: "mail" },
   { label: "前往：记忆与知识", route: "knowledge" },
@@ -361,7 +364,7 @@ window.omsRefreshCurrent = () => {
 
 // Global event delegation
 document.addEventListener("click", async (e) => {
-  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-wx], [data-mail], [data-kn], [data-sec], [data-cal], [data-flow], [data-st], [data-cmd-idx]");
+  const target = e.target.closest("[data-action], [data-ov], [data-inb], [data-item-action], [data-ag], [data-ch], [data-wx], [data-mail], [data-kn], [data-sec], [data-cal], [data-flow], [data-st], [data-cmd-idx]");
   if (!target) return;
 
   if (target.dataset.stopProp === "true" || (target.id === "lightboxBackdrop" && e.target !== target)) return;
@@ -500,6 +503,8 @@ function handleWorkbenchSseEvent(evt) {
     } else if (topic === "wechat" && currentRoute === "wechat") {
       renderCurrentRoute({ preserveScroll: true });
     } else if (topic === "mail" && currentRoute === "mail") {
+      renderCurrentRoute({ preserveScroll: true });
+    } else if (topic === "chief" && currentRoute === "chief") {
       renderCurrentRoute({ preserveScroll: true });
     }
   }, 320);

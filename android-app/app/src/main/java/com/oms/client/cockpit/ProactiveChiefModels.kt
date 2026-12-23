@@ -40,6 +40,8 @@ data class ProactiveCardPayload(
     val priority: String = "normal",
     val respectQuietHours: Boolean = true,
     val silentByHostQuietHours: Boolean = false,
+    val silentByHostDesktopActive: Boolean = false,
+    val deliveryHint: String = "standard",
     val createdAtMs: Long = System.currentTimeMillis(),
     val draftPreview: ProactiveDraftPreviewUi? = null,
     val preBrief: ProactivePreBriefUi? = null
@@ -75,6 +77,7 @@ data class ProactiveCardPayload(
         val extraObj = JSONObject()
             .put("sourceKind", kind)
             .put("priority", priority)
+            .put("deliveryHint", deliveryHint)
             .put("actions", actionsArr)
         draftPreview?.let { dp ->
             extraObj.put(
@@ -162,6 +165,14 @@ object ProactiveChiefParser {
         val metaObj = obj.optJSONObject("metadata")
         val draftPreview = parseDraftPreview(metaObj?.optJSONObject("draftPreview") ?: obj.optJSONObject("draftPreview"))
         val preBrief = parsePreBrief(metaObj?.optJSONObject("preBrief") ?: obj.optJSONObject("preBrief"))
+        val deliveryHint = raw.optString("deliveryHint", "")
+            .ifBlank { obj.optString("deliveryHint", "") }
+            .ifBlank { metaObj?.optString("deliveryHint", "").orEmpty() }
+            .ifBlank { "standard" }
+        val silentByHostDesktopActive = raw.optBoolean(
+            "silentByHostDesktopActive",
+            obj.optBoolean("silentByHostDesktopActive", deliveryHint == "desktop_silent")
+        )
 
         return ProactiveCardPayload(
             cardId = cardId,
@@ -175,6 +186,8 @@ object ProactiveChiefParser {
             priority = obj.optString("priority", "normal").ifBlank { "normal" },
             respectQuietHours = obj.optBoolean("respectQuietHours", true),
             silentByHostQuietHours = raw.optBoolean("silentByHostQuietHours", obj.optBoolean("silentByHostQuietHours", false)),
+            silentByHostDesktopActive = silentByHostDesktopActive,
+            deliveryHint = deliveryHint,
             createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
             draftPreview = draftPreview,
             preBrief = preBrief
@@ -467,6 +480,80 @@ data class WorkflowRoutineUi(
                 fromJson(arr.optJSONObject(i))?.let { out.add(it) }
             }
             return out
+        }
+    }
+}
+
+data class ChiefAuditEventUi(
+    val id: String,
+    val category: String,
+    val action: String,
+    val title: String,
+    val summary: String = "",
+    val status: String = "ok",
+    val model: String = "",
+    val estimatedCostUsd: Double = 0.0,
+    val createdAtMs: Long = 0L
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): ChiefAuditEventUi? {
+            if (obj == null) return null
+            val title = obj.optString("title", "").trim()
+            if (title.isBlank()) return null
+            return ChiefAuditEventUi(
+                id = obj.optString("id", ""),
+                category = obj.optString("category", "event"),
+                action = obj.optString("action", ""),
+                title = title,
+                summary = obj.optString("summary", ""),
+                status = obj.optString("status", "ok"),
+                model = obj.optString("model", ""),
+                estimatedCostUsd = obj.optDouble("estimatedCostUsd", 0.0),
+                createdAtMs = obj.optLong("createdAtMs", 0L)
+            )
+        }
+    }
+}
+
+data class ChiefAuditSummaryUi(
+    val windowHours: Int = 24,
+    val totalEvents: Int = 0,
+    val llmCalls: Int = 0,
+    val llmFailures: Int = 0,
+    val totalInputTokens: Long = 0L,
+    val totalOutputTokens: Long = 0L,
+    val estimatedCostUsd: Double = 0.0,
+    val proactiveDelivered: Int = 0,
+    val proactiveFolded: Int = 0,
+    val schedulesFired: Int = 0,
+    val workflowSteps: Int = 0,
+    val skillInvocations: Int = 0,
+    val recentEvents: List<ChiefAuditEventUi> = emptyList()
+) {
+    companion object {
+        fun fromJson(obj: JSONObject?): ChiefAuditSummaryUi? {
+            if (obj == null) return null
+            val events = ArrayList<ChiefAuditEventUi>()
+            obj.optJSONArray("recentEvents")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    ChiefAuditEventUi.fromJson(arr.optJSONObject(i))?.let { events.add(it) }
+                }
+            }
+            return ChiefAuditSummaryUi(
+                windowHours = obj.optInt("windowHours", 24),
+                totalEvents = obj.optInt("totalEvents", 0),
+                llmCalls = obj.optInt("llmCalls", 0),
+                llmFailures = obj.optInt("llmFailures", 0),
+                totalInputTokens = obj.optLong("totalInputTokens", 0L),
+                totalOutputTokens = obj.optLong("totalOutputTokens", 0L),
+                estimatedCostUsd = obj.optDouble("estimatedCostUsd", 0.0),
+                proactiveDelivered = obj.optInt("proactiveDelivered", 0),
+                proactiveFolded = obj.optInt("proactiveFolded", 0),
+                schedulesFired = obj.optInt("schedulesFired", 0),
+                workflowSteps = obj.optInt("workflowSteps", 0),
+                skillInvocations = obj.optInt("skillInvocations", 0),
+                recentEvents = events
+            )
         }
     }
 }

@@ -453,6 +453,15 @@ object AssistantToolCatalog {
                 ),
                 required = listOf("action")
             )
+        ),
+        AssistantToolSpec(
+            name = "chief_audit_summary",
+            description = "查看随行助理近期在 Mac 后台执行的自主动作审计与 LLM 费用账本（包含主动推送/折叠统计、定时触发、工作流步进、技能调用、Token 消耗与估算美元费用）。",
+            parametersSchema = objSchema(
+                props = mapOf(
+                    "windowHours" to intProp("回溯小时数，默认 24（最大 720）")
+                )
+            )
         )
     )
 
@@ -506,6 +515,7 @@ object AssistantToolCatalog {
         if (Regex("(简报|晨报|晚报|今日安排|汇总)").containsMatchIn(text)) add("chief_daily_brief")
         if (Regex("(巡检|漏掉|遗漏|全局检查)").containsMatchIn(text)) add("chief_heartbeat_run")
         if (Regex("(承诺|未闭环|顺延|清账|逾期)").containsMatchIn(text)) add("chief_commitment_action", "chief_journal_done")
+        if (Regex("(审计|账本|花费|费用|花了多少|token|干了什么|做了什么|后台记录|成本)").containsMatchIn(text)) add("chief_audit_summary")
         if (Regex("(路由|分工|主力|默认派给|绑定项目|配额)").containsMatchIn(text)) add("routing_policy_manage")
         if (Regex("(项目|工作区|diff|进度|锁屏|点亮|解锁|防休眠|盯办|mac)").containsMatchIn(text)) {
             add("mac_list_workspaces", "mac_agent_inspect_diff", "mac_device_control", "assistant_watch_task")

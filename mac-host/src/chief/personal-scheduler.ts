@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import type { MailSecretaryService } from "../mail/mail-service.js";
 import type { MailLlmInvoker } from "../mail/mail-triage.js";
@@ -290,7 +292,54 @@ export function describeScheduleHuman(item: Pick<PersonalScheduleItem, "kind" | 
   return expr || "周期任务";
 }
 
-function isSafeExternalWatchUrl(rawUrl: string): { ok: boolean; normalized?: string; reason?: string } {
+export function isPrivateOrLoopbackIp(rawIp: string): boolean {
+  let ip = String(rawIp || "").trim().toLowerCase();
+  if (!ip) return true;
+  if (ip.startsWith("[") && ip.endsWith("]")) {
+    ip = ip.slice(1, -1);
+  }
+  // Unwrap IPv4-mapped IPv6 addresses like ::ffff:127.0.0.1 or URL-normalized ::ffff:7f00:1
+  if (ip.startsWith("::ffff:")) {
+    const mapped = ip.slice(7);
+    if (net.isIPv4(mapped)) {
+      ip = mapped;
+    } else {
+      const m = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(mapped);
+      if (m) {
+        const hi = parseInt(m[1]!, 16);
+        const lo = parseInt(m[2]!, 16);
+        ip = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      }
+    }
+  }
+  const zoneIdx = ip.indexOf("%");
+  if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
+
+  if (net.isIPv4(ip)) {
+    const parts = ip.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b! >= 16 && b! <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b! >= 64 && b! <= 127) return true; // CGNAT
+    if (a! >= 224) return true; // multicast & reserved
+    return false;
+  }
+
+  if (net.isIPv6(ip)) {
+    if (ip === "::" || ip === "::1") return true;
+    if (ip.startsWith("fc") || ip.startsWith("fd")) return true; // ULA fc00::/7
+    if (/^fe[89ab]/i.test(ip)) return true; // link-local fe80::/10
+    if (ip.startsWith("ff")) return true; // multicast
+    return false;
+  }
+
+  return false;
+}
+
+export function isSafeExternalWatchUrl(rawUrl: string): { ok: boolean; normalized?: string; reason?: string } {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl.trim());
@@ -300,56 +349,108 @@ function isSafeExternalWatchUrl(rawUrl: string): { ok: boolean; normalized?: str
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { ok: false, reason: "仅支持 http/https 网址监控" };
   }
-  const host = parsed.hostname.toLowerCase();
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "出于安全限制，不允许携带凭据的监控 URL" };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (
+    !host ||
     host === "localhost" ||
     host === "::1" ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    /^127\./.test(host) ||
-    /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^169\.254\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-    /^0\./.test(host)
+    host.endsWith(".localhost") ||
+    (net.isIP(host) !== 0 && isPrivateOrLoopbackIp(host))
   ) {
     return { ok: false, reason: "出于安全限制，不允许监控本机或内网地址" };
   }
   return { ok: true, normalized: parsed.toString() };
 }
 
-async function defaultFetchUrlText(url: string): Promise<string> {
-  const check = isSafeExternalWatchUrl(url);
-  if (!check.ok || !check.normalized) {
-    throw new Error(check.reason || "不允许的监控地址");
+export type DnsLookupAllFn = (hostname: string) => Promise<Array<{ address: string }>>;
+
+const MAX_WATCH_REDIRECTS = 3;
+
+/**
+ * v5.4 SSRF-hardened external URL fetcher for `url_watch`:
+ * - Validates protocol, hostname, and DNS-resolved IPs against loopback/private/link-local ranges
+ * - Uses `redirect: "manual"` and re-validates EVERY redirect hop (blocks 302 -> 127.0.0.1 / metadata SSRF)
+ */
+export async function fetchSafeExternalUrlText(
+  url: string,
+  opts?: {
+    fetchImpl?: typeof fetch;
+    dnsLookup?: DnsLookupAllFn;
+    timeoutMs?: number;
   }
+): Promise<string> {
+  const fetchFn = opts?.fetchImpl || fetch;
+  const dnsLookup: DnsLookupAllFn =
+    opts?.dnsLookup || ((hostname) => dns.lookup(hostname, { all: true }));
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
-  try {
-    const resp = await fetch(check.normalized, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": "OneMoreStep-PersonalWatcher/5.0",
-        Accept: "text/html,application/json,text/plain;q=0.9,*/*;q=0.5",
-      },
-    });
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
+  const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 10_000);
+
+  const assertHostSafe = async (targetUrl: string): Promise<string> => {
+    const check = isSafeExternalWatchUrl(targetUrl);
+    if (!check.ok || !check.normalized) {
+      throw new Error(check.reason || "不允许的监控地址");
     }
-    const raw = (await resp.text()).slice(0, 256 * 1024);
-    // Strip scripts/styles/HTML tags & volatile whitespace to avoid false-positive diffs
-    return raw
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 12_000);
+    const hostname = new URL(check.normalized).hostname.replace(/^\[|\]$/g, "");
+    if (net.isIP(hostname) === 0) {
+      const addrs = await dnsLookup(hostname).catch(() => []);
+      for (const entry of addrs) {
+        if (isPrivateOrLoopbackIp(entry.address)) {
+          throw new Error(`出于安全限制，拦截解析到内网地址 (${entry.address}) 的监控目标`);
+        }
+      }
+    }
+    return check.normalized;
+  };
+
+  try {
+    let currentUrl = await assertHostSafe(url);
+    for (let hop = 0; hop <= MAX_WATCH_REDIRECTS; hop++) {
+      const resp = await fetchFn(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "OneMoreStep-PersonalWatcher/5.4",
+          Accept: "text/html,application/json,text/plain;q=0.9,*/*;q=0.5",
+        },
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get("location");
+        if (!location) {
+          throw new Error(`重定向响应 (${resp.status}) 缺少 Location 头`);
+        }
+        if (hop >= MAX_WATCH_REDIRECTS) {
+          throw new Error(`重定向次数超过安全上限 (${MAX_WATCH_REDIRECTS})`);
+        }
+        const resolvedNext = new URL(location, currentUrl).toString();
+        currentUrl = await assertHostSafe(resolvedNext);
+        continue;
+      }
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const raw = (await resp.text()).slice(0, 256 * 1024);
+      return raw
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 12_000);
+    }
+    throw new Error("监控请求未能完成");
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function defaultFetchUrlText(url: string): Promise<string> {
+  return fetchSafeExternalUrlText(url);
 }
 
 export class PersonalSchedulerService {

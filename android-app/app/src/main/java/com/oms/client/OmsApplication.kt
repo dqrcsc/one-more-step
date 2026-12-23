@@ -14,6 +14,7 @@ import com.oms.client.edge.EdgeSecureStore
 import com.oms.client.edge.EdgeWeChatStandbyEngine
 import com.oms.client.share.ShareReceiverActivity
 import com.oms.client.transport.OmsTransportClient
+import com.oms.client.transport.WanMailboxWakeJobService
 import com.oms.core.ai.DualLlmEngine
 import com.oms.core.ai.ProviderQuotaHealthTracker
 import com.oms.core.proxy.OmsProxyManager
@@ -178,6 +179,7 @@ class OmsApplication : Application() {
             runCatching { ShareReceiverActivity.publishDirectShareShortcuts(this@OmsApplication) }
         }
         transportClient.startAutoConnect()
+        WanMailboxWakeJobService.schedulePeriodicWake(this)
     }
 
     fun reloadEdgeRuntimeFromStore() {

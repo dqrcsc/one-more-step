@@ -64,7 +64,14 @@ import { buildEdgeSyncPayloadFromHost } from "../wechat/edge-proxy-bootstrap.js"
 import { MobileMemoryMirror } from "../memory/mobile-memory-mirror.js";
 import { SecretaryCore } from "../memory/secretary-core.js";
 import { MailSecretaryService } from "../mail/mail-service.js";
+import { MacLlmClient } from "../llm/mac-llm-client.js";
+import { ChiefAuditLedger } from "../chief/audit-ledger.js";
 import { ChiefAgentHub } from "../chief/chief-agent-hub.js";
+import {
+  deliverChiefProactiveCardViaDaemon,
+  forwardAgentEventToChiefWorkflows,
+  forwardRecentMailsToChiefWorkflows,
+} from "./chief-daemon-bridge.js";
 import { PersonalVaultStore } from "../vault/personal-vault-store.js";
 import { CalendarJournalStore } from "../calendar/calendar-journal-store.js";
 import {
@@ -308,8 +315,33 @@ export class OmsDaemon {
     this.secretary = new SecretaryCore(this.homeDir);
     this.personalVault = new PersonalVaultStore(this.homeDir);
     this.calendarJournal = new CalendarJournalStore(this.homeDir);
+    const sharedAuditLedger = new ChiefAuditLedger(this.homeDir);
+    const sharedLlmClient = new MacLlmClient({
+      homeDir: this.homeDir,
+      onUsage: (evt) => {
+        sharedAuditLedger.record({
+          category: "llm_call",
+          action: evt.mode,
+          title: `${evt.caller} (${evt.model})`,
+          summary: evt.ok
+            ? `in:${evt.inputTokens} out:${evt.outputTokens} · ${evt.latencyMs}ms · $${evt.estimatedCostUsd.toFixed(5)}`
+            : evt.error || "LLM 调用失败",
+          status: evt.ok ? "ok" : "error",
+          caller: evt.caller,
+          provider: evt.provider,
+          model: evt.model,
+          inputTokens: evt.inputTokens,
+          outputTokens: evt.outputTokens,
+          estimatedCostUsd: evt.estimatedCostUsd,
+          latencyMs: evt.latencyMs,
+          createdAtMs: evt.createdAtMs,
+        });
+      },
+      onLog: (msg) => console.log(msg),
+    });
     this.mail = new MailSecretaryService({
       homeDir: this.homeDir,
+      llmClient: sharedLlmClient,
       hooks: {
         onAddCommitment: (item) => {
           this.secretary.upsertCommitment(item);
@@ -366,9 +398,12 @@ export class OmsDaemon {
           }
           return { pushed, ttsPlayed };
         },
-        onSyncCompleted: async ({ syncedAtMs }) => {
+        onSyncCompleted: async ({ syncedAtMs, insertedTotal }) => {
           try {
             await this.chief?.proactive.handleMailSyncCompleted(syncedAtMs);
+            if (insertedTotal > 0) {
+              forwardRecentMailsToChiefWorkflows(this.chief, this.mail, syncedAtMs);
+            }
           } catch {}
         },
         onLog: (msg) => console.log(msg),
@@ -400,6 +435,8 @@ export class OmsDaemon {
     this.chief = new ChiefAgentHub({
       homeDir: this.homeDir,
       mail: this.mail,
+      llmClient: sharedLlmClient,
+      auditLedger: sharedAuditLedger,
       hooks: {
         getOpenCommitments: () =>
           this.secretary.listCommitments(false).map((c) => ({
@@ -541,49 +578,28 @@ export class OmsDaemon {
           return { pushed, ttsPlayed };
         },
         publishCloudSnapshot: (snapshot) => this.session.publishChiefSnapshotToWan(snapshot),
-        deliverProactiveCard: async (card, { isQuietHours }) => {
-          if (!isQuietHours) {
-            const targetRoute =
-              card.kind === "mail_alert" || card.kind === "mail_digest"
-                ? "mail"
-                : card.kind === "drive_daily"
-                  ? "knowledge"
-                  : "overview";
-            this.showMacDesktopNotification(
-              card.notificationTitle,
-              card.notificationBody,
-              undefined,
-              undefined,
-              undefined,
-              { route: targetRoute }
-            );
-          }
-          const tier = this.session.getActiveTier();
-          if (tier !== "DISCONNECTED") {
-            try {
-              await this.session.callPhone(
-                "chief.proactive_push",
-                {
-                  ...card,
-                  silentByHostQuietHours: isQuietHours,
-                } as unknown as Record<string, unknown>,
-                6000
-              );
-              return { deliveredVia: "direct" as const };
-            } catch {}
-          }
-          const queued = this.session.postWanMailboxEnvelope(
-            "agent_event",
-            card.priority,
+        deliverProactiveCard: (card, opts) =>
+          deliverChiefProactiveCardViaDaemon(
             {
-              eventType: "chief.proactive_card",
-              silentByHostQuietHours: isQuietHours,
-              card,
+              chief: this.chief,
+              getActiveTier: () => this.session.getActiveTier(),
+              callPhone: (method, params, timeoutMs) => this.session.callPhone(method, params, timeoutMs),
+              postWanMailboxEnvelope: (cat, pri, payload, id) =>
+                this.session.postWanMailboxEnvelope(cat, pri, payload, id),
+              showMacDesktopNotification: (title, body, route) =>
+                this.showMacDesktopNotification(
+                  title,
+                  body,
+                  undefined,
+                  undefined,
+                  undefined,
+                  route ? { route } : undefined
+                ),
+              synthesizeNeuralTts: (text) => this.synthesizeNeuralTts(text),
             },
-            card.cardId
-          );
-          return { deliveredVia: queued ? ("mailbox" as const) : ("none" as const) };
-        },
+            card,
+            opts
+          ),
         onLog: (msg) => console.log(msg),
       },
     });
@@ -605,6 +621,9 @@ export class OmsDaemon {
       if (isMilestone || statusUpper === "RUNNING") {
         this.syncMacHudState();
         this.emitWorkbenchEvent("agents", { status: statusUpper });
+        if (isMilestone) {
+          forwardAgentEventToChiefWorkflows(this.chief, evt);
+        }
       } else if (Date.now() - this.lastAgentSseAtMs >= 1500) {
         this.lastAgentSseAtMs = Date.now();
         this.emitWorkbenchEvent("agents", { status: statusUpper });
@@ -872,7 +891,7 @@ export class OmsDaemon {
   }
 
   public emitWorkbenchEvent(
-    topic: "inbox" | "agents" | "wechat" | "mail" | "status" | "secrets" | "calendar",
+    topic: "inbox" | "agents" | "wechat" | "mail" | "status" | "secrets" | "calendar" | "chief",
     data?: Record<string, unknown>
   ): void {
     try {
@@ -2998,6 +3017,27 @@ export class OmsDaemon {
               .catch((err: any) =>
                 reply({ error: { code: -32000, message: err?.message || "Workflow action failed" } })
               );
+          } else if (req.method === "chief.audit.summary") {
+            const p = (req.params || {}) as Record<string, any>;
+            const windowHours = typeof p.windowHours === "number" ? p.windowHours : 24;
+            const recentLimit = typeof p.recentLimit === "number" ? p.recentLimit : 20;
+            reply({
+              result: {
+                ok: true,
+                summary: this.chief.auditLedger.getSummary({ windowHours, recentLimit }),
+              } as unknown as Record<string, unknown>,
+            });
+          } else if (req.method === "chief.audit.list") {
+            const p = (req.params || {}) as Record<string, any>;
+            const limit = typeof p.limit === "number" ? p.limit : 40;
+            const category = typeof p.category === "string" && p.category.trim() ? (p.category.trim() as any) : undefined;
+            const sinceMs = typeof p.sinceMs === "number" ? p.sinceMs : undefined;
+            reply({
+              result: {
+                ok: true,
+                events: this.chief.auditLedger.list({ limit, category, sinceMs }),
+              } as unknown as Record<string, unknown>,
+            });
           } else {
             reply({ result: { ack: true } });
           }

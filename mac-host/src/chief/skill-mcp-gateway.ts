@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { GatewayToolDescriptor } from "@oms/shared-protocol";
 import { extractSearchTokens } from "../memory/mobile-memory-mirror.js";
+import { McpClientManager } from "./mcp-client-manager.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -185,6 +186,7 @@ function inferSkillRiskLevel(name: string, description: string): GatewayToolDesc
  * allowlisted CLI/MCP adapters into a unified searchable catalog for on-demand mobile discovery.
  */
 export class SkillMcpGateway {
+  public readonly mcpManager: McpClientManager;
   private readonly registryPath: string;
   private readonly skillsRootDir: string;
   private readonly hooks: SkillMcpGatewayHooks;
@@ -196,6 +198,11 @@ export class SkillMcpGateway {
     this.registryPath = path.join(chiefDir, "gateway-registry.json");
     this.skillsRootDir = hooks.skillsRootDir || path.join(os.homedir(), ".codex", "skills");
     this.hooks = hooks;
+    this.mcpManager = new McpClientManager(homeDir, { onLog: hooks.onLog });
+  }
+
+  public dispose(): void {
+    this.mcpManager.dispose();
   }
 
   private loadRegistryFile(): GatewayRegistryFile {
@@ -212,12 +219,96 @@ export class SkillMcpGateway {
     return { v: 1, cliAdapters: [], mcpTools: [] };
   }
 
+  public getRegistryFile(): GatewayRegistryFile {
+    return this.loadRegistryFile();
+  }
+
   public saveRegistryFile(reg: GatewayRegistryFile): void {
     const tmp = `${this.registryPath}.oms_${process.pid}_${Date.now()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ v: 1, cliAdapters: reg.cliAdapters || [], mcpTools: reg.mcpTools || [] }, null, 2), {
       mode: 0o600,
     });
     fs.renameSync(tmp, this.registryPath);
+  }
+
+  public upsertMcpTool(input: GatewayMcpToolConfig): GatewayMcpToolConfig {
+    const name = String(input.name || "").trim();
+    const endpointUrl = String(input.endpointUrl || "").trim();
+    const mcpToolName = String(input.mcpToolName || name).trim();
+    if (!name || !endpointUrl || !mcpToolName) {
+      throw new Error("MCP 工具名称、endpointUrl 与 mcpToolName 不能为空");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(endpointUrl);
+    } catch {
+      throw new Error("endpointUrl 格式无效");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("endpointUrl 仅支持 http/https 协议");
+    }
+    const rawId = String(input.toolId || name)
+      .trim()
+      .replace(/^mcp:/, "")
+      .replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const entry: GatewayMcpToolConfig = {
+      toolId: `mcp:${rawId}`,
+      name,
+      description: String(input.description || `MCP 工具 ${name}`).trim().slice(0, 260),
+      endpointUrl: parsed.toString(),
+      mcpToolName,
+      authHeader: input.authHeader?.trim() || undefined,
+      riskLevel: input.riskLevel === "write_confirm" ? "write_confirm" : "read_only",
+      tags: Array.isArray(input.tags) ? input.tags.map((t) => String(t).trim()).filter(Boolean) : undefined,
+      parametersHint: input.parametersHint,
+    };
+    const reg = this.loadRegistryFile();
+    const list = (reg.mcpTools || []).filter((m) => (m.toolId.startsWith("mcp:") ? m.toolId : `mcp:${m.toolId}`) !== entry.toolId);
+    list.push(entry);
+    this.saveRegistryFile({ ...reg, mcpTools: list });
+    return entry;
+  }
+
+  public upsertCliAdapter(input: GatewayCliAdapterConfig): GatewayCliAdapterConfig {
+    const name = String(input.name || "").trim();
+    const command = String(input.command || "").trim();
+    if (!name || !command) {
+      throw new Error("CLI 适配器名称与 command 不能为空");
+    }
+    const rawId = String(input.toolId || name)
+      .trim()
+      .replace(/^cli:/, "")
+      .replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const entry: GatewayCliAdapterConfig = {
+      toolId: `cli:${rawId}`,
+      name,
+      description: String(input.description || `CLI 工具 ${name}`).trim().slice(0, 260),
+      command,
+      argsTemplate: Array.isArray(input.argsTemplate) ? input.argsTemplate.map((a) => String(a)) : [],
+      riskLevel: input.riskLevel === "write_confirm" ? "write_confirm" : "read_only",
+      tags: Array.isArray(input.tags) ? input.tags.map((t) => String(t).trim()).filter(Boolean) : undefined,
+      parametersHint: input.parametersHint,
+    };
+    const reg = this.loadRegistryFile();
+    const list = (reg.cliAdapters || []).filter((c) => (c.toolId.startsWith("cli:") ? c.toolId : `cli:${c.toolId}`) !== entry.toolId);
+    list.push(entry);
+    this.saveRegistryFile({ ...reg, cliAdapters: list });
+    return entry;
+  }
+
+  public removeCustomTool(toolId: string): boolean {
+    const clean = String(toolId || "").trim();
+    if (!clean) return false;
+    const reg = this.loadRegistryFile();
+    const prevMcp = reg.mcpTools || [];
+    const prevCli = reg.cliAdapters || [];
+    const nextMcp = prevMcp.filter((m) => (m.toolId.startsWith("mcp:") ? m.toolId : `mcp:${m.toolId}`) !== clean && m.toolId !== clean);
+    const nextCli = prevCli.filter((c) => (c.toolId.startsWith("cli:") ? c.toolId : `cli:${c.toolId}`) !== clean && c.toolId !== clean);
+    if (nextMcp.length === prevMcp.length && nextCli.length === prevCli.length) {
+      return false;
+    }
+    this.saveRegistryFile({ ...reg, mcpTools: nextMcp, cliAdapters: nextCli });
+    return true;
   }
 
   private scanCodexSkills(nowMs = Date.now()): GatewayToolDescriptor[] {
@@ -281,8 +372,9 @@ export class SkillMcpGateway {
       tags: m.tags || extractSearchTokens(`${m.name} ${m.description}`),
       parametersHint: m.parametersHint,
     }));
+    const mcpDiscovered = this.mcpManager.listCachedToolDescriptors();
     const skills = this.scanCodexSkills(nowMs);
-    return [...BUILTIN_CHIEF_DESCRIPTORS, ...mcpItems, ...cliItems, ...skills];
+    return [...BUILTIN_CHIEF_DESCRIPTORS, ...mcpDiscovered, ...mcpItems, ...cliItems, ...skills];
   }
 
   public search(query: string, limit = 5): GatewayToolDescriptor[] {
@@ -422,7 +514,21 @@ export class SkillMcpGateway {
       }
     }
 
-    // 3. Registered HTTP JSON-RPC MCP Tool
+    // 3a. Standard MCP Server discovered tool (`mcp_srv:<server>:<tool>`)
+    if (tool.toolId.startsWith("mcp_srv:")) {
+      const res = await this.mcpManager.invokeDiscoveredTool(tool.toolId, args);
+      return {
+        ok: res.ok,
+        toolId: tool.toolId,
+        source: "mcp_server",
+        spokenSummary: res.spokenSummary,
+        markdown: res.spokenSummary,
+        data: res.data,
+        ...(res.error ? { error: res.error } : {}),
+      };
+    }
+
+    // 3b. Registered HTTP JSON-RPC MCP Tool
     if (tool.source === "mcp_server") {
       const reg = this.loadRegistryFile();
       const cfg = (reg.mcpTools || []).find(

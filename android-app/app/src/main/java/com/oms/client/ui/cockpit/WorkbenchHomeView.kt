@@ -117,6 +117,8 @@ internal fun WorkbenchHomeView(
     onOpenOmniSearch: () -> Unit,
     onOpenMacDispatch: () -> Unit,
     onOpenMemoryCenter: () -> Unit = {},
+    onOpenChiefHub: () -> Unit = {},
+    pendingWorkflowsCount: Int = 0,
     onOpenPersonalVault: () -> Unit = {},
     onOpenCalendarJournal: () -> Unit = {},
     vaultItemsCount: Int = 0,
@@ -206,13 +208,19 @@ internal fun WorkbenchHomeView(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 OmsSecondaryButton(
+                    label = if (pendingWorkflowsCount > 0) "参谋台 $pendingWorkflowsCount" else "参谋台",
+                    icon = OmsIcons.Bolt,
+                    height = 31.dp,
+                    onClick = onOpenChiefHub
+                )
+                OmsSecondaryButton(
                     label = "随行助理",
                     icon = OmsIcons.Sparkles,
                     height = 31.dp,
                     onClick = onOpenProactiveSecretary
                 )
                 OmsSecondaryButton(
-                    label = "记忆中心${if ((brief?.profileItems?.size ?: 0) > 0) " ${brief?.profileItems?.size}" else ""}",
+                    label = "记忆${if ((brief?.profileItems?.size ?: 0) > 0) " ${brief?.profileItems?.size}" else ""}",
                     icon = OmsIcons.Bookmark,
                     height = 31.dp,
                     onClick = onOpenMemoryCenter

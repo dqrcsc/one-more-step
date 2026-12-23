@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { MacLlmClient } from "../llm/mac-llm-client.js";
 import type {
   MailActionItem,
   MailBriefCounts,
@@ -239,64 +240,12 @@ export function resolveMailTriageProviders(homeDir: string): TriageLlmProvider[]
   return providers;
 }
 
-export function createDefaultMailLlmInvoker(homeDir: string): MailLlmInvoker {
-  return async (prompt: string): Promise<string | null> => {
-    const providers = resolveMailTriageProviders(homeDir);
-    for (const p of providers) {
-      try {
-        if (p.kind === "openai") {
-          const resp = await fetch(`${p.baseUrl}/chat/completions`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${p.apiKey}`,
-            },
-            body: JSON.stringify({
-              model: p.model,
-              temperature: 0.1,
-              response_format: { type: "json_object" },
-              messages: [
-                {
-                  role: "system",
-                  content:
-                    "你是用户的私人邮箱秘书，负责精准分类、提炼一句话中文摘要、提取待办并判断是否需要回复。严格只输出合法 JSON，不要 Markdown 代码块。",
-                },
-                { role: "user", content: prompt },
-              ],
-            }),
-            signal: AbortSignal.timeout(20_000),
-          });
-          if (!resp.ok) continue;
-          const data = (await resp.json()) as any;
-          const content = data?.choices?.[0]?.message?.content;
-          if (typeof content === "string" && content.trim()) return content.trim();
-        } else {
-          const resp = await fetch(
-            `${p.baseUrl}/models/${encodeURIComponent(p.model)}:generateContent?key=${encodeURIComponent(p.apiKey)}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                contents: [{ role: "user", parts: [{ text: prompt }] }],
-                generationConfig: {
-                  temperature: 0.1,
-                  responseMimeType: "application/json",
-                },
-              }),
-              signal: AbortSignal.timeout(20_000),
-            }
-          );
-          if (!resp.ok) continue;
-          const data = (await resp.json()) as any;
-          const content = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (typeof content === "string" && content.trim()) return content.trim();
-        }
-      } catch {
-        // try next configured provider
-      }
-    }
-    return null;
-  };
+export function createDefaultMailLlmInvoker(homeDir: string, client?: MacLlmClient): MailLlmInvoker {
+  const llm = client || new MacLlmClient({ homeDir });
+  return llm.createJsonInvoker(
+    "mail_triage",
+    "你是用户的私人邮箱秘书，负责精准分类、提炼一句话中文摘要、提取待办并判断是否需要回复。严格只输出合法 JSON，不要 Markdown 代码块。"
+  );
 }
 
 function buildTriagePrompt(mail: ParsedIncomingMail, isVip: boolean): string {

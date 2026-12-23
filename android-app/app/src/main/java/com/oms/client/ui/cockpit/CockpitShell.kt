@@ -201,10 +201,14 @@ fun OmsCockpitRootScreen() {
     var initialSettingsTab by remember { mutableStateOf(SettingsStudioTab.APPEARANCE) }
     var showQuickThemeSheet by remember { mutableStateOf(false) }
     var showSpecimenGallery by remember { mutableStateOf(false) }
+    var showChiefHub by remember { mutableStateOf(false) }
     var showMemoryCenter by remember { mutableStateOf(false) }
     var showPersonalVault by remember { mutableStateOf(false) }
     var showCalendarJournal by remember { mutableStateOf(false) }
     var showMacRemoteControl by remember { mutableStateOf(false) }
+
+    val workflowsList by coordinator.workflowsFlow.collectAsState()
+    val pendingWorkflowsCount = remember(workflowsList) { workflowsList.count { it.status == "waiting_user" } }
 
     val vaultItems by coordinator.personalVaultRepo.itemsFlow.collectAsState()
     val calendarEntries by coordinator.calendarJournalRepo.entriesFlow.collectAsState()
@@ -339,6 +343,10 @@ fun OmsCockpitRootScreen() {
                     onOpenMemoryCenter = {
                         scope.launch { drawerState.close() }
                         showMemoryCenter = true
+                    },
+                    onOpenChiefHub = {
+                        scope.launch { drawerState.close() }
+                        showChiefHub = true
                     },
                     onOpenCalendarJournal = {
                         scope.launch { drawerState.close() }
@@ -747,6 +755,8 @@ fun OmsCockpitRootScreen() {
                                             currentTab = CockpitTab.MISSION_HUB
                                         },
                                         onOpenMemoryCenter = { showMemoryCenter = true },
+                                        onOpenChiefHub = { showChiefHub = true },
+                                        pendingWorkflowsCount = pendingWorkflowsCount,
                                         onOpenPersonalVault = { showPersonalVault = true },
                                         onOpenCalendarJournal = { showCalendarJournal = true },
                                         vaultItemsCount = vaultItems.size,
@@ -974,6 +984,25 @@ fun OmsCockpitRootScreen() {
             macConnected = activeTier != "DISCONNECTED",
             onOpenVaultDoc = { relPath -> coordinator.openVaultDoc(relPath) },
             onDismiss = { showMemoryCenter = false }
+        )
+    }
+
+    if (showChiefHub) {
+        ChiefHubModal(
+            coordinator = coordinator,
+            macConnected = activeTier != "DISCONNECTED",
+            onOpenMemoryCenter = { showMemoryCenter = true },
+            onOpenProactiveSettings = {
+                initialSettingsTab = SettingsStudioTab.PROACTIVE_CHIEF
+                showSettingsModal = true
+            },
+            onQuickAskChief = { prefill ->
+                coordinator.openProactiveSecretaryDesk()
+                chatPrefillDraft = prefill
+                currentTab = CockpitTab.CHAT
+                isChatThreadOpen = true
+            },
+            onDismiss = { showChiefHub = false }
         )
     }
 
