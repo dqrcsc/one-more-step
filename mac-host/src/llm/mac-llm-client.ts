@@ -99,7 +99,7 @@ export function resolveMacLlmProviders(
       baseUrl: (env.GEMINI_BASE_URL?.trim() || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, ""),
       apiKey: geminiKey,
       model: env.GEMINI_FAST_MODEL?.trim() || "gemini-2.5-flash",
-      embeddingModel: env.GEMINI_EMBEDDING_MODEL?.trim() || "text-embedding-004",
+      embeddingModel: env.GEMINI_EMBEDDING_MODEL?.trim() || "gemini-embedding-001",
     });
   }
 
@@ -117,7 +117,7 @@ export function estimateLlmCostUsd(
   const m = String(model || "").toLowerCase();
   let inPer1M = 0.15;
   let outPer1M = 0.6;
-  if (m.includes("embedding-3-small") || m.includes("text-embedding-004")) {
+  if (m.includes("embedding-3-small") || m.includes("text-embedding-004") || m.includes("gemini-embedding-001")) {
     inPer1M = 0.02;
     outPer1M = 0;
   } else if (m.includes("embedding-3-large")) {
@@ -354,7 +354,7 @@ export class MacLlmClient {
 
   /**
    * Computes dense vector embeddings for semantic entity/memory search.
-   * Prefers OpenAI `text-embedding-3-small` or Gemini `text-embedding-004` when configured.
+   * Prefers OpenAI `text-embedding-3-small` or Gemini `gemini-embedding-001` when configured.
    */
   public async embedTexts(
     texts: string[],

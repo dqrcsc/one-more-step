@@ -121,7 +121,7 @@ describe("v5.4 MacLlmClient (text vs json + embeddings + usage metering)", () =>
           baseUrl: "https://gemini.example.test/v1beta",
           apiKey: "gem-test",
           model: "gemini-2.5-flash",
-          embeddingModel: "text-embedding-004",
+          embeddingModel: "gemini-embedding-001",
         },
       ],
       fetchImpl: mockFetch,
@@ -134,7 +134,7 @@ describe("v5.4 MacLlmClient (text vs json + embeddings + usage metering)", () =>
     const vectors = await client.embedTexts(["芯片架构合作伙伴", "端侧推理框架"]);
     expect(vectors.length).toBe(2);
     expect(vectors[0]).toEqual([0.1, 0.2, 0.3]);
-    expect(capturedUrls[1]).toContain("models/text-embedding-004:batchEmbedContents");
+    expect(capturedUrls[1]).toContain("models/gemini-embedding-001:batchEmbedContents");
   });
 
   test("estimateLlmCostUsd returns expected non-negative cost", () => {
