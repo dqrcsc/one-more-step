@@ -633,7 +633,7 @@ export async function renderChiefView(ctx) {
     </div>
   `);
 
-  ctx.onViewClick(async (target) => {
+  ctx.bindClickHandler(async (target) => {
     const act = target.dataset.ch;
     if (!act) return;
 

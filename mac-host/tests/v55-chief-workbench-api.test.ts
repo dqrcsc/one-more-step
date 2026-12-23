@@ -156,5 +156,7 @@ describe("v5.5 Mac Workbench Chief Command Center REST API & UI assets", () => {
     expect(res?.headers.get("content-type")).toContain("application/javascript");
     const body = await res!.text();
     expect(body).toContain("renderChiefView");
+    expect(body).toContain("ctx.bindClickHandler");
+    expect(body).not.toContain("ctx.onViewClick");
   });
 });

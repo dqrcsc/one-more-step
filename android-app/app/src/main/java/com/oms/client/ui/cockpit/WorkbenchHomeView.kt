@@ -183,57 +183,71 @@ internal fun WorkbenchHomeView(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Executive Header: Greeting + Transparent Living Memory + Refresh
-        Row(
+        // 1. Executive Header: Greeting + Refresh on Row 1, Chief Hub / Secretary / Memory pills on Row 2
+        Column(
             modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = greetingTitle,
-                    color = palette.textPrimary,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.3).sp
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = subtitleLine,
-                    color = palette.textTertiary,
-                    fontSize = 12.5.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = greetingTitle,
+                        color = palette.textPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.3).sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = subtitleLine,
+                        color = palette.textTertiary,
+                        fontSize = 12.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OmsCircleIconButton(
+                    icon = OmsIcons.Refresh,
+                    contentDescription = "刷新简报",
+                    size = 34.dp,
+                    iconSize = 15.5.dp,
+                    containerColor = palette.subtleSurface,
+                    contentColor = if (isRefreshingBrief) palette.accent else palette.textSecondary,
+                    borderColor = palette.hairline,
+                    onClick = onRefreshBrief
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 OmsSecondaryButton(
                     label = if (pendingWorkflowsCount > 0) "参谋台 $pendingWorkflowsCount" else "参谋台",
                     icon = OmsIcons.Bolt,
-                    height = 31.dp,
+                    height = 33.dp,
+                    modifier = Modifier.weight(1f),
                     onClick = onOpenChiefHub
                 )
                 OmsSecondaryButton(
                     label = "随行助理",
                     icon = OmsIcons.Sparkles,
-                    height = 31.dp,
+                    height = 33.dp,
+                    modifier = Modifier.weight(1f),
                     onClick = onOpenProactiveSecretary
                 )
                 OmsSecondaryButton(
-                    label = "记忆${if ((brief?.profileItems?.size ?: 0) > 0) " ${brief?.profileItems?.size}" else ""}",
+                    label = "记忆中心${if ((brief?.profileItems?.size ?: 0) > 0) " ${brief?.profileItems?.size}" else ""}",
                     icon = OmsIcons.Bookmark,
-                    height = 31.dp,
+                    height = 33.dp,
+                    modifier = Modifier.weight(1f),
                     onClick = onOpenMemoryCenter
-                )
-                OmsCircleIconButton(
-                    icon = OmsIcons.Refresh,
-                    contentDescription = "刷新简报",
-                    size = 31.dp,
-                    iconSize = 15.dp,
-                    containerColor = palette.subtleSurface,
-                    contentColor = if (isRefreshingBrief) palette.accent else palette.textSecondary,
-                    borderColor = palette.hairline,
-                    onClick = onRefreshBrief
                 )
             }
         }
